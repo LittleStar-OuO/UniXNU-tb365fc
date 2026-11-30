@@ -1,0 +1,141 @@
+# TB365FC 分区与槽位台账（2026-11-29）
+
+> 取代 `PARTITION-LEDGER-2026-11-21.md`。GPT 已由官方 dual_sys 工具重分，userdata 已缩容，槽位状态已变化。
+> 设备：Lenovo TB365FC（MT6835），eMMC，4 KiB 逻辑扇区，slot a 活动，bootloader 已解锁（**永不回锁**）。
+
+## 0. 关键备份与方案包（全部在 `E:\workspace\device-data`）
+
+| 路径 | 内容 |
+|---|---|
+| `gpt-backup-20261129\gpt-primary-1MiB.bin`、`gpt-backup-tail-1MiB.bin` | 分卷前的原始 GPT（救砖后原厂布局） |
+| `gpt-after-rescue-20261129\gpt-primary-1MiB.bin` | 救砖后 GPT 确认转储 |
+| `slot-backup-20261129\vendor_boot_a-skyward.img` | 当时的 vendor_boot_a（sha `ac5b9996…`） |
+| `slot-backup-20261129\vbmeta_a-current.img` | 当时的 vbmeta_a（sha `50750421…`） |
+| `slot-backup-20261129\init_boot_b-current.img`、`vbmeta_b-stock.img` | 救砖后 b 槽内容（现已被覆盖） |
+| `dual-applied-20261129b\` | **本次 GPT 变更的权威方案包**：`gpt-primary.before/after`、`gpt-backup.before/after`、`plan.json`、`plan.env`、`apply.log`、`twrp.sh`、`f2fs-shrink` |
+| `C:\Users\LittleStar\Downloads\TB365FC_ZUXOS_1.1.10.122\tool\Readback` | 2026-10-25 全分区回读（当时 b 槽为全零） |
+
+## 1. 当前 GPT（2026-11-29 官方 dual_sys apply 后）
+
+- 磁盘 `/dev/block/sdc`：4 KiB 逻辑扇区，共 31,240,192 LBA（249,921,536 × 512 B）
+- 主 GPT：header LBA 1，entries LBA 2，**num_entries 71 → 72**
+- 备份 GPT：header LBA 31,240,191，entries LBA 31,240,184（MTK 非标准位置，区域共 8 扇区）
+- `userdata`：LBA 3,459,072..28,610,303（95.944 GiB）；f2fs 27,772,920 → 25,150,968 块
+- `unixnu`：LBA 28,610,304..31,231,743（10.000 GiB，GPT 第 72 项，Linux data 类型）
+- `mrdump` 31,231,992..31,236,087、`flashinfo` 31,236,088..31,240,183（未动）
+- unixnu 与 mrdump 之间对齐空隙 1,015,808 B（原 userdata 尾部）
+
+## 2. 当前分区内容
+
+| 分区 | 内容 / sha256 |
+|---|---|
+| boot_a | 原厂安卓 boot.img `52fd4ff2…` |
+| vendor_boot_a | `8b57e34f…`（救砖后的 recovery/vendor_boot） |
+| init_boot_a | `e2f19cd2…`（SukiSU 时代保留） |
+| dtbo_a / vbmeta_a | `38e289c1…` / `50750421…` |
+| boot_b | diag131 UEFI FD `bbe66952…` |
+| vendor_boot_b | diag335 payload `9cc8c7b9…` |
+| init_boot_b / vbmeta_b | 克隆自 a 槽（`e2f19cd2…` / `50750421…`） |
+| dtbo_b | 原厂 dtbo.img `38e289c1…` |
+| unixnu | iPadOS root policy 镜像 `34c57fc2…`（9,455,955,968 B），首 4 KiB `bc908a6c…`（已回读校验） |
+| userdata | 安卓 /data（显示 96 G，文件完好） |
+
+b 槽已被 LK_AB 标记为 unbootable；当前活动槽 a。
+
+## 3. 双系统分区流程（官方 + 本地适配）
+
+- 上游工具：`UniXNU/scripts/dual_sys`（partition.py / gpt.py / twrp.sh / f2fs-shrink.c）
+- 本地适配副本：`UniXNU-tb365fc-work/tools/dual_sys-tb365fc/`
+  - 备份 GPT 非标准位置（按 header 的 entries LBA 读取/写回，区域 8 扇区）
+  - userdata 后面还有 mrdump/flashinfo（允许尾部存在其他分区）
+  - disk GUID 全零、misc/para 低于 first_usable_lba（MTK 出厂特征）
+  - `num_entries 71 → 72` 的安全扩展（先验证保留区为全零，再同步双表 count/CRC）
+  - 无 TWRP 属性的 vendor recovery（保留 root/设备/GPT/挂载等全部硬校验）
+  - /sdcard 与 /data 同为 dm-9 时额外卸载
+  - WSL 下调用 Windows `adb.exe` 的本地路径转换；`--confirm` 非交互确认
+- helper 构建：`aarch64-linux-gnu-gcc -static -O2 -Wall -Wextra -Werror f2fs-shrink.c`
+- 实际流程：`inspect` → `plan --size-gib 10` → `apply`（内核 `F2FS_IOC_RESIZE_FS` 在线缩容；先写备份 GPT 并回读，再写主 GPT 并回读）→ 重启 recovery → `verify` PASS
+- 命令与输出：`dual-applied-20261129b\apply.log`
+
+## 4. 槽 b 启动：根因与修复（2026-11-29，已解决引导层）
+
+- 现象：切 b 后无 LK logo/fastboot，上电短暂 PreLoader VCOM 后进 BROM 循环
+- 根因：**出厂 b 槽引导固件缺失**。官方 scatter 中 `lk_b`/`gz_b`/`tee_b` 的 `file_name` 均为 `NONE`；设备上 `lk_b` 是 16 MiB 全零（`logo_b`、`spmfw_b`、`sspm_b`、`mcupm_b`、`pi_img_b` 同样全零），preloader 无法为 b 槽加载 LK
+- 修复：在 recovery 里将 14 个 a 侧固件分区直接对拷到 b（先校验尺寸，写入后逐项 sha 比对）：
+  `lk tee gz spmfw sspm mcupm pi_img dpm scp vcp connsys_bt connsys_wifi connsys_gnss logo`
+  现在 b 侧与 a 侧逐字节一致（`lk_b` = `6c4a3f76…`）
+- 验证：补齐后切 b，Lenovo logo 正常出现（LK 已运行）
+- 注意：**原厂安卓无法在 b 槽启动**——`super` 只含 `_a` 逻辑分区，与引导固件无关；不要用安卓镜像测试 b 槽
+- 结果：b 槽已部署 UniXNU 链并**成功显示 UniXNU/UEFI 界面**（2026-11-29）：
+  `boot_b`=diag131 `bbe66952…`，`vendor_boot_b`=diag335 `9cc8c7b9…`，
+  `init_boot_b`=a 槽克隆 `e2f19cd2…`，`vbmeta_b`=a 槽克隆 `50750421…`，`dtbo_b`=原厂 `38e289c1…`
+- 回退安卓：关机后按键进 fastboot → `fastboot --set-active=a`（或等待 LK_AB 自动回退）
+- 待办提醒：diag335 的 kernel 仍按 `userdata` 找根，iPadOS 在 `unixnu` 上要等重建 diag336 后才能挂根
+
+### 4.1 2026-11-29 结果：b 槽进入 iPadOS 桌面
+
+- 重建内核（`CONFIG_XNU_BUILD_ARCHIVES=y`，`build-arm-driver.py ShengUfs` 真正重编）后，新 kernel 含 `no unixnu/userdata partition` 等字符串（旧串消失）
+- diag336（payload 60,817,408 B，vendor_boot 61,018,112 B）刷入 `vendor_boot_b` 并切 b：
+  内核不再 panic；`policy in / pol ok / pol rd in blocks=17095` 表示根镜像策略校验通过；
+  `IOSurfaceRoot::InstallMemoryRegions` 等 IOKit 日志出现；随后进入每 10 s 的 TSP 汇总
+- **用户确认：iPadOS 桌面已进入**（root 已从 `unixnu` 挂载，用户态启动成功）
+- 当前 b 槽链：boot_b=diag131、vendor_boot_b=diag336、init_boot_b/vbmeta_b=a 槽克隆、b 侧 14 个固件分区=a 槽拷贝
+- 后续迭代方式：只重建 payload/内核 → 刷 `vendor_boot_b` → 切 b 重启；**不再触碰 userdata/GPT/unixnu**
+- 遗留：TSP 事件栈仍全零（触摸未工作），是下一步主攻方向
+
+## 5. 内核适配（源码已改，待重建）
+
+- `drivers/ShengUfs/RootLayout.h`：`findRootLayout` 优先查找 `unixnu`，缺失时回退 `userdata`；GPT 校验逻辑保持不变
+- 待办：重建 kernel + payload（建议 diag336），部署到 `vendor_boot_b` 后才能在 b 槽从 `unixnu` 启动 iPadOS
+- **在 b 槽启动问题解决前不要部署**
+
+## 6. 风险与规则
+
+- 永不回锁 bootloader（不运行 `flashing lock` / `oem lock`）
+- 不触碰 mrdump/flashinfo 等无关分区
+- GPT 变更只使用官方 dual_sys（或带前后镜像 + 回读校验的工具）；**禁止手写 num_entries/CRC**
+- 每次 GPT 变更保留 primary/backup 原始扇区，写入后必须回读比对
+- 关闭 Android OTA 自动更新（避免槽位翻转覆盖 b）
+- 数据备份：apply 前未做整盘导出；如需回滚到分卷前，可用 `dual-applied-20261129b` 中的 before GPT + 原 f2fs 数据（数据未被移动）
+
+## 7. 触摸（HX83122B）2026-11-29 进展与硬事实
+
+- SPI3 正确配置（对照 mainline `spi-mt65xx.c` + DTS）：**PAD_SEL=0**（原写 1 是错的）、**CPHA=1**（SPI_CMD bit8，从未设置）、CS 低有效（CS_POL=0）、TX/RX MSB first；CFG2=0x00670067 ≈1 MHz；loopback 写 `5A A5 3C C3` 回读 `c33ca55a` 证明传输可用
+- MT6835 pinctrl 寄存器（公开源码 `pinctrl-mt6835.c`）：
+  - IOCFG_LM = 0x11B10000；`+0x50` bits 13/14/16/15 = GPIO68/69/70/71 的 IES（输入使能）
+  - IOCFG_BM = 0x11D30000；`+0x30` bit14 = INT GPIO4 的 IES
+  - 修复前 INT 恒读 0、MISO 恒读 0（输入缓冲未开）；修复后 `TSP pads lm=7affffff bm=ffffffff int=1`
+- SPI3 上 ZF 固件下载成功：下载后 `fw_ver=0x42028408`、`vendor=0x16085aa5` 与已知一致；但 **reload_to_active/0x72C0 握手未完成（c6=0000, rl=0）**
+- 多字节读的限制：16 B 完整；32/64 B 尾部丢失（约 24 B 后失配）；**71 B 事件栈 pop 全零**——MTK SPI 多包/CS 保持需要按 mainline 的 must_tx/RESUME 语义重写后才有望解决
+- 采样教训：从 t=10 s 起 5 kHz 弹栈会饿死单核并触发看门狗 panic（`low/fr≈82 万`）；应边沿触发 + `IOSleep(1)` 让出 CPU
+- Skyward（原厂内核+`hxchipset`）正常态：ZF 下载→sense_on→**pin_reset 低 2 ms/高 1 ms**→reload_to_active（读回 0xEC）→轮询 0x72C0；INT 空闲 `in hi`
+- 已构建试用镜像：diag335~diag344（vendor_boot_b），当前最新 diag344 = pad 修复 + 原 bit-bang 流程（t=610 s）
+
+## 8. 自动复位与 SPI 多包真相（diag355–diag359，2026-11-30）
+
+### 8.1 无按键自动进 fastboot（已验证）
+
+- PSCI `SYSTEM_RESET` 在 MT6835 上返回未实现；BCB（misc 写命令）被 LK 忽略，不能决定启动目标
+- 正确方法：MTK TOPRGU watchdog @ `0x1C007000`
+  - `+0x24` 是 syscon-reboot-mode，低 4 位选择启动模式：charger=1、recovery=2、**bootloader(fastboot)=3**、dm-verity=4、kpoc=5、ddr-reserve=6、meta=7、rpmbpk=8
+  - `+0x14` 写 `0x1209`（WDT_SWRST 钥匙）立即软复位
+- 实测：diag355/356/357/358 均在 TSP 计时 `t=240 s` 时写 mode=3 + 复位，随后**无需按键自动枚举 fastboot**（约 1.5–2 min 后；若 hwProbe 变慢会推迟）
+- 日志参数行格式：`TSP args bcb='' d=240 m=3`
+
+### 8.2 SPI 多包上限的真正原因（diag357–diag358）
+
+- 厂商 `hxchipset.ko`（符号未剥离，可从 `/vendor_dlkm/lib/modules/` 拉取反汇编）给出协议事实：
+  - 读：`himax_bus_read(pipe, buf, len)` 单次 `spi_sync`，帧 = `F3 <pipe> 00` + len 个 dummy，数据在帧内第 3 字节起
+  - 写：`himax_bus_write` 帧 = `F2 <pipe> <addr:4>` + 数据；pipe 命令（addr=0xFFFFDAF1 哨兵）= `F2 <pipe> <val>`
+  - 寄存器读序列：`F2 13 31`（burst）→ `F2 0D 10/11`（len>4 自增）→ `F2 00 <addr>` → `F2 0C 00`（读方向）→ 上述读帧
+- mainline `spi-mt65xx.c` 的 FIFO 语义：每包最多 32 B，**CS 由 `SPI_CMD_PAUSE_EN`(bit4) 保持**，包结束 `STATUS0(0x1c) bit1` 暂停，后续包用 `RESUME`(bit1)，消息结束清 `PAUSE_EN` + `RST`(bit2)
+- diag357 让读与写都走该保持 CS 路径：**16/32/64 B 回读全部正确**（24 B 上限消失）——证明此前 32/64 B 截断是“包边界 CS 撤销”所致，而不是芯片限制
+- 但同一路径用于 512 B ZF 写入时芯片会失联（此后全 0、INT 全无）：写必须回到逐包 `ACT` 的旧流程
+- diag358（读保 CS、写 ACT）：ZF 下载后芯片存活（`fw=42028408`、`rd2 rs=1/1 v=0200`、`ra=101/01ec`），但随后读又退回 24 B、`l5 w71 m16=25`——原因是 **ACT 路径没有收尾复位**，`0x20` 状态是锁存位，下一包/下一消息在控制器未结束时就开始，CFG1 被中途改写
+- 结论（diag359 起）：**所有消息结束都做 `RST` 脉冲（与 mainline `set_cs` 撤销一致）**；读保持 CS；写节流在 `0x20` 与 `STATUS0 bit0` 两种完成位之间实测择优（suite A/B）
+- C072 未发布仍未解决：`reload_to_active` 已成功读回 `EC 01`，但 `0x100006C0` 始终 0；厂商 `himax_mcu_set_reload_cmd/program_reload/reload_disable` 与 `sense_on`（读 `0x9000005C`→10 ms→reload→`F2 31 31`）是可对照的下一步
+
+### 8.3 事件栈现状
+
+- diag356/358：芯片活着时 INT 约 9 次/秒（`evsum low≈45–50`），但 68 B 弹栈为全零；diag357 芯片失联时 INT 为 0
+- 厂商事件栈就是裸 pipe 读 `F3 30 00 + 68 dummy`（`hx83122_read_event_stack` 无额外命令），68 B = `(max_pt + raw_cnt_max + 2) * 4`

@@ -886,6 +886,51 @@ extern "C" int native_ufs_log_sync (void)
   return gLogRegionBlocks && hostSyncCache () == kIOReturnSuccess;
 }
 
+// Deliberate maintenance write: set the bootloader BCB command in misc, then
+// flush. Used by diagnostic payloads to return the device to fastboot/recovery
+// without a key combination.
+extern "C" int native_ufs_bcb (const char *command)
+{
+  if (!command || !*command || !gHost.ready) return 0;
+  static uint8_t hdr[4096];
+  static uint8_t entries[4096 * 4];
+  if (hostRead4k (kUserdataLun, 1, 1, hdr) != kIOReturnSuccess) return 0;
+  if (le32 (hdr) != 0x20494645U || le32 (hdr + 4) != 0x54524150U || le32 (hdr + 84) != 128) return 0;
+  uint64_t entriesLba = le64 (hdr + 72);
+  uint32_t count = le32 (hdr + 80);
+  if (!count || count > 128 || entriesLba < 2 || entriesLba > 64) return 0;
+  uint32_t blocks = (count * 128 + 4095) / 4096;
+  if (blocks > 4 || hostRead4k (kUserdataLun, entriesLba, blocks, entries) != kIOReturnSuccess) return 0;
+  static const char wanted[] = "misc";
+  uint64_t miscLba = 0;
+  for (uint32_t i = 0; i < count; i++) {
+    const uint8_t *e = entries + i * 128;
+    if (!rootEntryUsed (e)) continue;
+    bool match = true;
+    for (unsigned c = 0; c < sizeof (wanted); c++) {
+      if (e[56 + 2 * c] != (uint8_t) wanted[c] || e[57 + 2 * c] != 0) {
+        match = false;
+        break;
+      }
+    }
+    if (match) {
+      miscLba = le64 (e + 32);
+      break;
+    }
+  }
+  if (!miscLba) return 0;
+  static uint8_t blk[4096];
+  bzero (blk, sizeof (blk));
+  unsigned n = 0;
+  while (command[n] && n < 31) {
+    blk[n] = (uint8_t) command[n];
+    n++;
+  }
+  if (hostWrite4kRaw (kUserdataLun, miscLba, 1, blk) != kIOReturnSuccess) return 0;
+  hostSyncCache ();
+  return 1;
+}
+
 // Re-read the GPT header and entry array and compare their CRCs with what was recorded at root start. 0 = unchanged.
 extern "C" unsigned native_ufs_store_gpt_check (void)
 {

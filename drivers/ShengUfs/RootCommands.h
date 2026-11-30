@@ -938,6 +938,24 @@ static IOReturn hostWrite4k (uint8_t lun, uint64_t lba, uint32_t blocks, const v
   return status;
 }
 
+// WRITE(10) without the open-window guard. Only for deliberate maintenance
+// writes such as the bootloader BCB in misc; callers must bound the range.
+static IOReturn hostWrite4kRaw (uint8_t lun, uint64_t lba, uint32_t blocks, const void *src)
+{
+  if (!gHost.ready || !src || !blocks || blocks > kDataMax / 4096 || lun != kUserdataLun) {
+    return kIOReturnBadArgument;
+  }
+  IOLockLock (gHost.lock);
+  gRootDiagnostic.lba = lba;
+  memcpy (gHost.virt + kDataOffset, src, blocks * 4096U);
+  uint8_t cdb[10] = { 0x2a, 0, uint8_t (lba >> 24), uint8_t (lba >> 16), uint8_t (lba >> 8), uint8_t (lba),
+                      0, uint8_t (blocks >> 8), uint8_t (blocks), 0 };
+  uint32_t scsi = 0;
+  IOReturn status = hostScsiDir (lun, cdb, 10, 1, blocks * 4096U, 2000000, &scsi);
+  IOLockUnlock (gHost.lock);
+  return status;
+}
+
 // SYNCHRONIZE CACHE(10) for the whole userdata LUN: everything written so far is on the medium when this returns.
 static IOReturn hostSyncCache (void)
 {
