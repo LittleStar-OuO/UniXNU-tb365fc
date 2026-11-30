@@ -998,6 +998,7 @@ static void runSramDownload(void) {
 static unsigned gZf[24];         // pn, fs, cs, fw crc, cfg crc, rl, c6, up, cs state, status word, [12..15] cmp, [16..23] probes
 static unsigned gP[8];           // SRAM write-probe matrices: {misIS,fstIS,misF0,fstF0} x {pre,post} reset
 static volatile unsigned gZfPhase;   // last completed step, readable on one console line
+static int gZfReload2;               // diag363: 0 = stop once C072 appears
 static unsigned gQ[8];           // size-sweep mismatch counts
 static uint8_t gPat8k[8192];
 static unsigned gR[8];           // ISRAM/DSRAM 8K probe buckets
@@ -1014,13 +1015,13 @@ static uint32_t zfWord(unsigned index, unsigned field) {
 }
 
 static void zfWrite(Gpio *g, uint32_t addr, const uint8_t *data, unsigned len) {
-    // diag360: 64-byte blocks (6+64 = 70 B, three FIFO packets at most).
-    // The 512-byte messages died in diag357's CS-held path; 64-byte hold
-    // writes are proven by the 16/32/64-byte round trips.
-    for (unsigned off = 0; off < len; off += 64) {
-        unsigned n = len - off > 64 ? 64 : len - off;
+    // diag362: one FIFO packet per message. 16 data bytes + the 6-byte
+    // 0xF2/address header = 22 B, so every message is a single 32-byte FIFO
+    // packet and never depends on multi-packet continuation. Single-packet
+    // transfers are the one write shape every build got exactly right.
+    for (unsigned off = 0; off < len; off += 16) {
+        unsigned n = len - off > 16 ? 16 : len - off;
         hxRegWrite(g, addr + off, data + off, n);
-        IOSleep(1);
     }
 }
 
@@ -1184,7 +1185,7 @@ static void runZfDownload(void) {
     gZfPhase = 6;
 
     // FW entity first, exactly like the vendor: write, then HW CRC (3 tries).
-    for (unsigned i = 0; i < 3; i++) {
+    for (unsigned i = 0; i < 1; i++) {
         kprintf("zf w6 fw%u\n", i);
         gZfPhase = 7;
         zfWrite(&g, fwAddr, gFwImg + fwOff, fwSize);
@@ -1221,7 +1222,7 @@ static void runZfDownload(void) {
             memcpy(cfg + (addr - base), gFwImg + off2, size);
         }
     }
-    for (unsigned i = 0; i < 3; i++) {
+    for (unsigned i = 0; i < 1; i++) {
         kprintf("zf wa cfg%u\n", i);
         gZfPhase = 10;
         zfWrite(&g, base, cfg, cfgSize);
@@ -1332,7 +1333,7 @@ static void runZfDownload(void) {
     // power_on_init. Clearing 0x10000100 back to the reload-enable value and
     // re-running sense_on is what the stock driver does before the FW scans.
     unsigned reload2 = 0, c62 = 0, rl2Ok = 0, rl2N = 0, rs2Ok = 0, rs2N = 0;
-    if (reload) {
+    if (reload && gZfReload2) {
         hxRegWriteU32(&g, 0x10000100u, 0x00000000u);
         hxRegWriteU32(&g, 0x100006ECu, 0x00000000u);
         hxRegWriteU32(&g, 0x10000104u, 0x00000000u);
@@ -2527,13 +2528,13 @@ static int s3transfer(const uint8_t *tx, uint8_t *rx, unsigned length) {
     // when the clock pauses mid message (diag357: chip went silent after
     // the first held 512-byte block). Writes therefore keep the per-packet
     // ACT flow that diag356 proved can download the firmware image.
-    // diag360: hold CS for every message, writes included. diag357 proved
-    // that hold writes of 16..64 bytes land correctly while the per-packet
-    // ACT flow truncates the write at ~25 bytes (STATUS0/0x20 are latched,
-    // so the ACT completion poll returns immediately and the reset cuts the
-    // transfer short). The ZF download switches to 64-byte blocks below so
-    // no message spans more than a few packets.
-    const bool hold = (gS3Mode == 4);
+    // diag361: reads hold CS across packets; writes pace each packet with a
+    // fixed transfer-time delay. STATUS0 bit1 works as a pause flag but the
+    // finish flags (0x1c/0x20) latch, so they cannot pace writes: polling
+    // them returned immediately, the next CFG1 write landed mid-packet and
+    // the write stopped after ~24 bytes.
+    const bool hold = (gS3Mode == 6 && rx != nullptr);
+    const bool fixedPace = (gS3Mode == 6 && rx == nullptr);
     const bool poll20 = (gS3Mode == 0 || gS3Mode == 3);
     if (hold) {
         s3wr(0x18, s3cmd | 0x10u);
@@ -2568,6 +2569,10 @@ static int s3transfer(const uint8_t *tx, uint8_t *rx, unsigned length) {
             for (; wait < 5000 && !(s3rd(0x1c) & 2u); wait++) {
                 IODelay(1);
             }
+        } else if (fixedPace) {
+            // ~1 MHz SCK: n bytes take 8*n us. Wait that long plus margin so
+            // the next packet's CFG1/FIFO writes never land mid packet.
+            IODelay(n * 8u + 40u);
         } else if (poll20) {
             for (; wait < 5000 && !s3rd(0x20); wait++) {
                 IODelay(1);
@@ -2590,7 +2595,7 @@ static int s3transfer(const uint8_t *tx, uint8_t *rx, unsigned length) {
             kprintf("TSP s3st st=%08x s20=%08x w=%u\n", gS3St, gS3S20, wait);
         }
         uint32_t status = s3rd(0x1c);
-        if (!hold && (status & 2u)) {
+        if (!hold && !fixedPace && (status & 2u)) {
             gS3Err++;
             s3wr(0x18, s3cmd);
             return -3;
@@ -2635,31 +2640,86 @@ static void spi3EventThread(void *, wait_result_t) {
     }
     g.setMode(4, 0);
     g.setDirIn(4);
+    unsigned rotate = 1;
+    PE_parse_boot_argn("touch-rotate", &rotate, sizeof(rotate));
+    const unsigned infoSize = 68;
+    static int ids[16], xs[16], ys[16];
+    unsigned frames = 0, reports = 0;
+    bool down = false;
     uint8_t f[68];
     unsigned prev = 1;
     for (;;) {
         unsigned v = g.getIn(4) ? 1u : 0u;
         if (prev && !v) {
             gEvLow++;
-            hxPipeRead(&g, 0x30, f, 68);
-            unsigned nz = 0;
-            for (unsigned i = 0; i < 68; i++) {
-                if (f[i]) {
-                    nz++;
-                }
-            }
-            if (nz) {
-                gEvNz += nz;
-                if (!gEvF0) {
-                    gEvF0 = ((unsigned)f[0] << 24) | ((unsigned)f[1] << 16) |
-                        ((unsigned)f[2] << 8) | f[3];
-                    gEvF1 = ((unsigned)f[4] << 24) | ((unsigned)f[5] << 16) |
-                        ((unsigned)f[6] << 8) | f[7];
-                }
-            }
-            gEvFrames++;
         }
         prev = v;
+        if (v) {
+            IOSleep(1);
+            continue;
+        }
+        // INT is a level: pop while the controller holds it low, one frame per
+        // loop, the way the vendor handler drains the stack during a touch.
+        for (unsigned i = 0; i < infoSize; i++) {
+            f[i] = 0;
+        }
+        hxPipeRead(&g, 0x30, f, infoSize);
+        unsigned nz = 0;
+        for (unsigned i = 0; i < infoSize; i++) {
+            if (f[i]) {
+                nz++;
+            }
+        }
+        if (nz) {
+            gEvNz += nz;
+            if (!gEvF0) {
+                gEvF0 = ((unsigned)f[0] << 24) | ((unsigned)f[1] << 16) |
+                    ((unsigned)f[2] << 8) | f[3];
+                gEvF1 = ((unsigned)f[4] << 24) | ((unsigned)f[5] << 16) |
+                    ((unsigned)f[6] << 8) | f[7];
+            }
+        }
+        gEvFrames++;
+        unsigned cks = 0;
+        for (unsigned i = 0; i < infoSize; i++) {
+            cks += f[i];
+        }
+        unsigned count = 0;
+        const uint8_t cb = f[infoSize - 16];
+        if ((cks & 0xFF) == 0 && cb != 0xFF) {
+            const unsigned c = cb & 0x0Fu;
+            count = c <= 10 ? c : 0;
+        }
+        unsigned n = 0;
+        for (unsigned i = 0; i < count; i++) {
+            const unsigned x = ((unsigned)f[i * 4] << 8) | f[i * 4 + 1];
+            const unsigned y = ((unsigned)f[i * 4 + 2] << 8) | f[i * 4 + 3];
+            if (x == 0 || y == 0 || x == 0xFFFFu || y == 0xFFFFu ||
+                x > 16000u || y > 25600u) {
+                continue;
+            }
+            ids[n] = (int)i;
+            mapPoint(rotate, x, y, &xs[n], &ys[n]);
+            n++;
+        }
+        if (n) {
+            native_touch_publish(n, ids, xs, ys);
+            reports++;
+            down = true;
+        } else if (down) {
+            native_touch_publish(0, ids, xs, ys);
+            reports++;
+            down = false;
+        }
+        frames++;
+        gTxFrames = frames;
+        gTxReports = reports;
+        gTxLastN = n;
+        gTxSink = native_touch_sink_ready;
+        if (frames <= 6 || (frames % 200) == 0) {
+            kprintf("TSP sp3 f=%u cnt=%u n=%u r=%02x%02x%02x%02x%02x%02x%02x%02x\n",
+                frames, count, n, f[0], f[1], f[2], f[3], f[4], f[5], f[6], f[7]);
+        }
         IOSleep(1);
     }
 }
@@ -2673,16 +2733,21 @@ static unsigned gHw6[8];   // diag345: settle-delay sweep results
 // 16/32/64/68/71-byte round trips, event-stack non-zero bytes, and the
 // 16-byte-slice readback of a 71-byte write (write truncation detector).
 static void hwSuite(Gpio *g, const char *tag, unsigned *out) {
+    // diag362: write a known 128-byte pattern with single-packet messages,
+    // then read it back at several lengths. This isolates the read path: a
+    // wrong m here means the read lost bytes, not the write.
+    uint8_t pat[128];
+    for (unsigned i = 0; i < 128; i++) {
+        pat[i] = (uint8_t)(0x6Du ^ (i * 3u + 11u));
+    }
+    for (unsigned o = 0; o < 128; o += 16) {
+        hxRegWrite(g, 0x20000800u + o, pat + o, 16);
+    }
     static const unsigned lens[5] = { 16, 32, 64, 68, 71 };
     for (unsigned li = 0; li < 5; li++) {
         unsigned L = lens[li];
-        uint8_t pat[128], got[128];
-        for (unsigned i = 0; i < L; i++) {
-            pat[i] = (uint8_t)(0xC3u ^ (i * 5u + L));
-            got[i] = 0;
-        }
-        hxRegWrite(g, 0x20000400u, pat, L);
-        hxRegReadN(g, 0x20000400u, got, L);
+        uint8_t got[128];
+        hxRegReadN(g, 0x20000800u, got, L);
         unsigned m = 0;
         for (unsigned i = 0; i < L; i++) {
             if (got[i] == pat[i]) {
@@ -2691,6 +2756,19 @@ static void hwSuite(Gpio *g, const char *tag, unsigned *out) {
         }
         out[li] = m;
         kprintf("TSP len4%s l=%u m=%u\n", tag, L, m);
+    }
+    // The 68-byte read is the event-stack size; sample it twice to see if
+    // the earlier m=0 was a one-off.
+    for (unsigned k = 0; k < 2; k++) {
+        uint8_t g68[68];
+        hxRegReadN(g, 0x20000800u, g68, 68);
+        unsigned m = 0;
+        for (unsigned i = 0; i < 68; i++) {
+            if (g68[i] == pat[i]) {
+                m++;
+            }
+        }
+        kprintf("TSP len468%s #%u m=%u\n", tag, k, m);
     }
     {
         uint8_t raw[68];
@@ -2705,6 +2783,8 @@ static void hwSuite(Gpio *g, const char *tag, unsigned *out) {
         kprintf("TSP pipe3%s nz=%u b=%02x%02x%02x%02x\n", tag, nz, raw[0], raw[1], raw[2], raw[3]);
     }
     {
+        // One 71-byte multi-packet write; its 16-byte readback shows whether
+        // a long message still truncates (information only).
         uint8_t p[71];
         for (unsigned i = 0; i < 71; i++) {
             p[i] = (uint8_t)(0x5Au ^ (i * 7u + 3u));
@@ -2955,11 +3035,11 @@ static void hwProbe(void) {
             gS3Mode = 0;
         }
     }
-    // diag360: CS-held messages for writes and reads; the 71-byte readback
-    // is the write-truncation detector.
+    // diag361: reads hold CS; writes use per-packet ACT with a fixed
+    // transfer-time wait (STATUS0/0x20 are latched and cannot pace).
     {
-        gS3Mode = 4;
-        hwSuite(&g, "4a", gHw8);
+        gS3Mode = 6;
+        hwSuite(&g, "6a", gHw8);
         kprintf("TSP wmode=%u\n", gS3Mode);
     }
     gHw3[0] = hxReadU32(&g, 0x90000000u);
@@ -2976,6 +3056,17 @@ static void hwProbe(void) {
     // firmware over it, then sample the event stack continuously while the
     // panel is touched; the auto BCB/mode reset later returns to fastboot.
     gSpi3Attached = true;
+    {
+        const char *r2 = bootArgValue("zf-reload2");
+        if (r2) {
+            unsigned v = 0;
+            while (*r2 >= '0' && *r2 <= '9') {
+                v = v * 10 + (unsigned)(*r2 - '0');
+                r2++;
+            }
+            gZfReload2 = (int)v;
+        }
+    }
     kprintf("TSP zf3 begin\n");
     runZfDownload();
     kprintf("TSP zf3 end\n");

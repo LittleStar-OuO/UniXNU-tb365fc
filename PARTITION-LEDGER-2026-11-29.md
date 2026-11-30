@@ -139,3 +139,23 @@ b 槽已被 LK_AB 标记为 unbootable；当前活动槽 a。
 
 - diag356/358：芯片活着时 INT 约 9 次/秒（`evsum low≈45–50`），但 68 B 弹栈为全零；diag357 芯片失联时 INT 为 0
 - 厂商事件栈就是裸 pipe 读 `F3 30 00 + 68 dummy`（`hx83122_read_event_stack` 无额外命令），68 B = `(max_pt + raw_cnt_max + 2) * 4`
+
+### 8.4 diag361–diag362：ZF 镜像字节级正确、C072 首次出现
+
+- 多包**写**的规律：`ACT` 逐包可写但状态位锁存无法节流；CS 保持（PAUSE）能写测试 RAM 但写 ZF 固件区会让芯片失联；固定延时节流仍不可靠
+- 最终采用：**所有写入拆成 16 字节数据的单包消息**（`F2 00 addr` 6 B 头 + 16 B = 22 B，一包），读保持 CS
+- diag362 结果：
+  - `TSP len4 16/16、32/32、64/64、71/71`（68 B 那项偶发 m=0，后续复测）
+  - ZF 回读比对 **`w12=0`（FW 129024 B 全对）、`w14=0`（配置 27632 B 全对）**
+  - `zf wf c6=72c0` → **`0x100006C0` 首次发布 C0 72**；`zf2 … rl=1 c6=72c0 up=1`
+  - 随后自写的 reload2（二次 pin reset + 重载）把状态打回 `c6=0`，因此 diag363 起默认**跳过 reload2**（`zf-reload2=1` 可恢复）
+- 复位准时（uptime 531 s 左右进 fastboot），`err=1` 以内
+
+### 8.5 diag363–diag364：触摸事件链就绪（待真实触摸验证）
+
+- diag363（跳过 reload2）：`id3b … c6=000072c0` 稳定保持；FW 版本 `42028408`、vendor `16085aa5`、`w12=0、w14=0`
+- **68 B 事件帧读取正常**：同一构建内重复两次均 `m=68`（此前一次 m=0 为偶发）；`TSP len4 71/71`
+- 空闲时 FW 只上报一次全 `0xFF` 帧（`sp3 f=1 cnt=0 n=0`），INT 不再以 ~9 Hz 空转——C072 运行态下 INT 现在是真正的触摸中断
+- diag364 起 `spi3EventThread` 已接现有解码与 `native_touch_publish`：INT 低电平期间持续弹 68 B 帧，校验和 `sum&0xff==0`、点数在 `frame[52]`，x/y 大端，`touch-rotate` 映射后发布 HID
+- 待办：用户触摸时观察 `TSP sp3 f=… cnt=… n=…` 与 summary `tx=frames/reports`；若坐标异常，按原始帧（`r=` 前 8 字节）校准偏移
+- 已知写入限制仅用于诊断项：多包 71 B 写仍会在第 3 包丢数据（`l5 w71 m16=25`），正式流程已全部改为 16 B 单包写，不再受影响
