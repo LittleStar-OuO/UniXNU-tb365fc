@@ -54,8 +54,9 @@ static bool rootEntryUsed (const uint8_t *entry)
   return used != 0;
 }
 
-// Find the partition named "userdata" in the userdata LUN's primary GPT (4096-byte sectors), then read the
-// manifest at its first block. Read-only. Returns false only if the GPT itself is unusable.
+// Find the root partition ("unixnu", falling back to "userdata") in the userdata LUN's primary GPT
+// (4096-byte sectors), then read the manifest at its first block. Read-only. Returns false only if
+// the GPT itself is unusable.
 static bool findRootLayout (RootLayout *layout, const char **why)
 {
   gRootDiagnostic.stage = "GPT header";
@@ -123,15 +124,17 @@ static bool findRootLayout (RootLayout *layout, const char **why)
     *why = "GPT entries CRC";
     return false;
   }
-  static const char wanted[] = "userdata";
-  bool found = false;
+  static const char wantedUnixnu[] = "unixnu";
+  static const char wantedUserdata[] = "userdata";
+  bool foundUnixnu = false, foundUserdata = false;
+  uint64_t unixnuFirst = 0, unixnuLast = 0, userdataFirst = 0, userdataLast = 0;
   for (uint32_t index = 0; index < count; index++) {
     const uint8_t *entry = gScratch + index * 128;
     if (!rootEntryUsed (entry)) continue;
     uint64_t entryFirst = le64 (entry + 32), entryLast = le64 (entry + 40);
     // diag94: MTK places "misc" (slot metadata) at LBA 0x8, below the header's first usable
     // LBA 0x22, so existing partitions are not required to sit inside the usable range.
-    // Only a reversed range is corrupt here; userdata gets the strict check when matched.
+    // Only a reversed range is corrupt here; the root partition gets the strict check when matched.
     if (entryLast < entryFirst) {
       *why = "GPT partition bounds";
       return false;
@@ -143,15 +146,35 @@ static bool findRootLayout (RootLayout *layout, const char **why)
         return false;
       }
     }
-    bool match = true;
-    for (unsigned c = 0; c < sizeof (wanted); c++) {
-      if (entry[56 + 2 * c] != static_cast<uint8_t> (wanted[c]) || entry[57 + 2 * c] != 0) {
-        match = false;
+    bool matchUnixnu = true;
+    for (unsigned c = 0; c < sizeof (wantedUnixnu); c++) {
+      if (entry[56 + 2 * c] != static_cast<uint8_t> (wantedUnixnu[c]) || entry[57 + 2 * c] != 0) {
+        matchUnixnu = false;
         break;
       }
     }
-    if (match) {
-      if (found) {
+    bool matchUserdata = true;
+    for (unsigned c = 0; c < sizeof (wantedUserdata); c++) {
+      if (entry[56 + 2 * c] != static_cast<uint8_t> (wantedUserdata[c]) || entry[57 + 2 * c] != 0) {
+        matchUserdata = false;
+        break;
+      }
+    }
+    if (matchUnixnu) {
+      if (foundUnixnu) {
+        *why = "duplicate unixnu partition";
+        return false;
+      }
+      if (entryFirst < first || entryLast > last) {
+        *why = "unixnu partition bounds";
+        return false;
+      }
+      unixnuFirst = le64 (entry + 32);
+      unixnuLast = le64 (entry + 40);
+      foundUnixnu = true;
+    }
+    if (matchUserdata) {
+      if (foundUserdata) {
         *why = "duplicate userdata partition";
         return false;
       }
@@ -159,13 +182,20 @@ static bool findRootLayout (RootLayout *layout, const char **why)
         *why = "userdata partition bounds";
         return false;
       }
-      layout->userdataFirst = le64 (entry + 32);
-      layout->userdataLast = le64 (entry + 40);
-      found = true;
+      userdataFirst = le64 (entry + 32);
+      userdataLast = le64 (entry + 40);
+      foundUserdata = true;
     }
   }
-  if (!found || layout->userdataLast < layout->userdataFirst) {
-    *why = "no userdata partition";
+  if (foundUnixnu) {
+    layout->userdataFirst = unixnuFirst;
+    layout->userdataLast = unixnuLast;
+  } else if (foundUserdata) {
+    layout->userdataFirst = userdataFirst;
+    layout->userdataLast = userdataLast;
+  }
+  if ((!foundUnixnu && !foundUserdata) || layout->userdataLast < layout->userdataFirst) {
+    *why = "no unixnu/userdata partition";
     return false;
   }
   gRootDiagnostic.first = layout->userdataFirst;
