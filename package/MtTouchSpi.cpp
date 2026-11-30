@@ -2655,11 +2655,15 @@ static void spi3EventThread(void *, wait_result_t) {
         }
         prev = v;
         if (v) {
-            IOSleep(1);
+            IOSleep(2);
             continue;
         }
         // INT is a level: pop while the controller holds it low, one frame per
         // loop, the way the vendor handler drains the stack during a touch.
+        // diag366: throttle to ~140 Hz. Each pop is a ~0.7 ms SPI message, so
+        // the unthrottled loop (IOSleep(1)) ran the only core at >60% and the
+        // userspace watchdog killed launchd (panic: initproc exited) as soon
+        // as a finger kept INT low.
         for (unsigned i = 0; i < infoSize; i++) {
             f[i] = 0;
         }
@@ -2716,11 +2720,33 @@ static void spi3EventThread(void *, wait_result_t) {
         gTxReports = reports;
         gTxLastN = n;
         gTxSink = native_touch_sink_ready;
+        static unsigned evDumped;
+        if (!evDumped && nz && f[0] != 0xFF) {
+            evDumped = 1;
+            kprintf("TSP sp0 %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x\n",
+                (unsigned)f[0] | ((unsigned)f[1] << 8) | ((unsigned)f[2] << 16) | ((unsigned)f[3] << 24),
+                (unsigned)f[4] | ((unsigned)f[5] << 8) | ((unsigned)f[6] << 16) | ((unsigned)f[7] << 24),
+                (unsigned)f[8] | ((unsigned)f[9] << 8) | ((unsigned)f[10] << 16) | ((unsigned)f[11] << 24),
+                (unsigned)f[12] | ((unsigned)f[13] << 8) | ((unsigned)f[14] << 16) | ((unsigned)f[15] << 24),
+                (unsigned)f[16] | ((unsigned)f[17] << 8) | ((unsigned)f[18] << 16) | ((unsigned)f[19] << 24),
+                (unsigned)f[20] | ((unsigned)f[21] << 8) | ((unsigned)f[22] << 16) | ((unsigned)f[23] << 24),
+                (unsigned)f[24] | ((unsigned)f[25] << 8) | ((unsigned)f[26] << 16) | ((unsigned)f[27] << 24),
+                (unsigned)f[28] | ((unsigned)f[29] << 8) | ((unsigned)f[30] << 16) | ((unsigned)f[31] << 24),
+                (unsigned)f[32] | ((unsigned)f[33] << 8) | ((unsigned)f[34] << 16) | ((unsigned)f[35] << 24),
+                (unsigned)f[36] | ((unsigned)f[37] << 8) | ((unsigned)f[38] << 16) | ((unsigned)f[39] << 24),
+                (unsigned)f[40] | ((unsigned)f[41] << 8) | ((unsigned)f[42] << 16) | ((unsigned)f[43] << 24),
+                (unsigned)f[44] | ((unsigned)f[45] << 8) | ((unsigned)f[46] << 16) | ((unsigned)f[47] << 24),
+                (unsigned)f[48] | ((unsigned)f[49] << 8) | ((unsigned)f[50] << 16) | ((unsigned)f[51] << 24),
+                (unsigned)f[52] | ((unsigned)f[53] << 8) | ((unsigned)f[54] << 16) | ((unsigned)f[55] << 24),
+                (unsigned)f[56] | ((unsigned)f[57] << 8) | ((unsigned)f[58] << 16) | ((unsigned)f[59] << 24),
+                (unsigned)f[60] | ((unsigned)f[61] << 8) | ((unsigned)f[62] << 16) | ((unsigned)f[63] << 24),
+                (unsigned)f[64] | ((unsigned)f[65] << 8) | ((unsigned)f[66] << 16) | ((unsigned)f[67] << 24));
+        }
         if (frames <= 6 || (frames % 200) == 0) {
             kprintf("TSP sp3 f=%u cnt=%u n=%u r=%02x%02x%02x%02x%02x%02x%02x%02x\n",
                 frames, count, n, f[0], f[1], f[2], f[3], f[4], f[5], f[6], f[7]);
         }
-        IOSleep(1);
+        IOSleep(6);
     }
 }
 // diag338: the persistent log is a ring, so the one-shot matrix result is
@@ -3698,7 +3724,14 @@ static void lateLoop(void *, wait_result_t) {
             } else if (t == 610) {
                 startHimaxTouch();
             } else if (t >= 60) {
-                printSummary(t);
+                // Keep the desktop visible and any panic screen readable:
+                // one compact line instead of the 30-line dump.
+                if (gSpi3Attached) {
+                    kprintf("TSP ev t=%u low=%u fr=%u nz=%u tx=%u/%u n=%u\n",
+                        t, gEvLow, gEvFrames, gEvNz, gTxFrames, gTxReports, gTxLastN);
+                } else {
+                    printSummary(t);
+                }
             }
             continue;
         }
