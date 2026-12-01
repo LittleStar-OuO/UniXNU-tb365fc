@@ -183,3 +183,14 @@ b 槽已被 LK_AB 标记为 unbootable；当前活动槽 a。
 - 日志证据：按下/抬起帧都在发（`cnt=1` 后跟 `cnt=0`，`tx` 计数成对）；但**只要漏掉一次抬起帧，HID 手指就会一直按住**，之后所有触摸都被当成拖动/长按
 - 修复：事件线程加 **50 ms 静默自动抬起**——按住/滑动时固件帧率 ~120 Hz，不会误抬；抬手后若抬起帧丢失，则以最后坐标补发 tip-up
 - 同时把无 GPU 加速的启动瓶颈列为下一步：用墙钟打点量化 UEFI→内核→SpringBoard→锁屏→桌面各阶段
+
+## 10. 启动慢的真正主因：XNU 只有 1.38 GB 内存（2026-12-01）
+
+- 新内核的墙钟打点正常：`TSP ev t=60 up=64 … t=590 up=594`，t 与真实时间几乎无漂移；`SpringBoard` 在 `t≈110`（约 2 分钟）就 dexec
+- **`TSP smp mem=1382MB`**：XNU 实际只拿到 1.38 GB（硬件 8 GB）——来自 `board.toml` 的 `owned_memory_size = "0x56600000"`（1449 MB）
+- 机制：`drivers/DarwinBoot` 按 `chosen/darwinboot-memory-size` 在 UEFI 内存图里找**一段连续 conventional memory**，用 `AllocatePages(AllocateAddress)` 分配为 XNU 的 “owned window”；XNU 的 `mem_size` 就等于这个窗口。窗口合法范围 256 MiB–8 GiB、2 MiB 对齐
+- 实验：
+  - 4 GiB（`0x100000000`）：分配失败，UEFI 菜单显示 `'UniXNU' returned: Out of Resources`（没有 4 GiB 连续块）；失败时 DarwinBoot 会在屏幕顶部画 `NO WINDOW / BIG RUN / FREE …` 内存段诊断
+  - 2 GiB（`0x80000000`）：diag376 已构建待测
+- 影响判断：iOS 17 在 1.38 GB 下内存压力极大，换页全部落在我们较慢的根盘窗口读路径上——这比核数更可能是“到桌面要 20 分钟”的主因
+- 备注：`-enable_kprintf_spam` 是 kprintf 输出到 msgbuf 的开关；去掉它会让持久日志为空。静默方案应为“保留 kprintf、去掉控制台大字号绘制补丁”
