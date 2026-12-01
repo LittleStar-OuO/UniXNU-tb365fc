@@ -1492,10 +1492,9 @@ static void mapPoint(unsigned rotate, unsigned x, unsigned y, int *dx, int *dy) 
     unsigned a = x, b = y;
     switch (rotate & 3u) {
     case 0: a = x; b = y; break;
-    // diag388: the HX83122 raw frame's first value is the portrait *height*
-    // and the second the width, opposite to the first assumption; swapping
-    // them turns the reported left/right ↔ up/down swap into the real axes.
-    case 1: a = 25600u - x; b = y; break;
+    // diag387 confirmed this assignment: taps land (misaligned) but are
+    // consumed by iOS; the identity mapping produced taps in empty areas.
+    case 1: a = 25600u - y; b = x; break;
     case 2: a = 16000u - x; b = 25600u - y; break;
     default: a = y; b = 16000u - x; break;
     }
@@ -2757,6 +2756,8 @@ static void spi3EventThread(void *, wait_result_t) {
             count = c <= 10 ? c : 0;
         }
         unsigned n = 0;
+        const unsigned x_raw0 = ((unsigned)f[0] << 8) | f[1];
+        const unsigned y_raw0 = ((unsigned)f[2] << 8) | f[3];
         for (unsigned i = 0; i < count; i++) {
             const unsigned x = ((unsigned)f[i * 4] << 8) | f[i * 4 + 1];
             const unsigned y = ((unsigned)f[i * 4 + 2] << 8) | f[i * 4 + 3];
@@ -2768,13 +2769,17 @@ static void spi3EventThread(void *, wait_result_t) {
             mapPoint(rotate, x, y, &xs[n], &ys[n]);
             n++;
         }
+        const bool newContact = (n > 0 && !down);
         if (n) {
             native_touch_publish(n, ids, xs, ys);
             reports++;
             down = true;
             lastTouchNs = nowNs;
-            if (n == 1 && (frames % 8) == 0) {
-                kprintf("TSP p dn %d,%d t=%u\n", xs[0], ys[0], (unsigned)(nowNs / 1000000000ULL));
+            if (n == 1 && newContact) {
+                // diag389: log the raw and mapped finger so the corner-tap
+                // calibration can fit the panel's affine mapping exactly.
+                kprintf("TSP p dn rx=%u ry=%u dx=%d dy=%d t=%u\n",
+                    x_raw0, y_raw0, xs[0], ys[0], (unsigned)(nowNs / 1000000000ULL));
             }
         } else if (down && validFrame) {
             native_touch_publish(0, ids, xs, ys);
@@ -2787,27 +2792,33 @@ static void spi3EventThread(void *, wait_result_t) {
         gTxReports = reports;
         gTxLastN = n;
         gTxSink = native_touch_sink_ready;
-        static unsigned evDumped;
-        if (!evDumped && nz && f[0] != 0xFF) {
-            evDumped = 1;
-            kprintf("TSP sp0 %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x\n",
-                (unsigned)f[0] | ((unsigned)f[1] << 8) | ((unsigned)f[2] << 16) | ((unsigned)f[3] << 24),
-                (unsigned)f[4] | ((unsigned)f[5] << 8) | ((unsigned)f[6] << 16) | ((unsigned)f[7] << 24),
-                (unsigned)f[8] | ((unsigned)f[9] << 8) | ((unsigned)f[10] << 16) | ((unsigned)f[11] << 24),
-                (unsigned)f[12] | ((unsigned)f[13] << 8) | ((unsigned)f[14] << 16) | ((unsigned)f[15] << 24),
-                (unsigned)f[16] | ((unsigned)f[17] << 8) | ((unsigned)f[18] << 16) | ((unsigned)f[19] << 24),
-                (unsigned)f[20] | ((unsigned)f[21] << 8) | ((unsigned)f[22] << 16) | ((unsigned)f[23] << 24),
-                (unsigned)f[24] | ((unsigned)f[25] << 8) | ((unsigned)f[26] << 16) | ((unsigned)f[27] << 24),
-                (unsigned)f[28] | ((unsigned)f[29] << 8) | ((unsigned)f[30] << 16) | ((unsigned)f[31] << 24),
-                (unsigned)f[32] | ((unsigned)f[33] << 8) | ((unsigned)f[34] << 16) | ((unsigned)f[35] << 24),
-                (unsigned)f[36] | ((unsigned)f[37] << 8) | ((unsigned)f[38] << 16) | ((unsigned)f[39] << 24),
-                (unsigned)f[40] | ((unsigned)f[41] << 8) | ((unsigned)f[42] << 16) | ((unsigned)f[43] << 24),
-                (unsigned)f[44] | ((unsigned)f[45] << 8) | ((unsigned)f[46] << 16) | ((unsigned)f[47] << 24),
-                (unsigned)f[48] | ((unsigned)f[49] << 8) | ((unsigned)f[50] << 16) | ((unsigned)f[51] << 24),
-                (unsigned)f[52] | ((unsigned)f[53] << 8) | ((unsigned)f[54] << 16) | ((unsigned)f[55] << 24),
-                (unsigned)f[56] | ((unsigned)f[57] << 8) | ((unsigned)f[58] << 16) | ((unsigned)f[59] << 24),
-                (unsigned)f[60] | ((unsigned)f[61] << 8) | ((unsigned)f[62] << 16) | ((unsigned)f[63] << 24),
-                (unsigned)f[64] | ((unsigned)f[65] << 8) | ((unsigned)f[66] << 16) | ((unsigned)f[67] << 24));
+        static unsigned evDumps;
+        unsigned evDumpCount = 0;
+        PE_parse_boot_argn("touch-debug", &evDumpCount, sizeof(evDumpCount));
+        // diag390: dump the whole 68-byte frame for the first N downs while
+        // touch-debug=N, so known positions (center vs corner) reveal which
+        // bytes carry the coordinates.
+        if (evDumpCount && evDumps < evDumpCount) {
+            evDumps++;
+            kprintf("TSP sp%u %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x\n",
+                    evDumps,
+                    (unsigned)f[0] | ((unsigned)f[1] << 8) | ((unsigned)f[2] << 16) | ((unsigned)f[3] << 24),
+                    (unsigned)f[4] | ((unsigned)f[5] << 8) | ((unsigned)f[6] << 16) | ((unsigned)f[7] << 24),
+                    (unsigned)f[8] | ((unsigned)f[9] << 8) | ((unsigned)f[10] << 16) | ((unsigned)f[11] << 24),
+                    (unsigned)f[12] | ((unsigned)f[13] << 8) | ((unsigned)f[14] << 16) | ((unsigned)f[15] << 24),
+                    (unsigned)f[16] | ((unsigned)f[17] << 8) | ((unsigned)f[18] << 16) | ((unsigned)f[19] << 24),
+                    (unsigned)f[20] | ((unsigned)f[21] << 8) | ((unsigned)f[22] << 16) | ((unsigned)f[23] << 24),
+                    (unsigned)f[24] | ((unsigned)f[25] << 8) | ((unsigned)f[26] << 16) | ((unsigned)f[27] << 24),
+                    (unsigned)f[28] | ((unsigned)f[29] << 8) | ((unsigned)f[30] << 16) | ((unsigned)f[31] << 24),
+                    (unsigned)f[32] | ((unsigned)f[33] << 8) | ((unsigned)f[34] << 16) | ((unsigned)f[35] << 24),
+                    (unsigned)f[36] | ((unsigned)f[37] << 8) | ((unsigned)f[38] << 16) | ((unsigned)f[39] << 24),
+                    (unsigned)f[40] | ((unsigned)f[41] << 8) | ((unsigned)f[42] << 16) | ((unsigned)f[43] << 24),
+                    (unsigned)f[44] | ((unsigned)f[45] << 8) | ((unsigned)f[46] << 16) | ((unsigned)f[47] << 24),
+                    (unsigned)f[48] | ((unsigned)f[49] << 8) | ((unsigned)f[50] << 16) | ((unsigned)f[51] << 24),
+                    (unsigned)f[52] | ((unsigned)f[53] << 8) | ((unsigned)f[54] << 16) | ((unsigned)f[55] << 24),
+                    (unsigned)f[56] | ((unsigned)f[57] << 8) | ((unsigned)f[58] << 16) | ((unsigned)f[59] << 24),
+                    (unsigned)f[60] | ((unsigned)f[61] << 8) | ((unsigned)f[62] << 16) | ((unsigned)f[63] << 24),
+                    (unsigned)f[64] | ((unsigned)f[65] << 8) | ((unsigned)f[66] << 16) | ((unsigned)f[67] << 24));
         }
         if (frames <= 6 || (frames % 200) == 0) {
             kprintf("TSP sp3 f=%u cnt=%u n=%u r=%02x%02x%02x%02x%02x%02x%02x%02x\n",
