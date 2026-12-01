@@ -6,6 +6,7 @@
 // 32-pin banks. Only the identify stage of the official protocol runs here.
 #include <IOKit/IOMemoryDescriptor.h>
 #include <IOKit/IOLib.h>
+#include <kern/clock.h>
 #include <kern/thread.h>
 #include <pexpert/pexpert.h>
 extern "C" {
@@ -17,7 +18,13 @@ extern "C" {
 // package/TouchState.cpp: coherent finger set for the HID digitizer.
 void native_touch_publish(unsigned count, const int *ids, const int *xs, const int *ys);
 extern volatile uint32_t native_touch_sink_ready;
+// Booter memory size and the ArmCpu secondary bring-up evidence.
+uint64_t ml_get_booter_memory_size(void);
+extern volatile uint32_t armcpu_smp_step[8];
+extern volatile uint32_t armcpu_smp_fail[8];
+extern volatile int32_t armcpu_smp_psci_rc[8];
 }
+extern vm_offset_t mem_size;   // osfmk/arm64/arm_vm_init.c: physical memory seen by pmap
 
 namespace {
 
@@ -2646,10 +2653,25 @@ static void spi3EventThread(void *, wait_result_t) {
     static int ids[16], xs[16], ys[16];
     unsigned frames = 0, reports = 0;
     bool down = false;
+    uint64_t lastTouchNs = 0;
     uint8_t f[68];
     unsigned prev = 1;
     for (;;) {
+        uint64_t nowTicks = 0, nowNs = 0;
+        clock_get_uptime(&nowTicks);
+        absolutetime_to_nanoseconds(nowTicks, &nowNs);
         unsigned v = g.getIn(4) ? 1u : 0u;
+        // diag373: if a lift frame is missed the HID finger would stay down
+        // and iOS turns every tap into a long press (home-screen jiggle).
+        // Frames arrive at the report rate while a finger is held, so silence
+        // for 50 ms means the touch has ended; publish the tip-up ourselves.
+        if (down && lastTouchNs != 0 && nowNs > lastTouchNs + 50000000ULL) {
+            native_touch_publish(0, ids, xs, ys);
+            reports++;
+            down = false;
+            gTxReports = reports;
+            gTxLastN = 0;
+        }
         if (prev && !v) {
             gEvLow++;
         }
@@ -2710,6 +2732,7 @@ static void spi3EventThread(void *, wait_result_t) {
             native_touch_publish(n, ids, xs, ys);
             reports++;
             down = true;
+            lastTouchNs = nowNs;
         } else if (down) {
             native_touch_publish(0, ids, xs, ys);
             reports++;
@@ -3116,6 +3139,13 @@ static void hwProbe(void) {
         lm ? *reinterpret_cast<volatile uint32_t *>(lm + 0x50) : 0u,
         bm ? *reinterpret_cast<volatile uint32_t *>(bm + 0x30) : 0u,
         g.getIn(4) ? 1u : 0u);
+    kprintf("TSP smp mem=%lluMB boot=%lluMB step=%u/%u/%u/%u/%u/%u/%u/%u fail=%u/%u/%u/%u rc=%d/%d/%d\n",
+        (unsigned long long)(mem_size >> 20),
+        (unsigned long long)(ml_get_booter_memory_size() >> 20),
+        armcpu_smp_step[0], armcpu_smp_step[1], armcpu_smp_step[2], armcpu_smp_step[3],
+        armcpu_smp_step[4], armcpu_smp_step[5], armcpu_smp_step[6], armcpu_smp_step[7],
+        armcpu_smp_fail[1], armcpu_smp_fail[2], armcpu_smp_fail[3], armcpu_smp_fail[4],
+        (int)armcpu_smp_psci_rc[1], (int)armcpu_smp_psci_rc[2], (int)armcpu_smp_psci_rc[3]);
     g.close();
     gTlm[6] = best;
     kprintf("TSP hw g=%08x/%08x st=%08x p=%08x ok=%u spi3=1\n",
@@ -3727,8 +3757,10 @@ static void lateLoop(void *, wait_result_t) {
                 // Keep the desktop visible and any panic screen readable:
                 // one compact line instead of the 30-line dump.
                 if (gSpi3Attached) {
-                    kprintf("TSP ev t=%u low=%u fr=%u nz=%u tx=%u/%u n=%u\n",
-                        t, gEvLow, gEvFrames, gEvNz, gTxFrames, gTxReports, gTxLastN);
+                    kprintf("TSP ev t=%u low=%u fr=%u nz=%u tx=%u/%u n=%u smp=%u/%u/%u/%u\n",
+                        t, gEvLow, gEvFrames, gEvNz, gTxFrames, gTxReports, gTxLastN,
+                        armcpu_smp_step[1], armcpu_smp_step[2], armcpu_smp_step[3],
+                        armcpu_smp_step[4]);
                 } else {
                     printSummary(t);
                 }

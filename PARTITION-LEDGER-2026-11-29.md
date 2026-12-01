@@ -159,3 +159,27 @@ b 槽已被 LK_AB 标记为 unbootable；当前活动槽 a。
 - diag364 起 `spi3EventThread` 已接现有解码与 `native_touch_publish`：INT 低电平期间持续弹 68 B 帧，校验和 `sum&0xff==0`、点数在 `frame[52]`，x/y 大端，`touch-rotate` 映射后发布 HID
 - 待办：用户触摸时观察 `TSP sp3 f=… cnt=… n=…` 与 summary `tx=frames/reports`；若坐标异常，按原始帧（`r=` 前 8 字节）校准偏移
 - 已知写入限制仅用于诊断项：多包 71 B 写仍会在第 3 包丢数据（`l5 w71 m16=25`），正式流程已全部改为 16 B 单包写，不再受影响
+
+## 9. CPU / 内存 / 启动耗时（2026-11-30 晚）
+
+- 硬件：MT6835（天玑 6400），**8 核** = 6×Cortex-A55（MPIDR 0x000–0x500）+ 2×Cortex-A76（0x600/0x700）；**8 GB** 内存（Android `MemTotal 7,969,296 kB`）
+- diag368（`sheng-smp=1`）实测：`TSP smp mem=0MB step=0/7/7/7/0/0/0/0` —— 只起了 **CPU0–3 共 4 核**
+- 根因：内核按 `ARM64_BOARD_CONFIG_BCM2837` 构建（XNU 基线配置），该 board config 里 `MAX_CPUS 4`、`MAX_CPU_CLUSTERS 1`；XNU 的 CPU 拓扑只登记 4 个，`ml_get_cpu_number()` 对其余 MPIDR 返回 -1，`ArmCpu::probe` 因此跳过 4–7 号核
+- 已改：`board_config.h`（feed 与 `.cache/xnu-work` 两处）BCM2837 段 `MAX_CPUS 4→8`（cluster 仍 1，全部按 SMP 单簇处理，`HAS_CLUSTER=0`）；diag369 全量重编译中
+- 内存打印：`ml_get_booter_memory_size()` 在该端口返回 0；改用 XNU 全局 `mem_size`（`osfmk/arm64/arm_vm_init.c`，非 static）输出 `mem=…MB`
+- 启动慢的事实：`SpringBoard` 在 lateLoop `t≈110`（≈2 分钟）就 dexec，但桌面可交互要在 ~20 分钟后 —— 慢在 SpringBoard 启动阶段，疑似**无 GPU 加速的软件合成/渲染**与根盘窗口 I/O，而非单纯核数
+- 已顺带去掉 `-v`、`-enable_kprintf_spam`（board.toml），减少启动刷屏
+
+### 9.1 8 核实验结论（失败，已回退）
+
+- 把 BCM2837 段 `MAX_CPUS` 改 8 后全量重编（汇编对象也已按新头重编，`start.o/locore.o` 22:56）：内核**在 UEFI 交接后立即挂死**，持久日志无任何新行（kprintf 未初始化），屏幕停在 UEFI 彩条
+- 用同一内核分别试了 `sheng-smp=1`、`sheng-smp=0`、以及去掉 entry/console 补丁，全部同样卡住 → **不是 SMP，也不是补丁**，是 MAX_CPUS=8 内核本身早期问题
+- 已回退 `MAX_CPUS` 4 并全量重编；8 核需要后续单独排查（干净重编 / 专用 board config / start.s 与 pmap 静态布局），不能直接改一个宏就上
+- 内存：硬件 8 GB；`ml_get_booter_memory_size()` 在该端口为 0，改用全局 `mem_size`（新内核会打印 `TSP smp mem=…`）；启动慢的主因不是核数（4 核时用户体感同样慢），更像无 GPU 加速的 SpringBoard 软件渲染/根盘 I/O
+
+### 9.2 主屏“抖动/减号”= 长按误判（diag373 修复）
+
+- 症状：轻点/滑动被识别成长按，主屏所有图标出现减号（iOS 编辑模式）
+- 日志证据：按下/抬起帧都在发（`cnt=1` 后跟 `cnt=0`，`tx` 计数成对）；但**只要漏掉一次抬起帧，HID 手指就会一直按住**，之后所有触摸都被当成拖动/长按
+- 修复：事件线程加 **50 ms 静默自动抬起**——按住/滑动时固件帧率 ~120 Hz，不会误抬；抬手后若抬起帧丢失，则以最后坐标补发 tip-up
+- 同时把无 GPU 加速的启动瓶颈列为下一步：用墙钟打点量化 UEFI→内核→SpringBoard→锁屏→桌面各阶段
