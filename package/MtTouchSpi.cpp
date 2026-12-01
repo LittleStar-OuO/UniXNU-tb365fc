@@ -2752,17 +2752,23 @@ static void spi3EventThread(void *, wait_result_t) {
         }
         gEvFrames++;
         unsigned cks = 0;
+        bool blank = true;
         for (unsigned i = 0; i < infoSize; i++) {
             cks += f[i];
+            if (f[i] != 0xFF) {
+                blank = false;
+            }
         }
         unsigned count = 0;
         const uint8_t cb = f[infoSize - 16];
-        // An all-0xFF read is the empty stack, not a lift: releasing on it
-        // split every swipe into taps. Only a checksum-valid frame with
-        // count 0 is a real lift; otherwise the 50 ms silence watchdog ends
-        // the touch.
-        const bool validFrame = ((cks & 0xFF) == 0 && cb != 0xFF);
-        if (validFrame) {
+        // The vendor parser treats a point-count byte of 0xFF as "no touch"
+        // and 0xFF count with a valid checksum is the FW's leave frame; an
+        // empty stack read is all 0xFF (no coordinates, checksum not zero).
+        // Rejecting every 0xFF count dropped the leave frames and merged
+        // consecutive taps into one held drag; the 300 ms watchdog is now
+        // only the fallback when the FW sends nothing at all.
+        const bool validFrame = ((cks & 0xFF) == 0 && !blank);
+        if (validFrame && cb != 0xFF) {
             const unsigned c = cb & 0x0Fu;
             count = c <= 10 ? c : 0;
         }
