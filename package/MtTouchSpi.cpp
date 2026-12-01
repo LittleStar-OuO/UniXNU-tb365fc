@@ -116,6 +116,7 @@ static bool gSpi3Attached;      // diag340: ZF runs over SPI3, keep pins muxed
 // diag341: continuous event-stack sampling over the attached SPI3 transport.
 static volatile unsigned gEvLow, gEvFrames, gEvNz, gEvF0, gEvF1;
 static volatile unsigned gEvLowSamples;   // diag386: INT-low polls while touching
+static volatile unsigned gEvPinLow;        // diag392: pin low without a fresh edge
 static unsigned gPreWake;       // 0 none, 1 0xff flood with CS held, 2 INT low pulse
 
 // Last sweep results, reprinted periodically so they stay on the overlay
@@ -1491,9 +1492,11 @@ static void hxPipeRead(Gpio *g, uint8_t pipe, uint8_t *out, unsigned len) {
 static void mapPoint(unsigned rotate, unsigned x, unsigned y, int *dx, int *dy) {
     unsigned a = x, b = y;
     switch (rotate & 3u) {
+    // diag391 calibration: center/left-top/right-top raw taps came back as
+    // (8270,13370), (730,830), (15440,460), which land on those corners only
+    // with no rotation at all. 90 deg put them on the right edge, which is
+    // also why swipes felt axis-swapped.
     case 0: a = x; b = y; break;
-    // diag387 confirmed this assignment: taps land (misaligned) but are
-    // consumed by iOS; the identity mapping produced taps in empty areas.
     case 1: a = 25600u - y; b = x; break;
     case 2: a = 16000u - x; b = 25600u - y; break;
     default: a = y; b = 16000u - x; break;
@@ -2681,13 +2684,21 @@ static void spi3EventThread(void *, wait_result_t) {
         absolutetime_to_nanoseconds(nowTicks, &nowNs);
         unsigned v;
         if (eint) {
-            // 0 = a falling edge is latched in STAT; ack it now so the next
-            // pulse is not lost while the stack is drained.
-            v = (eint[0] & eintBit) ? 0u : 1u;
-            if (!v) {
+            // diag392: the controller either pulses INT (short edge, kept in
+            // EINT STAT) or holds it low until the stack is drained. Draining
+            // on the edge alone stalled the stack: the FW re-pulsed at 10 Hz
+            // and replayed one frame for 40 s. Pop while either says "data
+            // pending", and ack the edge as soon as it is seen.
+            const unsigned latch = (eint[0] & eintBit) ? 1u : 0u;
+            if (latch) {
                 eint[0x040 / 4] = eintBit;
                 gEvLowSamples++;
             }
+            const unsigned pinHigh = g.getIn(4) ? 1u : 0u;
+            if (!pinHigh && !latch) {
+                gEvPinLow++;
+            }
+            v = (pinHigh && !latch) ? 1u : 0u;
         } else {
             v = g.getIn(4) ? 1u : 0u;
             if (!v) {
@@ -2819,6 +2830,26 @@ static void spi3EventThread(void *, wait_result_t) {
                     (unsigned)f[56] | ((unsigned)f[57] << 8) | ((unsigned)f[58] << 16) | ((unsigned)f[59] << 24),
                     (unsigned)f[60] | ((unsigned)f[61] << 8) | ((unsigned)f[62] << 16) | ((unsigned)f[63] << 24),
                     (unsigned)f[64] | ((unsigned)f[65] << 8) | ((unsigned)f[66] << 16) | ((unsigned)f[67] << 24));
+        }
+        // diag392: a frame that repeats the same finger position was replayed
+        // for minutes in diag391 while the panel was tapped elsewhere. Track
+        // the run so the log shows whether the FW is stalled or the user is
+        // simply holding still.
+        static uint8_t sameXY[8];
+        static unsigned sameN, sameRun;
+        const bool samePos = (n > 0 && n == sameN && f[0] == sameXY[0] &&
+            f[1] == sameXY[1] && f[2] == sameXY[2] && f[3] == sameXY[3]);
+        if (samePos) {
+            sameRun++;
+        } else {
+            sameRun = 0;
+            for (unsigned i = 0; i < 8; i++) {
+                sameXY[i] = f[i];
+            }
+        }
+        sameN = n;
+        if (sameRun && (sameRun % 200) == 0) {
+            kprintf("TSP stuck r=%u t=%u\n", sameRun, (unsigned)(nowNs / 1000000000ULL));
         }
         if (frames <= 6 || (frames % 200) == 0) {
             kprintf("TSP sp3 f=%u cnt=%u n=%u r=%02x%02x%02x%02x%02x%02x%02x%02x\n",
@@ -3824,9 +3855,9 @@ static void lateLoop(void *, wait_result_t) {
                     uint64_t nt = 0, nns = 0;
                     clock_get_uptime(&nt);
                     absolutetime_to_nanoseconds(nt, &nns);
-                    kprintf("TSP ev t=%u up=%llu low=%u ls=%u fr=%u nz=%u tx=%u/%u n=%u smp=%u/%u/%u/%u s=%u h=%u\n",
+                    kprintf("TSP ev t=%u up=%llu low=%u ls=%u pl=%u fr=%u nz=%u tx=%u/%u n=%u smp=%u/%u/%u/%u s=%u h=%u\n",
                         t, (unsigned long long)((nns - t0ns) / 1000000000ULL),
-                        gEvLow, gEvLowSamples, gEvFrames, gEvNz, gTxFrames, gTxReports, gTxLastN,
+                        gEvLow, gEvLowSamples, gEvPinLow, gEvFrames, gEvNz, gTxFrames, gTxReports, gTxLastN,
                         armcpu_smp_step[1], armcpu_smp_step[2], armcpu_smp_step[3],
                         armcpu_smp_step[4], gTxSink, native_touch_hid_reports);
                 } else {
