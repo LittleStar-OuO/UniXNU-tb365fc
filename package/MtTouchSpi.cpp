@@ -2712,7 +2712,12 @@ static void spi3EventThread(void *, wait_result_t) {
         }
         unsigned count = 0;
         const uint8_t cb = f[infoSize - 16];
-        if ((cks & 0xFF) == 0 && cb != 0xFF) {
+        // An all-0xFF read is the empty stack, not a lift: releasing on it
+        // split every swipe into taps. Only a checksum-valid frame with
+        // count 0 is a real lift; otherwise the 50 ms silence watchdog ends
+        // the touch.
+        const bool validFrame = ((cks & 0xFF) == 0 && cb != 0xFF);
+        if (validFrame) {
             const unsigned c = cb & 0x0Fu;
             count = c <= 10 ? c : 0;
         }
@@ -2733,7 +2738,7 @@ static void spi3EventThread(void *, wait_result_t) {
             reports++;
             down = true;
             lastTouchNs = nowNs;
-        } else if (down) {
+        } else if (down && validFrame) {
             native_touch_publish(0, ids, xs, ys);
             reports++;
             down = false;
@@ -3710,6 +3715,11 @@ static void lateLoop(void *, wait_result_t) {
         gAutoMode = m;
     }
     kprintf ("TSP args bcb='%s' d=%u m=%d\n", gBcb, gBcbDelay, gAutoMode);
+    // Wall clock for boot-phase timing: every ev line reports seconds since
+    // lateLoop started, and the mcopy/SpringBoard lines interleave with it.
+    uint64_t t0ticks = 0, t0ns = 0;
+    clock_get_uptime(&t0ticks);
+    absolutetime_to_nanoseconds(t0ticks, &t0ns);
     bool padDone = false;
     for (unsigned i = 0; ; i++) {
         IOSleep(10000);
@@ -3757,8 +3767,12 @@ static void lateLoop(void *, wait_result_t) {
                 // Keep the desktop visible and any panic screen readable:
                 // one compact line instead of the 30-line dump.
                 if (gSpi3Attached) {
-                    kprintf("TSP ev t=%u low=%u fr=%u nz=%u tx=%u/%u n=%u smp=%u/%u/%u/%u\n",
-                        t, gEvLow, gEvFrames, gEvNz, gTxFrames, gTxReports, gTxLastN,
+                    uint64_t nt = 0, nns = 0;
+                    clock_get_uptime(&nt);
+                    absolutetime_to_nanoseconds(nt, &nns);
+                    kprintf("TSP ev t=%u up=%llu low=%u fr=%u nz=%u tx=%u/%u n=%u smp=%u/%u/%u/%u\n",
+                        t, (unsigned long long)((nns - t0ns) / 1000000000ULL),
+                        gEvLow, gEvFrames, gEvNz, gTxFrames, gTxReports, gTxLastN,
                         armcpu_smp_step[1], armcpu_smp_step[2], armcpu_smp_step[3],
                         armcpu_smp_step[4]);
                 } else {
