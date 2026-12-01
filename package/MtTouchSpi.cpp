@@ -18,6 +18,7 @@ extern "C" {
 // package/TouchState.cpp: coherent finger set for the HID digitizer.
 void native_touch_publish(unsigned count, const int *ids, const int *xs, const int *ys);
 extern volatile uint32_t native_touch_sink_ready;
+extern volatile uint32_t native_touch_hid_reports;
 // Booter memory size and the ArmCpu secondary bring-up evidence.
 uint64_t ml_get_booter_memory_size(void);
 extern volatile uint32_t armcpu_smp_step[8];
@@ -114,6 +115,7 @@ static unsigned gRstMode;       // 0 pulse low-high, 1 held low, 2 pulse high-lo
 static bool gSpi3Attached;      // diag340: ZF runs over SPI3, keep pins muxed
 // diag341: continuous event-stack sampling over the attached SPI3 transport.
 static volatile unsigned gEvLow, gEvFrames, gEvNz, gEvF0, gEvF1;
+static volatile unsigned gEvLowSamples;   // diag386: INT-low polls while touching
 static unsigned gPreWake;       // 0 none, 1 0xff flood with CS held, 2 INT low pulse
 
 // Last sweep results, reprinted periodically so they stay on the overlay
@@ -1490,7 +1492,10 @@ static void mapPoint(unsigned rotate, unsigned x, unsigned y, int *dx, int *dy) 
     unsigned a = x, b = y;
     switch (rotate & 3u) {
     case 0: a = x; b = y; break;
-    case 1: a = 25600u - y; b = x; break;
+    // diag388: the HX83122 raw frame's first value is the portrait *height*
+    // and the second the width, opposite to the first assumption; swapping
+    // them turns the reported left/right ↔ up/down swap into the real axes.
+    case 1: a = 25600u - x; b = y; break;
     case 2: a = 16000u - x; b = 25600u - y; break;
     default: a = y; b = 16000u - x; break;
     }
@@ -2647,6 +2652,21 @@ static void spi3EventThread(void *, wait_result_t) {
     }
     g.setMode(4, 0);
     g.setDirIn(4);
+    // diag387: the touch INT is a short pulse; polling the pin misses nearly
+    // every report. MT6835 maps GPIO4 to EINT4 in instance 2 (eint-s at
+    // 0x11DE0000, pins table "4 2 4 1"), whose status register latches the
+    // falling edge until acked. Poll that instead (generic mtk-eint regs).
+    vm_offset_t eintMap = ml_io_map(0x11DE0000ULL, 0x1000);
+    volatile uint32_t *eint = reinterpret_cast<volatile uint32_t *>(eintMap);
+    const uint32_t eintBit = 1u << 4;
+    if (eint) {
+        eint[0x0C0 / 4] = eintBit;         // mask
+        eint[0x1C0 / 4] = eintBit;         // edge sensitive
+        eint[0x380 / 4] = eintBit;         // falling edge
+        eint[0x400 / 4] = 0xffffffffu;     // domain enable, port 0
+        eint[0x040 / 4] = eintBit;         // ack stale
+        eint[0x100 / 4] = eintBit;         // unmask
+    }
     unsigned rotate = 1;
     PE_parse_boot_argn("touch-rotate", &rotate, sizeof(rotate));
     const unsigned infoSize = 68;
@@ -2660,17 +2680,32 @@ static void spi3EventThread(void *, wait_result_t) {
         uint64_t nowTicks = 0, nowNs = 0;
         clock_get_uptime(&nowTicks);
         absolutetime_to_nanoseconds(nowTicks, &nowNs);
-        unsigned v = g.getIn(4) ? 1u : 0u;
-        // diag373: if a lift frame is missed the HID finger would stay down
-        // and iOS turns every tap into a long press (home-screen jiggle).
-        // Frames arrive at the report rate while a finger is held, so silence
-        // for 50 ms means the touch has ended; publish the tip-up ourselves.
-        if (down && lastTouchNs != 0 && nowNs > lastTouchNs + 50000000ULL) {
+        unsigned v;
+        if (eint) {
+            // 0 = a falling edge is latched in STAT; ack it now so the next
+            // pulse is not lost while the stack is drained.
+            v = (eint[0] & eintBit) ? 0u : 1u;
+            if (!v) {
+                eint[0x040 / 4] = eintBit;
+                gEvLowSamples++;
+            }
+        } else {
+            v = g.getIn(4) ? 1u : 0u;
+            if (!v) {
+                gEvLowSamples++;
+            }
+        }
+        // The HX event stack reports on state changes, not at the report
+        // rate: during a hold or slow swipe the frames are sparse. A 50 ms
+        // silence released mid-gesture (taps only, no swipes); 300 ms keeps
+        // a gesture alive while staying below iOS's ~500 ms long-press.
+        if (down && lastTouchNs != 0 && nowNs > lastTouchNs + 300000000ULL) {
             native_touch_publish(0, ids, xs, ys);
             reports++;
             down = false;
             gTxReports = reports;
             gTxLastN = 0;
+            kprintf("TSP p up t=%u\n", (unsigned)(nowNs / 1000000000ULL));
         }
         if (prev && !v) {
             gEvLow++;
@@ -2738,10 +2773,14 @@ static void spi3EventThread(void *, wait_result_t) {
             reports++;
             down = true;
             lastTouchNs = nowNs;
+            if (n == 1 && (frames % 8) == 0) {
+                kprintf("TSP p dn %d,%d t=%u\n", xs[0], ys[0], (unsigned)(nowNs / 1000000000ULL));
+            }
         } else if (down && validFrame) {
             native_touch_publish(0, ids, xs, ys);
             reports++;
             down = false;
+            kprintf("TSP p upf t=%u\n", (unsigned)(nowNs / 1000000000ULL));
         }
         frames++;
         gTxFrames = frames;
@@ -2774,7 +2813,11 @@ static void spi3EventThread(void *, wait_result_t) {
             kprintf("TSP sp3 f=%u cnt=%u n=%u r=%02x%02x%02x%02x%02x%02x%02x%02x\n",
                 frames, count, n, f[0], f[1], f[2], f[3], f[4], f[5], f[6], f[7]);
         }
-        IOSleep(6);
+        // diag386: INT is level while the stack holds data; sleeping 6 ms
+        // after every frame missed most of a movement burst. Read data
+        // frames back-to-back and throttle only on an empty read.
+        const bool emptyFrame = (f[0] == 0xFF && f[1] == 0xFF && f[2] == 0xFF);
+        IOSleep(emptyFrame ? 6 : 1);
     }
 }
 // diag338: the persistent log is a ring, so the one-shot matrix result is
@@ -3770,11 +3813,11 @@ static void lateLoop(void *, wait_result_t) {
                     uint64_t nt = 0, nns = 0;
                     clock_get_uptime(&nt);
                     absolutetime_to_nanoseconds(nt, &nns);
-                    kprintf("TSP ev t=%u up=%llu low=%u fr=%u nz=%u tx=%u/%u n=%u smp=%u/%u/%u/%u\n",
+                    kprintf("TSP ev t=%u up=%llu low=%u ls=%u fr=%u nz=%u tx=%u/%u n=%u smp=%u/%u/%u/%u s=%u h=%u\n",
                         t, (unsigned long long)((nns - t0ns) / 1000000000ULL),
-                        gEvLow, gEvFrames, gEvNz, gTxFrames, gTxReports, gTxLastN,
+                        gEvLow, gEvLowSamples, gEvFrames, gEvNz, gTxFrames, gTxReports, gTxLastN,
                         armcpu_smp_step[1], armcpu_smp_step[2], armcpu_smp_step[3],
-                        armcpu_smp_step[4]);
+                        armcpu_smp_step[4], gTxSink, native_touch_hid_reports);
                 } else {
                     printSummary(t);
                 }
