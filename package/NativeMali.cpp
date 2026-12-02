@@ -793,6 +793,21 @@ bool NativeMaliService::bringUp()
     return core && core->up;
 }
 
+// The display's GPU hand-off lives in GopFramebuffer's NativeGOPPresenter
+// (NativeGOPWire.h): a finished frame is offered to this client, whose GPU
+// copies it into the scanout mapping and completes it. The plug-in speaks the
+// Mali UAPI's MALI_GOP/MALI_LOG selectors and its mali_gop_in/out records;
+// the layouts equal NGPMode/NGPWait/NGPSwap/NGPComplete field for field.
+extern "C" IOReturn native_gop_handoff_call(uint32_t op, task_t task,
+    const void *in, size_t inSize, void *out, size_t outSize);
+extern "C" IOMemoryDescriptor *native_gop_handoff_memory(void);
+struct MaliGopIn { uint32_t op, status; uint64_t arg; };
+struct MaliGopMode { uint32_t version, format; uint64_t width, height, stride, bytes; };
+struct MaliGopSwap { uint64_t sequence, address, bytes, stride; uint32_t width, height, format, reserved; };
+union MaliGopOut { MaliGopMode mode; MaliGopSwap swap; };
+struct MaliGopWait { uint64_t timeout_ms; };
+struct MaliLogIn { char text[200]; };
+
 class NativeMaliUserClient : public IOUserClient {
     OSDeclareDefaultStructors(NativeMaliUserClient)
 public:
@@ -820,8 +835,16 @@ public:
         IOExternalMethodArguments *arguments);
     static IOReturn sQueryParam(OSObject *target, void *reference,
         IOExternalMethodArguments *arguments);
+    // The Metal plug-in's non-Vulkan calls, at the selectors of the Mali UAPI
+    // it is built against (MaliMetal's gpu/probe/mali_uapi.h): MALI_LOG (a
+    // line for the kernel console) and MALI_GOP (the display's GPU hand-off).
+    static IOReturn sLog(OSObject *target, void *reference,
+        IOExternalMethodArguments *arguments);
+    static IOReturn sGop(OSObject *target, void *reference,
+        IOExternalMethodArguments *arguments);
 
     MaliCore *core = nullptr;
+    task_t task = TASK_NULL;   // the caller, for the display hand-off's per-task frame mapping
 };
 
 OSDefineMetaClassAndStructors(NativeMaliUserClient, IOUserClient)
@@ -873,7 +896,14 @@ extern "C" IOReturn native_mali_new_user_client(IOService *provider,
 bool NativeMaliUserClient::initWithTask(task_t owningTask, void *securityID,
     UInt32 type, OSDictionary *properties)
 {
-    return IOUserClient::initWithTask(owningTask, securityID, type, properties);
+    if (!IOUserClient::initWithTask(owningTask, securityID, type, properties)) {
+        return false;
+    }
+    task = owningTask;
+    if (task) {
+        task_reference(task);
+    }
+    return true;
 }
 
 bool NativeMaliUserClient::start(IOService *provider)
@@ -888,6 +918,10 @@ bool NativeMaliUserClient::start(IOService *provider)
 IOReturn NativeMaliUserClient::clientClose()
 {
     core = nullptr;
+    if (task) {
+        task_deallocate(task);
+        task = TASK_NULL;
+    }
     return kIOReturnSuccess;
 }
 
@@ -903,6 +937,17 @@ IOReturn NativeMaliUserClient::clientMemoryForType(UInt32 type,
     *memory = nullptr;
     if (!core || !core->up) {
         return kIOReturnNotReady;
+    }
+    // The Metal plug-in maps the scanout with MALI_MAP_SCANOUT (0x40000000);
+    // NGP's own type 1 is accepted too. The descriptor is the display's
+    // presenter memory (GopFramebuffer), writable for the GPU's frame copy.
+    if (type == 0x40000000u || type == 1) {
+        IOMemoryDescriptor *scanout = native_gop_handoff_memory();
+        if (!scanout) {
+            return kIOReturnNotReady;
+        }
+        *memory = scanout;
+        return kIOReturnSuccess;
     }
     const int h = static_cast<int>(type) - 1;
     if (h < 0 || h >= MaliDevice::kMaxBo || !core->dev.bo[h].used) {
@@ -1098,6 +1143,76 @@ IOReturn NativeMaliUserClient::sQueryParam(OSObject *target, void *,
     return kIOReturnSuccess;
 }
 
+// The Metal plug-in's MALI_LOG (13): a line from a sandboxed process for the
+// kernel console (the persistent log), and MALI_GOP (14): the display's GPU
+// hand-off, forwarded to GopFramebuffer's NativeGOPPresenter with the same
+// records (reached through the accelerator connection the discovery handed it).
+IOReturn NativeMaliUserClient::sLog(OSObject *target, void *,
+    IOExternalMethodArguments *arguments)
+{
+    NativeMaliUserClient *client = maliClientOf(target);
+    if (!client || !arguments || !arguments->structureInput ||
+        !arguments->structureInputSize || arguments->structureInputSize > 200) {
+        return kIOReturnBadArgument;
+    }
+    const char *text =
+        reinterpret_cast<const char *>(arguments->structureInput);
+    if (text[arguments->structureInputSize - 1] != '\0') {
+        return kIOReturnBadArgument;
+    }
+    kprintf("mali: user: %s\n", text);
+    return kIOReturnSuccess;
+}
+
+IOReturn NativeMaliUserClient::sGop(OSObject *target, void *,
+    IOExternalMethodArguments *arguments)
+{
+    NativeMaliUserClient *client = maliClientOf(target);
+    if (!client || !client->task || !arguments || !arguments->structureInput ||
+        arguments->structureInputSize < sizeof(MaliGopIn)) {
+        return kIOReturnBadArgument;
+    }
+    const MaliGopIn *in =
+        reinterpret_cast<const MaliGopIn *>(arguments->structureInput);
+    if (in->op == 0) {          // mode
+        MaliGopMode mode = {};
+        IOReturn r = native_gop_handoff_call(0, client->task, nullptr, 0,
+            &mode, sizeof(mode));
+        if (r != kIOReturnSuccess) {
+            return r;
+        }
+        if (!arguments->structureOutput ||
+            arguments->structureOutputSize < sizeof(mode)) {
+            return kIOReturnBadArgument;
+        }
+        *reinterpret_cast<MaliGopMode *>(arguments->structureOutput) = mode;
+        return kIOReturnSuccess;
+    }
+    if (in->op == 2) {          // wait for a finished frame
+        MaliGopWait wait = { in->arg };
+        MaliGopSwap swap = {};
+        IOReturn r = native_gop_handoff_call(2, client->task, &wait,
+            sizeof(wait), &swap, sizeof(swap));
+        if (r != kIOReturnSuccess) {
+            return r;
+        }
+        if (!arguments->structureOutput ||
+            arguments->structureOutputSize < sizeof(swap)) {
+            return kIOReturnBadArgument;
+        }
+        *reinterpret_cast<MaliGopSwap *>(arguments->structureOutput) = swap;
+        return kIOReturnSuccess;
+    }
+    if (in->op == 3) {          // complete
+        struct { uint64_t sequence; uint32_t status, reserved; } complete = {
+            in->arg, in->status, 0
+        };
+        return native_gop_handoff_call(3, client->task, &complete,
+            sizeof(complete), nullptr, 0);
+    }
+    return kIOReturnUnsupported;
+}
+
 static const IOExternalMethodDispatch kMaliMethods[] = {
     { NativeMaliUserClient::sQuery, 0, sizeof(MaliAbiParams), 0, sizeof(MaliAbiParams) },
     { NativeMaliUserClient::sBoAlloc, 0, sizeof(MaliAbiBoAllocRequest), 0, sizeof(MaliAbiHandle) },
@@ -1112,6 +1227,17 @@ IOReturn NativeMaliUserClient::externalMethod(uint32_t selector,
     IOExternalMethodArguments *arguments, IOExternalMethodDispatch *, OSObject *target,
     void *)
 {
+    // MALI_LOG and MALI_GOP from the Mali UAPI the Metal plug-in was built
+    // against. The Vulkan path keeps our own selectors 1..7 below.
+    static const IOExternalMethodDispatch kMaliExtra[] = {
+        { NativeMaliUserClient::sLog, 0, sizeof(MaliLogIn), 0, 0 },
+        { NativeMaliUserClient::sGop, 0, sizeof(MaliGopIn), 0, sizeof(MaliGopOut) },
+    };
+    if (selector == 13 || selector == 14) {
+        return IOUserClient::externalMethod(selector, arguments,
+            const_cast<IOExternalMethodDispatch *>(&kMaliExtra[selector - 13]),
+            target, nullptr);
+    }
     if (selector < kMaliAbiMethodQuery || selector > kMaliAbiMethodQueryParam) {
         return kIOReturnUnsupported;
     }
