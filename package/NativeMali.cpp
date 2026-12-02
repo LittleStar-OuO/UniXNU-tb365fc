@@ -647,6 +647,10 @@ void gpuJobProbe(volatile uint32_t *g)
 
 void probe(void)
 {
+    // Breadcrumbs with an immediate log snapshot: the GPU bring-up has panicked
+    // the boot when started early, and an early crash otherwise leaves no log.
+    kprintf("d170 mp probe enter\n");
+    if (native_boot_log_flush) native_boot_log_flush();
     Window top, infra, mfg, spm, gpu;
     if (!mapWindow(0x10000000, 0x1000, top) ||
         !mapWindow(0x10001000, 0x1000, infra) ||
@@ -669,6 +673,7 @@ void probe(void)
         r32(infra.base, 0xc64), r32(infra.base, 0xca4),
         r32(infra.base, 0xc4c), r32(infra.base, 0xc5c),
         r32(infra.base, 0xc6c), r32(infra.base, 0xcac));
+    if (native_boot_log_flush) native_boot_log_flush();
 
     uint32_t status = (r32(spm.base, 0xf4c) >> 1) & 0x0f;
     if (status != 0x0f) {

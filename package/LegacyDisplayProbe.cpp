@@ -503,9 +503,6 @@ void native_legacy_display_late_probe(void) {
     native_virtio_input_probe();
     native_shared_window_probe();
     native_qemu_metal_publish();
-    /* Publish the NativeMali service and accelerator: the Metal plug-in
-       discovery (MetalPluginName) and the Mali user client both need them. */
-    native_mali_probe_start();
     IOService *display=pendingLegacyDisplay;if(!display)return;pendingLegacyDisplay=nullptr;
     native_legacy_surface_status=OSKextLoadKextWithIdentifier("com.apple.iokit.IOSurface");
     OSDictionary *matching=IOService::nameMatching("IOCoreSurfaceRoot");

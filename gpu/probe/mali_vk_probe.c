@@ -238,11 +238,5 @@ int main(void)
     probe("BO CPU readback %s (GPU submission not tested)\n", failed ? "FAIL" : "PASS");
     if (g_log)
         fclose(g_log);
-    // Run as init (ngpu-exec=1): the kernel exec'd this binary as PID 1, so the
-    // system continues by becoming launchd in the same process (a forked child
-    // exec fails before launchd exists on this port).
-    if (getpid() == 1) {
-        execl("/sbin/launchd", "launchd", (char *)0);
-    }
     return failed ? 24 : 0;
 }
