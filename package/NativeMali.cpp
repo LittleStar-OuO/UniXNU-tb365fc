@@ -1403,12 +1403,13 @@ void native_mali_service_start(void)
     // attach puts the service in the plane; registerService runs the
     // catalogue match, which is also what adds the instance to its class's
     // instance set -- the set IOServiceMatching resolves class names through.
-    // Without it the Metal discovery's IOServiceMatching("IOAcceleratorES")
-    // finds nothing (diag415: backboardd matched 45+ times, no instance).
+    // The default (asynchronous) match is used: the synchronous option hung
+    // the boot inside the registry when the accelerator registered (diag416:
+    // no launchd exec at all), while the community driver registers plainly.
     IOService *home = IOService::getResourceService();
     bool attached = home && svc->attach(home);
     bool started = attached && svc->start(home);
-    svc->registerService(kIOServiceSynchronous);
+    svc->registerService();
     kprintf("d2sv2 mp a=%d s=%d reg=%d id=%llx\n", attached ? 1 : 0,
         started ? 1 : 0, svc->inPlane(gIOServicePlane) ? 1 : 0,
         svc->getRegistryEntryID());
@@ -1420,8 +1421,10 @@ void native_mali_service_start(void)
         acc->setProperty("MetalPluginClassName", "NativeMaliMetalDevice");
         acc->setProperty("NativeSandboxGrantProcess", maliGrantList());
         bool accAttached = home && acc->attach(home);
+        kprintf("d2s3 mp acc attach=%d\n", accAttached ? 1 : 0);
         bool accStarted = accAttached && acc->start(home);
-        acc->registerService(kIOServiceSynchronous);
+        kprintf("d2s4 mp acc start=%d\n", accStarted ? 1 : 0);
+        acc->registerService();
         kprintf("d2sv3 mp acc a=%d s=%d reg=%d id=%llx\n",
             accAttached ? 1 : 0, accStarted ? 1 : 0,
             acc->inPlane(gIOServicePlane) ? 1 : 0, acc->getRegistryEntryID());
@@ -1438,8 +1441,10 @@ void native_mali_service_start(void)
         maliSvc->setName("MaliService");
         maliSvc->setProperty("NativeSandboxGrantProcess", maliGrantList());
         bool maliAttached = home && maliSvc->attach(home);
+        kprintf("d2s5 mp mali attach=%d\n", maliAttached ? 1 : 0);
         bool maliStarted = maliAttached && maliSvc->start(home);
-        maliSvc->registerService(kIOServiceSynchronous);
+        kprintf("d2s6 mp mali start=%d\n", maliStarted ? 1 : 0);
+        maliSvc->registerService();
         kprintf("d2sv4 mali a=%d s=%d reg=%d id=%llx\n",
             maliAttached ? 1 : 0, maliStarted ? 1 : 0,
             maliSvc->inPlane(gIOServicePlane) ? 1 : 0,
