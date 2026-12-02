@@ -1268,20 +1268,22 @@ IOReturn NativeMaliUserClient::externalMethod(uint32_t selector,
 // discovery finds it, and names the plugin that will implement Metal.
 // The discovery itself (IOServiceMatching("IOAcceleratorES") then a read of
 // MetalPluginName, in the process that starts Metal) is recorded through the
-// copyProperty overrides: nothing else in the kernel sees that step.
+// copyProperty overrides: nothing else in the kernel sees that step. Every
+// key read is logged (capped), so a discovery that asks for a different
+// property is visible too; the registry's bytes trap uses the one-argument
+// form, the serialized trap and copyProperty(plane) the three-argument form.
 static void maliNotePropertyRead(const char *key)
 {
-    if (!key || strcmp(key, "MetalPluginName") != 0) {
-        return;
-    }
     static unsigned reads;
-    if (reads >= 40) {
+    if (!key || reads >= 60) {
         return;
     }
     reads++;
     char name[20] = {};
     proc_selfname(name, sizeof name);
-    kprintf("d2pr metal plugin name read by %s n=%u\n", name, reads);
+    kprintf("d2pr %s read %s by %s n=%u\n",
+        strcmp(key, "MetalPluginName") == 0 ? "plugin-name" : "prop",
+        key, name, reads);
 }
 
 class AGXAccelerator : public IOAcceleratorES {
@@ -1292,6 +1294,12 @@ public:
     OSObject *copyProperty(const OSSymbol *key) const APPLE_KEXT_OVERRIDE;
     OSObject *copyProperty(const OSString *key) const APPLE_KEXT_OVERRIDE;
     OSObject *copyProperty(const char *key) const APPLE_KEXT_OVERRIDE;
+    OSObject *copyProperty(const char *key, const IORegistryPlane *plane,
+        IOOptionBits options) const APPLE_KEXT_OVERRIDE;
+    OSObject *copyProperty(const OSString *key, const IORegistryPlane *plane,
+        IOOptionBits options) const APPLE_KEXT_OVERRIDE;
+    OSObject *copyProperty(const OSSymbol *key, const IORegistryPlane *plane,
+        IOOptionBits options) const APPLE_KEXT_OVERRIDE;
 };
 
 OSDefineMetaClassAndStructors(AGXAccelerator, IOAcceleratorES)
@@ -1319,6 +1327,27 @@ OSObject *AGXAccelerator::copyProperty(const char *key) const
 {
     maliNotePropertyRead(key);
     return IORegistryEntry::copyProperty(key);
+}
+
+OSObject *AGXAccelerator::copyProperty(const char *key,
+    const IORegistryPlane *plane, IOOptionBits options) const
+{
+    maliNotePropertyRead(key);
+    return IORegistryEntry::copyProperty(key, plane, options);
+}
+
+OSObject *AGXAccelerator::copyProperty(const OSString *key,
+    const IORegistryPlane *plane, IOOptionBits options) const
+{
+    maliNotePropertyRead(key ? key->getCStringNoCopy() : nullptr);
+    return IORegistryEntry::copyProperty(key, plane, options);
+}
+
+OSObject *AGXAccelerator::copyProperty(const OSSymbol *key,
+    const IORegistryPlane *plane, IOOptionBits options) const
+{
+    maliNotePropertyRead(key ? key->getCStringNoCopy() : nullptr);
+    return IORegistryEntry::copyProperty(key, plane, options);
 }
 
 // The processes the original sandbox profiles do not know: the kernel's
