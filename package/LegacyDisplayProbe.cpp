@@ -492,6 +492,7 @@ extern void tb365fc_touch_selftest_start(void);
 extern void native_virtio_input_probe(void);
 extern void native_shared_window_probe(void);
 extern void native_qemu_metal_publish(void);
+extern void native_mali_probe_start(void);
 void native_legacy_display_late_probe(void) {
     native_keystore_probe();
     native_touch_res_probe();
@@ -502,6 +503,9 @@ void native_legacy_display_late_probe(void) {
     native_virtio_input_probe();
     native_shared_window_probe();
     native_qemu_metal_publish();
+    /* Publish the NativeMali service and accelerator: the Metal plug-in
+       discovery (MetalPluginName) and the Mali user client both need them. */
+    native_mali_probe_start();
     IOService *display=pendingLegacyDisplay;if(!display)return;pendingLegacyDisplay=nullptr;
     native_legacy_surface_status=OSKextLoadKextWithIdentifier("com.apple.iokit.IOSurface");
     OSDictionary *matching=IOService::nameMatching("IOCoreSurfaceRoot");
