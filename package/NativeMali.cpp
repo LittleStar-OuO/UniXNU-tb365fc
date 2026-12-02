@@ -1400,17 +1400,18 @@ void native_mali_service_start(void)
     svc->setProperty("NativeSandboxGrantProcess", maliGrantList());
     const bool up = svc->bringUp();
     kprintf("d2sv1 mp dev=%d\n", up ? 1 : 0);
-    // Publication follows the working display pattern: attach to a provider
-    // and start; IOService::start registers the service in the plane.
+    // attach puts the service in the plane; registerService runs the
+    // catalogue match, which is also what adds the instance to its class's
+    // instance set -- the set IOServiceMatching resolves class names through.
+    // Without it the Metal discovery's IOServiceMatching("IOAcceleratorES")
+    // finds nothing (diag415: backboardd matched 45+ times, no instance).
     IOService *home = IOService::getResourceService();
     bool attached = home && svc->attach(home);
     bool started = attached && svc->start(home);
-    if (!started) {
-        svc->registerService(kIOServiceSynchronous);
-    }
-    kprintf("d2sv2 mp a=%d s=%d reg=%d id=%llx\n", attached ? 1 : 0,
-        started ? 1 : 0, svc->inPlane(gIOServicePlane) ? 1 : 0,
-        svc->getRegistryEntryID());
+    const bool svcRegistered = svc->registerService(kIOServiceSynchronous);
+    kprintf("d2sv2 mp a=%d s=%d r=%d reg=%d id=%llx\n", attached ? 1 : 0,
+        started ? 1 : 0, svcRegistered ? 1 : 0,
+        svc->inPlane(gIOServicePlane) ? 1 : 0, svc->getRegistryEntryID());
 
     AGXAccelerator *acc = new AGXAccelerator;
     if (acc && acc->init()) {
@@ -1420,9 +1421,10 @@ void native_mali_service_start(void)
         acc->setProperty("NativeSandboxGrantProcess", maliGrantList());
         bool accAttached = home && acc->attach(home);
         bool accStarted = accAttached && acc->start(home);
-        kprintf("d2sv3 mp acc a=%d s=%d reg=%d id=%llx\n", accAttached ? 1 : 0,
-            accStarted ? 1 : 0, acc->inPlane(gIOServicePlane) ? 1 : 0,
-            acc->getRegistryEntryID());
+        const bool accRegistered = acc->registerService(kIOServiceSynchronous);
+        kprintf("d2sv3 mp acc a=%d s=%d r=%d reg=%d id=%llx\n",
+            accAttached ? 1 : 0, accStarted ? 1 : 0, accRegistered ? 1 : 0,
+            acc->inPlane(gIOServicePlane) ? 1 : 0, acc->getRegistryEntryID());
     } else {
         kprintf("d2sv3 mp acc alloc fail\n");
     }
@@ -1437,8 +1439,10 @@ void native_mali_service_start(void)
         maliSvc->setProperty("NativeSandboxGrantProcess", maliGrantList());
         bool maliAttached = home && maliSvc->attach(home);
         bool maliStarted = maliAttached && maliSvc->start(home);
-        kprintf("d2sv4 mali a=%d s=%d reg=%d id=%llx\n", maliAttached ? 1 : 0,
-            maliStarted ? 1 : 0, maliSvc->inPlane(gIOServicePlane) ? 1 : 0,
+        const bool maliRegistered = maliSvc->registerService(kIOServiceSynchronous);
+        kprintf("d2sv4 mali a=%d s=%d r=%d reg=%d id=%llx\n",
+            maliAttached ? 1 : 0, maliStarted ? 1 : 0, maliRegistered ? 1 : 0,
+            maliSvc->inPlane(gIOServicePlane) ? 1 : 0,
             maliSvc->getRegistryEntryID());
     } else {
         kprintf("d2sv4 mali alloc fail\n");
