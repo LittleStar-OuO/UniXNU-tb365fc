@@ -503,6 +503,12 @@ void native_legacy_display_late_probe(void) {
     native_virtio_input_probe();
     native_shared_window_probe();
     native_qemu_metal_publish();
+    // The accelerator and the Mali services must exist before the render
+    // server starts: Metal enumerates IOAcceleratorES once, at its first
+    // device request, and the plug-in it loads then opens the services. The
+    // probe thread powers the GPU, then publishes; the touch heartbeat's
+    // late start stays as a fallback and is a no-op once started.
+    native_mali_probe_start();
     IOService *display=pendingLegacyDisplay;if(!display)return;pendingLegacyDisplay=nullptr;
     native_legacy_surface_status=OSKextLoadKextWithIdentifier("com.apple.iokit.IOSurface");
     OSDictionary *matching=IOService::nameMatching("IOCoreSurfaceRoot");

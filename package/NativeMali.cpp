@@ -25,6 +25,7 @@
 #include "NativeMaliABI.h"
 
 extern "C" void native_boot_log_flush(void) __attribute__((weak_import));
+extern "C" void proc_selfname(char *buf, int size);
 
 // The display probe calls this after OSMetaClass::preModLoad. The extern
 // declaration also gives the compiler-emitted static initializer external
@@ -877,6 +878,18 @@ extern "C" IOReturn native_mali_new_user_client(IOService *provider,
     if (!provider || !handler) {
         return kIOReturnBadArgument;
     }
+    // Who opens the published services (the Metal plug-in through its class
+    // names, the libdrm shim through AGXAccelerator): the boot log's only
+    // view of the userland side of the GPU stack.
+    static unsigned openCount;
+    if (openCount < 60) {
+        openCount++;
+        char opener[20] = {};
+        proc_selfname(opener, sizeof opener);
+        kprintf("d2uo %s open by %s t=%x n=%u\n",
+            provider->getName() ? provider->getName() : "?", opener,
+            (unsigned)type, openCount);
+    }
     NativeMaliUserClient *client = new NativeMaliUserClient;
     if (!client) {
         return kIOReturnNoMemory;
@@ -1253,11 +1266,32 @@ IOReturn NativeMaliUserClient::externalMethod(uint32_t selector,
 
 // The accelerator carries the original class name so the system Metal
 // discovery finds it, and names the plugin that will implement Metal.
+// The discovery itself (IOServiceMatching("IOAcceleratorES") then a read of
+// MetalPluginName, in the process that starts Metal) is recorded through the
+// copyProperty overrides: nothing else in the kernel sees that step.
+static void maliNotePropertyRead(const char *key)
+{
+    if (!key || strcmp(key, "MetalPluginName") != 0) {
+        return;
+    }
+    static unsigned reads;
+    if (reads >= 40) {
+        return;
+    }
+    reads++;
+    char name[20] = {};
+    proc_selfname(name, sizeof name);
+    kprintf("d2pr metal plugin name read by %s n=%u\n", name, reads);
+}
+
 class AGXAccelerator : public IOAcceleratorES {
     OSDeclareDefaultStructors(AGXAccelerator)
 public:
     IOReturn newUserClient(task_t owningTask, void *securityID, UInt32 type,
         OSDictionary *properties, IOUserClient **handler) APPLE_KEXT_OVERRIDE;
+    OSObject *copyProperty(const OSSymbol *key) const APPLE_KEXT_OVERRIDE;
+    OSObject *copyProperty(const OSString *key) const APPLE_KEXT_OVERRIDE;
+    OSObject *copyProperty(const char *key) const APPLE_KEXT_OVERRIDE;
 };
 
 OSDefineMetaClassAndStructors(AGXAccelerator, IOAcceleratorES)
@@ -1268,6 +1302,53 @@ IOReturn AGXAccelerator::newUserClient(task_t owningTask, void *securityID,
     return native_mali_new_user_client(this, owningTask, securityID, type,
         properties, handler);
 }
+
+OSObject *AGXAccelerator::copyProperty(const OSSymbol *key) const
+{
+    maliNotePropertyRead(key ? key->getCStringNoCopy() : nullptr);
+    return IORegistryEntry::copyProperty(key);
+}
+
+OSObject *AGXAccelerator::copyProperty(const OSString *key) const
+{
+    maliNotePropertyRead(key ? key->getCStringNoCopy() : nullptr);
+    return IORegistryEntry::copyProperty(key);
+}
+
+OSObject *AGXAccelerator::copyProperty(const char *key) const
+{
+    maliNotePropertyRead(key);
+    return IORegistryEntry::copyProperty(key);
+}
+
+// The processes the original sandbox profiles do not know: the kernel's
+// native_sandbox_grant (IOUserClient.cpp) admits their IOServiceOpen of this
+// service in place of the sandbox's verdict. Names compare up to 16
+// characters. mali-grant=name[,name...] replaces the list.
+static const char *maliGrantList()
+{
+    static char grant[512] =
+        "backboardd,iconservicesagen,Preferences,SpringBoard,PosterBoard,"
+        "WidgetRenderer_D,AegirPoster,KaleidoscopePost,CollectionsPoste,"
+        "PhotosPosterProv,MercuryPosterExt,GradientPosterEx,EmojiPosterExten,"
+        "ExtragalacticPos,HelloPosterExten,PridePosterExten,UnityPosterExten";
+    static bool parsed;
+    if (!parsed) {
+        parsed = true;
+        PE_parse_boot_argn("mali-grant", grant, sizeof grant);
+    }
+    return grant;
+}
+
+// The Metal plug-in (built against the community Mali driver) opens its
+// diagnostics and the display hand-off through IOServiceMatching("MaliService"),
+// which matches the class name: an instance of NativeMaliService named
+// "MaliService" is not enough, the metaclass itself must carry the name.
+class MaliService : public NativeMaliService {
+    OSDeclareDefaultStructors(MaliService)
+};
+
+OSDefineMetaClassAndStructors(MaliService, NativeMaliService)
 
 void native_mali_service_start(void)
 {
@@ -1287,6 +1368,7 @@ void native_mali_service_start(void)
         return;
     }
     svc->setName("NativeMaliGPU");
+    svc->setProperty("NativeSandboxGrantProcess", maliGrantList());
     const bool up = svc->bringUp();
     kprintf("d2sv1 mp dev=%d\n", up ? 1 : 0);
     // Publication follows the working display pattern: attach to a provider
@@ -1305,6 +1387,8 @@ void native_mali_service_start(void)
     if (acc && acc->init()) {
         acc->setName("AGXAccelerator");
         acc->setProperty("MetalPluginName", "NativeMaliMetal");
+        acc->setProperty("MetalPluginClassName", "NativeMaliMetalDevice");
+        acc->setProperty("NativeSandboxGrantProcess", maliGrantList());
         bool accAttached = home && acc->attach(home);
         bool accStarted = accAttached && acc->start(home);
         kprintf("d2sv3 mp acc a=%d s=%d reg=%d id=%llx\n", accAttached ? 1 : 0,
@@ -1312,5 +1396,22 @@ void native_mali_service_start(void)
             acc->getRegistryEntryID());
     } else {
         kprintf("d2sv3 mp acc alloc fail\n");
+    }
+
+    // The Metal plug-in (built against the community Mali driver) opens its
+    // diagnostics and the display hand-off through a service matched by the
+    // class name "MaliService". Publish an instance of the MaliService class:
+    // its user client speaks the same Mali UAPI records.
+    MaliService *maliSvc = new MaliService;
+    if (maliSvc && maliSvc->init()) {
+        maliSvc->setName("MaliService");
+        maliSvc->setProperty("NativeSandboxGrantProcess", maliGrantList());
+        bool maliAttached = home && maliSvc->attach(home);
+        bool maliStarted = maliAttached && maliSvc->start(home);
+        kprintf("d2sv4 mali a=%d s=%d reg=%d id=%llx\n", maliAttached ? 1 : 0,
+            maliStarted ? 1 : 0, maliSvc->inPlane(gIOServicePlane) ? 1 : 0,
+            maliSvc->getRegistryEntryID());
+    } else {
+        kprintf("d2sv4 mali alloc fail\n");
     }
 }

@@ -864,6 +864,23 @@ static void dumpPreviousLog (uint64_t userdataLast)
   }
 }
 
+// Raw block read at an absolute userdata LBA (boot-arg gpu-addon-lba): the GPU addon blob lives in the
+// log/export window, which the data store never uses, so it survives payload rebuilds and reboots.
+extern "C" uint64_t native_ufs_partition_first (void) { return gStoreGeometry.valid ? gStoreGeometry.first : 0; }
+
+extern "C" int native_ufs_read_blocks (uint64_t absoluteLba, uint32_t blocks, void *dst)
+{
+  if (!gStoreGeometry.valid || !gHost.ready || !dst || !blocks) return 0;
+  while (blocks) {
+    uint32_t chunk = blocks > kDataMax / 4096 ? static_cast<uint32_t> (kDataMax / 4096) : blocks;
+    if (hostRead4k (kUserdataLun, absoluteLba, chunk, dst) != kIOReturnSuccess) return 0;
+    dst = static_cast<uint8_t *> (dst) + chunk * 4096ULL;
+    absoluteLba += chunk;
+    blocks -= chunk;
+  }
+  return 1;
+}
+
 // The export region below the log window: its size in blocks once the log is open, else 0; writes at a block offset inside it.
 extern "C" uint64_t native_ufs_export_blocks (void) { return gLogRegionBlocks ? kExportBlocks : 0; }
 
