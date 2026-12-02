@@ -747,11 +747,30 @@ void probe(void)
     if (native_boot_log_flush) native_boot_log_flush();
 }
 
+// Publication runs on its own thread after the boot has reached userspace:
+// registering the accelerator synchronously from the boot path hung the boot
+// before launchd (diag416), and the asynchronous match job killed the boot
+// before the persistent log was up (diag417). With the delay, the log writer
+// is alive and the breadcrumbs show exactly which registration step stops.
+void publishThread(void *, wait_result_t)
+{
+    uint32_t ms = 15000;
+    PE_parse_boot_argn("mali-publish-delay", &ms, sizeof(ms));
+    IOSleep(ms);
+    kprintf("d2pv0 mp publish +%ums\n", (unsigned)ms);
+    if (native_boot_log_flush) native_boot_log_flush();
+    native_mali_service_start();
+    if (native_boot_log_flush) native_boot_log_flush();
+}
+
 void probeThread(void *, wait_result_t)
 {
     IOSleep(3000);
     probe();
-    native_mali_service_start();
+    thread_t thread;
+    if (kernel_thread_start(publishThread, nullptr, &thread) == KERN_SUCCESS) {
+        thread_deallocate(thread);
+    }
     if (native_boot_log_flush) {
         native_boot_log_flush();
     }
@@ -1400,20 +1419,22 @@ void native_mali_service_start(void)
     svc->setProperty("NativeSandboxGrantProcess", maliGrantList());
     const bool up = svc->bringUp();
     kprintf("d2sv1 mp dev=%d\n", up ? 1 : 0);
+    if (native_boot_log_flush) native_boot_log_flush();
     // attach puts the service in the plane; registerService runs the
     // catalogue match, which is also what adds the instance to its class's
     // instance set -- the set IOServiceMatching resolves class names through.
-    // The default (asynchronous) match is used: the synchronous option hung
-    // the boot inside the registry when the accelerator registered (diag416:
-    // no launchd exec at all), while the community driver registers plainly.
+    // Publication runs on the delayed thread now, so the synchronous match no
+    // longer competes with the boot's registry work.
     IOService *home = IOService::getResourceService();
     bool attached = home && svc->attach(home);
     bool started = attached && svc->start(home);
-    svc->registerService();
+    svc->registerService(kIOServiceSynchronous);
     kprintf("d2sv2 mp a=%d s=%d reg=%d id=%llx\n", attached ? 1 : 0,
         started ? 1 : 0, svc->inPlane(gIOServicePlane) ? 1 : 0,
         svc->getRegistryEntryID());
+    if (native_boot_log_flush) native_boot_log_flush();
 
+    kprintf("d2pv2 mp acc begin\n");
     AGXAccelerator *acc = new AGXAccelerator;
     if (acc && acc->init()) {
         acc->setName("AGXAccelerator");
@@ -1424,14 +1445,17 @@ void native_mali_service_start(void)
         kprintf("d2s3 mp acc attach=%d\n", accAttached ? 1 : 0);
         bool accStarted = accAttached && acc->start(home);
         kprintf("d2s4 mp acc start=%d\n", accStarted ? 1 : 0);
-        acc->registerService();
+        if (native_boot_log_flush) native_boot_log_flush();
+        acc->registerService(kIOServiceSynchronous);
         kprintf("d2sv3 mp acc a=%d s=%d reg=%d id=%llx\n",
             accAttached ? 1 : 0, accStarted ? 1 : 0,
             acc->inPlane(gIOServicePlane) ? 1 : 0, acc->getRegistryEntryID());
     } else {
         kprintf("d2sv3 mp acc alloc fail\n");
     }
+    if (native_boot_log_flush) native_boot_log_flush();
 
+    kprintf("d2pv4 mp mali begin\n");
     // The Metal plug-in (built against the community Mali driver) opens its
     // diagnostics and the display hand-off through a service matched by the
     // class name "MaliService". Publish an instance of the MaliService class:
@@ -1444,7 +1468,8 @@ void native_mali_service_start(void)
         kprintf("d2s5 mp mali attach=%d\n", maliAttached ? 1 : 0);
         bool maliStarted = maliAttached && maliSvc->start(home);
         kprintf("d2s6 mp mali start=%d\n", maliStarted ? 1 : 0);
-        maliSvc->registerService();
+        if (native_boot_log_flush) native_boot_log_flush();
+        maliSvc->registerService(kIOServiceSynchronous);
         kprintf("d2sv4 mali a=%d s=%d reg=%d id=%llx\n",
             maliAttached ? 1 : 0, maliStarted ? 1 : 0,
             maliSvc->inPlane(gIOServicePlane) ? 1 : 0,
