@@ -1398,6 +1398,15 @@ class MaliService : public NativeMaliService {
 
 OSDefineMetaClassAndStructors(MaliService, NativeMaliService)
 
+// The libdrm stand-in opens its driver by the class name "NativeMaliGPU"
+// (after "AGXAccelerator"): an instance of this subclass is what the plug-in's
+// Vulkan driver matches when it creates the GPU connection.
+class NativeMaliGPU : public NativeMaliService {
+    OSDeclareDefaultStructors(NativeMaliGPU)
+};
+
+OSDefineMetaClassAndStructors(NativeMaliGPU, NativeMaliService)
+
 void native_mali_service_start(void)
 {
     static bool done;
@@ -1405,65 +1414,10 @@ void native_mali_service_start(void)
         return;
     }
     done = true;
-    NativeMaliService *svc = new NativeMaliService;
-    if (!svc) {
-        kprintf("d2sv0 mp alloc fail\n");
-        return;
-    }
-    if (!svc->init()) {
-        kprintf("d2sv0 mp init fail\n");
-        svc->release();
-        return;
-    }
-    svc->setName("NativeMaliGPU");
-    svc->setProperty("NativeSandboxGrantProcess", maliGrantList());
-    const bool up = svc->bringUp();
-    kprintf("d2sv1 mp dev=%d\n", up ? 1 : 0);
-    if (native_boot_log_flush) native_boot_log_flush();
-    // attach puts the service in the plane; registerService runs the
-    // catalogue match, which is also what adds the instance to its class's
-    // instance set -- the set IOServiceMatching resolves class names through.
-    // Publication runs on the delayed thread now, so the synchronous match no
-    // longer competes with the boot's registry work.
     IOService *home = IOService::getResourceService();
-    bool attached = home && svc->attach(home);
-    bool started = attached && svc->start(home);
-    svc->registerService(kIOServiceSynchronous);
-    kprintf("d2sv2 mp a=%d s=%d reg=%d id=%llx\n", attached ? 1 : 0,
-        started ? 1 : 0, svc->inPlane(gIOServicePlane) ? 1 : 0,
-        svc->getRegistryEntryID());
-    if (native_boot_log_flush) native_boot_log_flush();
 
-    kprintf("d2pv2 mp acc begin\n");
-    AGXAccelerator *acc = new AGXAccelerator;
-    if (acc && acc->init()) {
-        acc->setName("AGXAccelerator");
-        acc->setProperty("MetalPluginName", "NativeMaliMetal");
-        acc->setProperty("MetalPluginClassName", "NativeMaliMetalDevice");
-        acc->setProperty("NativeSandboxGrantProcess", maliGrantList());
-        bool accAttached = home && acc->attach(home);
-        kprintf("d2s3 mp acc attach=%d\n", accAttached ? 1 : 0);
-        bool accStarted = accAttached && acc->start(home);
-        kprintf("d2s4 mp acc start=%d\n", accStarted ? 1 : 0);
-        if (native_boot_log_flush) native_boot_log_flush();
-        // registerService() also runs platformAdjustService() and installs the
-        // platform power actions before the match; the accelerator stopped
-        // inside that part (diag419). startMatching() is the same match with
-        // the service's own busy accounting and without those platform steps.
-        acc->startMatching(kIOServiceSynchronous);
-        kprintf("d2sv3 mp acc a=%d s=%d reg=%d id=%llx\n",
-            accAttached ? 1 : 0, accStarted ? 1 : 0,
-            acc->inPlane(gIOServicePlane) ? 1 : 0, acc->getRegistryEntryID());
-    } else {
-        kprintf("d2sv3 mp acc alloc fail\n");
-    }
-    if (native_boot_log_flush) native_boot_log_flush();
-
-    kprintf("d2pv4 mp mali begin\n");
-    // The Metal plug-in (built against the community Mali driver) opens its
-    // diagnostics and the display hand-off through a service matched by the
-    // class name "MaliService". Publish an instance of the MaliService class:
-    // its user client speaks the same Mali UAPI records.
+    // The plug-in's console and display hand-off: the plug-in matches this
+    // service by class name "MaliService".
     MaliService *maliSvc = new MaliService;
     if (maliSvc && maliSvc->init()) {
         maliSvc->setName("MaliService");
@@ -1473,7 +1427,7 @@ void native_mali_service_start(void)
         bool maliStarted = maliAttached && maliSvc->start(home);
         kprintf("d2s6 mp mali start=%d\n", maliStarted ? 1 : 0);
         if (native_boot_log_flush) native_boot_log_flush();
-        maliSvc->registerService(kIOServiceSynchronous);
+        maliSvc->registerService();
         kprintf("d2sv4 mali a=%d s=%d reg=%d id=%llx\n",
             maliAttached ? 1 : 0, maliStarted ? 1 : 0,
             maliSvc->inPlane(gIOServicePlane) ? 1 : 0,
@@ -1481,4 +1435,64 @@ void native_mali_service_start(void)
     } else {
         kprintf("d2sv4 mali alloc fail\n");
     }
+    if (native_boot_log_flush) native_boot_log_flush();
+
+    // The plug-in's Vulkan driver opens its user client by the class name
+    // "NativeMaliGPU".
+    kprintf("d2pv2 mp gpu begin\n");
+    NativeMaliGPU *gpuSvc = new NativeMaliGPU;
+    if (gpuSvc && gpuSvc->init()) {
+        gpuSvc->setName("NativeMaliGPU");
+        gpuSvc->setProperty("NativeSandboxGrantProcess", maliGrantList());
+        const bool up = gpuSvc->bringUp();
+        bool gpuAttached = home && gpuSvc->attach(home);
+        kprintf("d2s3 mp gpu attach=%d dev=%d\n", gpuAttached ? 1 : 0,
+            up ? 1 : 0);
+        bool gpuStarted = gpuAttached && gpuSvc->start(home);
+        kprintf("d2s4 mp gpu start=%d\n", gpuStarted ? 1 : 0);
+        if (native_boot_log_flush) native_boot_log_flush();
+        gpuSvc->registerService();
+        kprintf("d2sv2 mp a=%d s=%d reg=%d id=%llx\n", gpuAttached ? 1 : 0,
+            gpuStarted ? 1 : 0, gpuSvc->inPlane(gIOServicePlane) ? 1 : 0,
+            gpuSvc->getRegistryEntryID());
+    } else {
+        kprintf("d2sv2 mp alloc fail\n");
+    }
+    if (native_boot_log_flush) native_boot_log_flush();
+
+    // The Metal discovery matches the class name "IOAcceleratorES" and reads
+    // MetalPluginName from that instance. Allocate it from the original class,
+    // looked up by name at run time: the class and its metaclass chain belong
+    // to IOGPUFamily itself, so no locally defined subclass or hard-coded
+    // metaclass address is involved. A null lookup means the family did not
+    // load, and the boot continues without the accelerator.
+    kprintf("d2pv4 mp acc begin\n");
+    const OSSymbol *accName = OSSymbol::withCString("IOAcceleratorES");
+    const OSMetaClass *accMeta = accName
+        ? OSMetaClass::getMetaClassWithName(accName) : nullptr;
+    kprintf("d2acc meta=%d size=%u\n", accMeta ? 1 : 0,
+        accMeta ? accMeta->getClassSize() : 0);
+    IOService *acc = accMeta ? OSDynamicCast(IOService, accMeta->alloc())
+                             : nullptr;
+    if (acc && acc->init()) {
+        acc->setName("AGXAccelerator");
+        acc->setProperty("MetalPluginName", "NativeMaliMetal");
+        acc->setProperty("MetalPluginClassName", "NativeMaliMetalDevice");
+        acc->setProperty("NativeSandboxGrantProcess", maliGrantList());
+        bool accAttached = home && acc->attach(home);
+        kprintf("d2s7 mp acc attach=%d\n", accAttached ? 1 : 0);
+        bool accStarted = accAttached && acc->start(home);
+        kprintf("d2s8 mp acc start=%d\n", accStarted ? 1 : 0);
+        if (native_boot_log_flush) native_boot_log_flush();
+        acc->registerService();
+        kprintf("d2sv3 mp acc a=%d s=%d reg=%d id=%llx\n",
+            accAttached ? 1 : 0, accStarted ? 1 : 0,
+            acc->inPlane(gIOServicePlane) ? 1 : 0, acc->getRegistryEntryID());
+    } else {
+        kprintf("d2sv3 mp acc fail meta=%d\n", accMeta ? 1 : 0);
+    }
+    if (accName) {
+        accName->release();
+    }
+    if (native_boot_log_flush) native_boot_log_flush();
 }
