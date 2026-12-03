@@ -32,7 +32,7 @@ extern "C" void proc_selfname(char *buf, int size);
 // linkage, so the archive link can resolve it.
 extern "C" void native_mali_static_init(void) __asm__("__GLOBAL__sub_I_NativeMali.cpp");
 
-void native_mali_service_start(void);
+extern "C" void native_mali_service_start(void);
 
 namespace {
 
@@ -1398,7 +1398,7 @@ class MaliService : public NativeMaliService {
 
 OSDefineMetaClassAndStructors(MaliService, NativeMaliService)
 
-void native_mali_service_start(void)
+extern "C" void native_mali_service_start(void)
 {
     static bool done;
     if (done) {
