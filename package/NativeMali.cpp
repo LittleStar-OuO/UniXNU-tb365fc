@@ -767,10 +767,10 @@ void probeThread(void *, wait_result_t)
 {
     IOSleep(3000);
     probe();
-    thread_t thread;
-    if (kernel_thread_start(publishThread, nullptr, &thread) == KERN_SUCCESS) {
-        thread_deallocate(thread);
-    }
+    // The publication is driven from the touch heartbeat at t=90 (a settled
+    // thread with the boot log writer already running), not from here: every
+    // earlier publication froze the boot before the writer's first snapshot,
+    // which is why those freezes left no log behind.
     if (native_boot_log_flush) {
         native_boot_log_flush();
     }
@@ -1408,7 +1408,7 @@ void native_mali_service_start(void)
     // Bisect stage, one boot per step: 1 = MaliService only, 2 = + the
     // Vulkan driver's NativeMaliGPU, 3 = + the accelerator. Every stage uses
     // the synchronous match, the only form proven safe with a plain service.
-    constexpr int nativePublishStage = 1;
+    constexpr int nativePublishStage = 3;
     const IOOptionBits matchSync = kIOServiceSynchronous;
     IOService *home = IOService::getResourceService();
 

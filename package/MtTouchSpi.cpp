@@ -21,6 +21,7 @@ extern volatile uint32_t native_touch_sink_ready;
 extern volatile uint32_t native_touch_hid_reports;
 // package/NativeMali.cpp: brings up the GPU and publishes the Metal accelerator.
 void native_mali_probe_start(void);
+void native_mali_service_start(void);
 // Booter memory size and the ArmCpu secondary bring-up evidence.
 uint64_t ml_get_booter_memory_size(void);
 extern volatile uint32_t armcpu_smp_step[8];
@@ -3855,11 +3856,11 @@ static void lateLoop(void *, wait_result_t) {
                     kprintf("tsp b600 zf off\n");
                 }
             } else if (t == 90) {
-                // Publish the NativeMali service and accelerator early enough for
-                // the Metal discovery (MetalPluginName). Started here, from the
-                // settled heartbeat thread, not from the display driver's late
-                // probe, where the GPU bring-up panicked the boot.
-                native_mali_probe_start();
+                // Publish the Mali services from the settled heartbeat thread,
+                // long after the boot log writer's first snapshot: a freeze
+                // here still leaves its breadcrumbs in the persistent log.
+                // The GPU bring-up itself was started by the display probe.
+                native_mali_service_start();
             } else if (t == 610) {
                 startHimaxTouch();
             } else if (t >= 60) {
