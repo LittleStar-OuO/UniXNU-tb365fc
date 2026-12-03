@@ -1459,8 +1459,10 @@ extern "C" void native_mali_service_start(void)
         acc->setProperty("NativeSandboxGrantProcess", maliGrantList());
         bool accAttached = home && acc->attach(home);
         kprintf("d2s7 mp acc attach=%d\n", accAttached ? 1 : 0);
-        bool accStarted = accAttached && acc->start(home);
-        kprintf("d2s8 mp acc start=%d\n", accStarted ? 1 : 0);
+        unsigned skipStart = 0;
+        PE_parse_boot_argn("msgpu", &skipStart, sizeof skipStart);
+        bool accStarted = !skipStart && accAttached && acc->start(home);
+        kprintf("d2s8 mp acc start=%d skip=%u\n", accStarted ? 1 : 0, skipStart);
         if (native_boot_log_flush) native_boot_log_flush();
         acc->registerService(matchSync);
         kprintf("d2sv3 mp acc a=%d s=%d reg=%d id=%llx\n",
