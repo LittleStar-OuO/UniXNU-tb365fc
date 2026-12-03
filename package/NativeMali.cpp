@@ -1446,7 +1446,11 @@ void native_mali_service_start(void)
         bool accStarted = accAttached && acc->start(home);
         kprintf("d2s4 mp acc start=%d\n", accStarted ? 1 : 0);
         if (native_boot_log_flush) native_boot_log_flush();
-        acc->registerService(kIOServiceSynchronous);
+        // registerService() also runs platformAdjustService() and installs the
+        // platform power actions before the match; the accelerator stopped
+        // inside that part (diag419). startMatching() is the same match with
+        // the service's own busy accounting and without those platform steps.
+        acc->startMatching(kIOServiceSynchronous);
         kprintf("d2sv3 mp acc a=%d s=%d reg=%d id=%llx\n",
             accAttached ? 1 : 0, accStarted ? 1 : 0,
             acc->inPlane(gIOServicePlane) ? 1 : 0, acc->getRegistryEntryID());
