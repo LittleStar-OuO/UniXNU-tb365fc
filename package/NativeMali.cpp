@@ -1414,6 +1414,11 @@ void native_mali_service_start(void)
         return;
     }
     done = true;
+    // Bisect stage, one boot per step: 1 = MaliService only, 2 = + the
+    // Vulkan driver's NativeMaliGPU, 3 = + the accelerator. Every stage uses
+    // the synchronous match, the only form proven safe with a plain service.
+    constexpr int nativePublishStage = 1;
+    const IOOptionBits matchSync = kIOServiceSynchronous;
     IOService *home = IOService::getResourceService();
 
     // The plug-in's console and display hand-off: the plug-in matches this
@@ -1427,7 +1432,7 @@ void native_mali_service_start(void)
         bool maliStarted = maliAttached && maliSvc->start(home);
         kprintf("d2s6 mp mali start=%d\n", maliStarted ? 1 : 0);
         if (native_boot_log_flush) native_boot_log_flush();
-        maliSvc->registerService();
+        maliSvc->registerService(matchSync);
         kprintf("d2sv4 mali a=%d s=%d reg=%d id=%llx\n",
             maliAttached ? 1 : 0, maliStarted ? 1 : 0,
             maliSvc->inPlane(gIOServicePlane) ? 1 : 0,
@@ -1437,6 +1442,7 @@ void native_mali_service_start(void)
     }
     if (native_boot_log_flush) native_boot_log_flush();
 
+    if (nativePublishStage >= 2) {
     // The plug-in's Vulkan driver opens its user client by the class name
     // "NativeMaliGPU".
     kprintf("d2pv2 mp gpu begin\n");
@@ -1459,7 +1465,9 @@ void native_mali_service_start(void)
         kprintf("d2sv2 mp alloc fail\n");
     }
     if (native_boot_log_flush) native_boot_log_flush();
+    }
 
+    if (nativePublishStage >= 3) {
     // The Metal discovery matches the class name "IOAcceleratorES" and reads
     // MetalPluginName from that instance. Allocate it from the original class,
     // looked up by name at run time: the class and its metaclass chain belong
@@ -1499,4 +1507,5 @@ void native_mali_service_start(void)
         accName->release();
     }
     if (native_boot_log_flush) native_boot_log_flush();
+    }
 }
