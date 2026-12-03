@@ -1475,7 +1475,11 @@ void native_mali_service_start(void)
     IOService *acc = accMeta ? OSDynamicCast(IOService, accMeta->alloc())
                              : nullptr;
     if (acc && acc->init()) {
-        acc->setName("AGXAccelerator");
+        // Neutral instance name: the Metal discovery matches the class name
+        // ("IOAcceleratorES"), not the instance name, so this keeps working
+        // while ruling out a component that reacts to the Apple driver's
+        // instance name when the node is published.
+        acc->setName("MaliAccel");
         acc->setProperty("MetalPluginName", "NativeMaliMetal");
         acc->setProperty("MetalPluginClassName", "NativeMaliMetalDevice");
         acc->setProperty("NativeSandboxGrantProcess", maliGrantList());
