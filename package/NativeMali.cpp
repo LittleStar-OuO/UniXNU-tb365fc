@@ -857,6 +857,13 @@ public:
 
 OSDefineMetaClassAndStructors(NativeMaliUserClient, IOUserClient)
 
+static unsigned d2UcCounters[16];
+
+extern "C" unsigned native_mali_uc_calls(unsigned selector)
+{
+    return selector < 16 ? d2UcCounters[selector] : 0;
+}
+
 static NativeMaliUserClient *maliClientOf(OSObject *target)
 {
     return OSDynamicCast(NativeMaliUserClient, target);
@@ -1247,6 +1254,17 @@ IOReturn NativeMaliUserClient::externalMethod(uint32_t selector,
     IOExternalMethodArguments *arguments, IOExternalMethodDispatch *, OSObject *target,
     void *)
 {
+    static unsigned d2UcLogged;
+    if (selector < 16) {
+        d2UcCounters[selector]++;
+    }
+    if (d2UcLogged < 40) {
+        d2UcLogged++;
+        kprintf("d2uc sel=%u n=%u in=%u out=%u\n", selector,
+            selector < 16 ? d2UcCounters[selector] : 0,
+            arguments ? (unsigned)arguments->structureInputSize : 0,
+            arguments ? (unsigned)arguments->structureOutputSize : 0);
+    }
     // MALI_LOG and MALI_GOP from the Mali UAPI the Metal plug-in was built
     // against. The Vulkan path keeps our own selectors 1..7 below.
     static const IOExternalMethodDispatch kMaliExtra[] = {
@@ -1389,8 +1407,11 @@ extern "C" void native_mali_service_start(void)
     IOService *home = IOService::getResourceService();
     bool attached = home && svc->attach(home);
     bool started = attached && svc->start(home);
-    if (!started) {
+    // start() does not register; matching by class name needs the instance in
+    // its metaclass set, so every published service registers explicitly.
+    if (attached) {
         svc->registerService(kIOServiceSynchronous);
+        kprintf("d2sv2b mp dev registered\n");
     }
     kprintf("d2sv2 mp a=%d s=%d reg=%d id=%llx\n", attached ? 1 : 0,
         started ? 1 : 0, svc->inPlane(gIOServicePlane) ? 1 : 0,
@@ -1450,6 +1471,10 @@ extern "C" void native_mali_service_start(void)
         kprintf("d2sv4 mali a=%d s=%d reg=%d id=%llx\n", maliAttached ? 1 : 0,
             maliStarted ? 1 : 0, maliSvc->inPlane(gIOServicePlane) ? 1 : 0,
             maliSvc->getRegistryEntryID());
+        if (maliAttached) {
+            maliSvc->registerService(kIOServiceSynchronous);
+            kprintf("d2sv4b mp mali registered\n");
+        }
     } else {
         kprintf("d2sv4 mali alloc fail\n");
     }

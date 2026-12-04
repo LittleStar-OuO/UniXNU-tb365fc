@@ -22,6 +22,7 @@ extern volatile uint32_t native_touch_hid_reports;
 // package/NativeMali.cpp: brings up the GPU and publishes the Metal accelerator.
 void native_mali_probe_start(void);
 void native_mali_service_start(void);
+unsigned native_mali_uc_calls(unsigned selector);
 // Booter memory size and the ArmCpu secondary bring-up evidence.
 uint64_t ml_get_booter_memory_size(void);
 extern volatile uint32_t armcpu_smp_step[8];
@@ -3882,11 +3883,12 @@ static void lateLoop(void *, wait_result_t) {
                     uint64_t nt = 0, nns = 0;
                     clock_get_uptime(&nt);
                     absolutetime_to_nanoseconds(nt, &nns);
-                    kprintf("TSP ev t=%u up=%llu low=%u ls=%u pl=%u fr=%u nz=%u tx=%u/%u n=%u smp=%u/%u/%u/%u s=%u h=%u\n",
+                    kprintf("TSP ev t=%u up=%llu low=%u ls=%u pl=%u fr=%u nz=%u tx=%u/%u n=%u smp=%u/%u/%u/%u s=%u h=%u uc=%u/%u\n",
                         t, (unsigned long long)((nns - t0ns) / 1000000000ULL),
                         gEvLow, gEvLowSamples, gEvPinLow, gEvFrames, gEvNz, gTxFrames, gTxReports, gTxLastN,
                         armcpu_smp_step[1], armcpu_smp_step[2], armcpu_smp_step[3],
-                        armcpu_smp_step[4], gTxSink, native_touch_hid_reports);
+                        armcpu_smp_step[4], gTxSink, native_touch_hid_reports,
+                        native_mali_uc_calls(5), native_mali_uc_calls(14));
                 } else {
                     printSummary(t);
                 }
