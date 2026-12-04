@@ -1179,14 +1179,19 @@ IOReturn NativeMaliUserClient::sLog(OSObject *target, void *,
 {
     NativeMaliUserClient *client = maliClientOf(target);
     if (!client || !arguments || !arguments->structureInput ||
-        !arguments->structureInputSize || arguments->structureInputSize > 200) {
+        !arguments->structureInputSize) {
         return kIOReturnBadArgument;
     }
-    const char *text =
-        reinterpret_cast<const char *>(arguments->structureInput);
-    if (text[arguments->structureInputSize - 1] != '\0') {
-        return kIOReturnBadArgument;
+    // The plug-in always sends its fixed 200-byte record, which is not
+    // necessarily NUL-terminated; copy by length and terminate ourselves so
+    // its diagnostics reach the console instead of being dropped.
+    size_t size = arguments->structureInputSize;
+    if (size > 200) {
+        size = 200;
     }
+    char text[201];
+    memcpy(text, arguments->structureInput, size);
+    text[size] = '\0';
     kprintf("mali: user: %s\n", text);
     return kIOReturnSuccess;
 }
