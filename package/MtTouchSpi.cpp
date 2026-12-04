@@ -3747,6 +3747,7 @@ static void zfThreadMain(void *, wait_result_t) {
     }
 }
 static unsigned gStage;
+static unsigned gMaliTick = 90;
 
 // Timeline after the probe: baseline attempt, pad readback, a traced repeat,
 // then every SPI mode. One experiment per step, one bracket print per phase.
@@ -3808,7 +3809,18 @@ static void lateLoop(void *, wait_result_t) {
         }
         gAutoMode = m;
     }
-    kprintf ("TSP args bcb='%s' d=%u m=%d\n", gBcb, gBcbDelay, gAutoMode);
+    v = bootArgValue ("malit");
+    if (v) {
+        unsigned m = 0;
+        while (*v >= '0' && *v <= '9') {
+            m = m * 10 + (unsigned)(*v - '0');
+            v++;
+        }
+        if (m >= 10) {
+            gMaliTick = (m / 10) * 10;
+        }
+    }
+    kprintf ("TSP args bcb='%s' d=%u m=%d mt=%u\n", gBcb, gBcbDelay, gAutoMode, gMaliTick);
     // Wall clock for boot-phase timing: every ev line reports seconds since
     // lateLoop started, and the mcopy/SpringBoard lines interleave with it.
     uint64_t t0ticks = 0, t0ns = 0;
@@ -3855,7 +3867,7 @@ static void lateLoop(void *, wait_result_t) {
                 } else {
                     kprintf("tsp b600 zf off\n");
                 }
-            } else if (t == 90) {
+            } else if (t == gMaliTick) {
                 // Publish the Mali services from the settled heartbeat thread,
                 // long after the boot log writer's first snapshot: a freeze
                 // here still leaves its breadcrumbs in the persistent log.

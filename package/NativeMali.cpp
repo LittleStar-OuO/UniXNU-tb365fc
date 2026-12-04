@@ -747,30 +747,11 @@ void probe(void)
     if (native_boot_log_flush) native_boot_log_flush();
 }
 
-// Publication runs on its own thread after the boot has reached userspace:
-// registering the accelerator synchronously from the boot path hung the boot
-// before launchd (diag416), and the asynchronous match job killed the boot
-// before the persistent log was up (diag417). With the delay, the log writer
-// is alive and the breadcrumbs show exactly which registration step stops.
-void publishThread(void *, wait_result_t)
-{
-    uint32_t ms = 15000;
-    PE_parse_boot_argn("mali-publish-delay", &ms, sizeof(ms));
-    IOSleep(ms);
-    kprintf("d2pv0 mp publish +%ums\n", (unsigned)ms);
-    if (native_boot_log_flush) native_boot_log_flush();
-    native_mali_service_start();
-    if (native_boot_log_flush) native_boot_log_flush();
-}
-
 void probeThread(void *, wait_result_t)
 {
     IOSleep(3000);
     probe();
-    // The publication is driven from the touch heartbeat at t=90 (a settled
-    // thread with the boot log writer already running), not from here: every
-    // earlier publication froze the boot before the writer's first snapshot,
-    // which is why those freezes left no log behind.
+    native_mali_service_start();
     if (native_boot_log_flush) {
         native_boot_log_flush();
     }
@@ -1287,22 +1268,20 @@ IOReturn NativeMaliUserClient::externalMethod(uint32_t selector,
 // discovery finds it, and names the plugin that will implement Metal.
 // The discovery itself (IOServiceMatching("IOAcceleratorES") then a read of
 // MetalPluginName, in the process that starts Metal) is recorded through the
-// copyProperty overrides: nothing else in the kernel sees that step. Every
-// key read is logged (capped), so a discovery that asks for a different
-// property is visible too; the registry's bytes trap uses the one-argument
-// form, the serialized trap and copyProperty(plane) the three-argument form.
+// copyProperty overrides: nothing else in the kernel sees that step.
 static void maliNotePropertyRead(const char *key)
 {
+    if (!key || strcmp(key, "MetalPluginName") != 0) {
+        return;
+    }
     static unsigned reads;
-    if (!key || reads >= 60) {
+    if (reads >= 40) {
         return;
     }
     reads++;
     char name[20] = {};
     proc_selfname(name, sizeof name);
-    kprintf("d2pr %s read %s by %s n=%u\n",
-        strcmp(key, "MetalPluginName") == 0 ? "plugin-name" : "prop",
-        key, name, reads);
+    kprintf("d2pr metal plugin name read by %s n=%u\n", name, reads);
 }
 
 class AGXAccelerator : public IOAcceleratorES {
@@ -1313,12 +1292,6 @@ public:
     OSObject *copyProperty(const OSSymbol *key) const APPLE_KEXT_OVERRIDE;
     OSObject *copyProperty(const OSString *key) const APPLE_KEXT_OVERRIDE;
     OSObject *copyProperty(const char *key) const APPLE_KEXT_OVERRIDE;
-    OSObject *copyProperty(const char *key, const IORegistryPlane *plane,
-        IOOptionBits options) const APPLE_KEXT_OVERRIDE;
-    OSObject *copyProperty(const OSString *key, const IORegistryPlane *plane,
-        IOOptionBits options) const APPLE_KEXT_OVERRIDE;
-    OSObject *copyProperty(const OSSymbol *key, const IORegistryPlane *plane,
-        IOOptionBits options) const APPLE_KEXT_OVERRIDE;
 };
 
 OSDefineMetaClassAndStructors(AGXAccelerator, IOAcceleratorES)
@@ -1346,27 +1319,6 @@ OSObject *AGXAccelerator::copyProperty(const char *key) const
 {
     maliNotePropertyRead(key);
     return IORegistryEntry::copyProperty(key);
-}
-
-OSObject *AGXAccelerator::copyProperty(const char *key,
-    const IORegistryPlane *plane, IOOptionBits options) const
-{
-    maliNotePropertyRead(key);
-    return IORegistryEntry::copyProperty(key, plane, options);
-}
-
-OSObject *AGXAccelerator::copyProperty(const OSString *key,
-    const IORegistryPlane *plane, IOOptionBits options) const
-{
-    maliNotePropertyRead(key ? key->getCStringNoCopy() : nullptr);
-    return IORegistryEntry::copyProperty(key, plane, options);
-}
-
-OSObject *AGXAccelerator::copyProperty(const OSSymbol *key,
-    const IORegistryPlane *plane, IOOptionBits options) const
-{
-    maliNotePropertyRead(key ? key->getCStringNoCopy() : nullptr);
-    return IORegistryEntry::copyProperty(key, plane, options);
 }
 
 // The processes the original sandbox profiles do not know: the kernel's
@@ -1405,75 +1357,61 @@ extern "C" void native_mali_service_start(void)
         return;
     }
     done = true;
-    // Bisect stage, one boot per step: 1 = MaliService only, 2 = + the
-    // Vulkan driver's NativeMaliGPU, 3 = + the accelerator. Every stage uses
-    // the synchronous match, the only form proven safe with a plain service.
-    constexpr int nativePublishStage = 3;
-    const IOOptionBits matchSync = kIOServiceSynchronous;
+    NativeMaliService *svc = new NativeMaliService;
+    if (!svc) {
+        kprintf("d2sv0 mp alloc fail\n");
+        return;
+    }
+    if (!svc->init()) {
+        kprintf("d2sv0 mp init fail\n");
+        svc->release();
+        return;
+    }
+    svc->setName("NativeMaliGPU");
+    svc->setProperty("NativeSandboxGrantProcess", maliGrantList());
+    const bool up = svc->bringUp();
+    kprintf("d2sv1 mp dev=%d\n", up ? 1 : 0);
+    // Publication follows the working display pattern: attach to a provider
+    // and start; IOService::start registers the service in the plane.
     IOService *home = IOService::getResourceService();
+    bool attached = home && svc->attach(home);
+    bool started = attached && svc->start(home);
+    if (!started) {
+        svc->registerService(kIOServiceSynchronous);
+    }
+    kprintf("d2sv2 mp a=%d s=%d reg=%d id=%llx\n", attached ? 1 : 0,
+        started ? 1 : 0, svc->inPlane(gIOServicePlane) ? 1 : 0,
+        svc->getRegistryEntryID());
 
-    // The plug-in's console and display hand-off: the plug-in matches this
-    // service by class name "MaliService".
+    AGXAccelerator *acc = new AGXAccelerator;
+    if (acc && acc->init()) {
+        acc->setName("AGXAccelerator");
+        acc->setProperty("MetalPluginName", "NativeMaliMetal");
+        acc->setProperty("MetalPluginClassName", "NativeMaliMetalDevice");
+        acc->setProperty("NativeSandboxGrantProcess", maliGrantList());
+        bool accAttached = home && acc->attach(home);
+        bool accStarted = accAttached && acc->start(home);
+        kprintf("d2sv3 mp acc a=%d s=%d reg=%d id=%llx\n", accAttached ? 1 : 0,
+            accStarted ? 1 : 0, acc->inPlane(gIOServicePlane) ? 1 : 0,
+            acc->getRegistryEntryID());
+    } else {
+        kprintf("d2sv3 mp acc alloc fail\n");
+    }
+
+    // The Metal plug-in (built against the community Mali driver) opens its
+    // diagnostics and the display hand-off through a service matched by the
+    // class name "MaliService". Publish an instance of the MaliService class:
+    // its user client speaks the same Mali UAPI records.
     MaliService *maliSvc = new MaliService;
     if (maliSvc && maliSvc->init()) {
         maliSvc->setName("MaliService");
         maliSvc->setProperty("NativeSandboxGrantProcess", maliGrantList());
         bool maliAttached = home && maliSvc->attach(home);
-        kprintf("d2s5 mp mali attach=%d\n", maliAttached ? 1 : 0);
         bool maliStarted = maliAttached && maliSvc->start(home);
-        kprintf("d2s6 mp mali start=%d\n", maliStarted ? 1 : 0);
-        if (native_boot_log_flush) native_boot_log_flush();
-        maliSvc->registerService(matchSync);
-        kprintf("d2sv4 mali a=%d s=%d reg=%d id=%llx\n",
-            maliAttached ? 1 : 0, maliStarted ? 1 : 0,
-            maliSvc->inPlane(gIOServicePlane) ? 1 : 0,
+        kprintf("d2sv4 mali a=%d s=%d reg=%d id=%llx\n", maliAttached ? 1 : 0,
+            maliStarted ? 1 : 0, maliSvc->inPlane(gIOServicePlane) ? 1 : 0,
             maliSvc->getRegistryEntryID());
     } else {
         kprintf("d2sv4 mali alloc fail\n");
-    }
-    if (native_boot_log_flush) native_boot_log_flush();
-
-    if (nativePublishStage >= 3) {
-    // The Metal discovery matches the class name "IOAcceleratorES" and reads
-    // MetalPluginName from that instance. Allocate it from the original class,
-    // looked up by name at run time: the class and its metaclass chain belong
-    // to IOGPUFamily itself, so no locally defined subclass or hard-coded
-    // metaclass address is involved. A null lookup means the family did not
-    // load, and the boot continues without the accelerator.
-    kprintf("d2pv4 mp acc begin\n");
-    const OSSymbol *accName = OSSymbol::withCString("IOAcceleratorES");
-    const OSMetaClass *accMeta = accName
-        ? OSMetaClass::getMetaClassWithName(accName) : nullptr;
-    kprintf("d2acc meta=%d size=%u\n", accMeta ? 1 : 0,
-        accMeta ? accMeta->getClassSize() : 0);
-    IOService *acc = accMeta ? OSDynamicCast(IOService, accMeta->alloc())
-                             : nullptr;
-    if (acc && acc->init()) {
-        // Neutral instance name: the Metal discovery matches the class name
-        // ("IOAcceleratorES"), not the instance name, so this keeps working
-        // while ruling out a component that reacts to the Apple driver's
-        // instance name when the node is published.
-        acc->setName("MaliAccel");
-        acc->setProperty("MetalPluginName", "NativeMaliMetal");
-        acc->setProperty("MetalPluginClassName", "NativeMaliMetalDevice");
-        acc->setProperty("NativeSandboxGrantProcess", maliGrantList());
-        bool accAttached = home && acc->attach(home);
-        kprintf("d2s7 mp acc attach=%d\n", accAttached ? 1 : 0);
-        unsigned skipStart = 0;
-        PE_parse_boot_argn("msgpu", &skipStart, sizeof skipStart);
-        bool accStarted = !skipStart && accAttached && acc->start(home);
-        kprintf("d2s8 mp acc start=%d skip=%u\n", accStarted ? 1 : 0, skipStart);
-        if (native_boot_log_flush) native_boot_log_flush();
-        acc->registerService(matchSync);
-        kprintf("d2sv3 mp acc a=%d s=%d reg=%d id=%llx\n",
-            accAttached ? 1 : 0, accStarted ? 1 : 0,
-            acc->inPlane(gIOServicePlane) ? 1 : 0, acc->getRegistryEntryID());
-    } else {
-        kprintf("d2sv3 mp acc fail meta=%d\n", accMeta ? 1 : 0);
-    }
-    if (accName) {
-        accName->release();
-    }
-    if (native_boot_log_flush) native_boot_log_flush();
     }
 }

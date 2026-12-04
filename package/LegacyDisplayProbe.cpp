@@ -462,13 +462,7 @@ void native_legacy_display_probe(void) {
     if(native_legacy_stage)return;
     native_legacy_stage=1;void *handle=OSMetaClass::preModLoad(g_kernel_kmod_info.name);
     if(!handle){native_legacy_display_checkpoint();return;}
-    // The accelerator derives from the original IOAcceleratorES, whose metaclass
-    // object is only constructed when IOGPUFamily starts. Without this load the
-    // metaclass chain walk in registerService reads an uninitialized parent and
-    // the kernel panics silently (the community driver loads it for this reason).
-    const kern_return_t nativeIogpuFamily=OSKextLoadKextWithIdentifier("com.apple.iokit.IOGPUFamily");
     native_legacy_display_static_init();native_gop_presenter_static_init();native_mali_static_init();native_legacy_meta_status=OSMetaClass::postModLoad(handle);
-    IOLog("d2kext iogpu=%x\n",(unsigned)nativeIogpuFamily);
     if(native_legacy_meta_status){native_legacy_display_checkpoint();return;}
     PE_Video video={};native_legacy_stage=2;
     if(PE_current_console(&video) || !video.v_baseAddr || !video.v_width || !video.v_height || video.v_depth!=32
