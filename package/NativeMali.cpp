@@ -751,7 +751,9 @@ void probeThread(void *, wait_result_t)
 {
     IOSleep(3000);
     probe();
-    native_mali_service_start();
+    // The services publish from the touch heartbeat at t=90 (malit): the boot
+    // log writer has started by then, so a freeze in the registry code cannot
+    // hide its breadcrumbs. probe() leaves the GPU powered for that publish.
     if (native_boot_log_flush) {
         native_boot_log_flush();
     }
@@ -1394,6 +1396,32 @@ extern "C" void native_mali_service_start(void)
         kprintf("d2sv3 mp acc a=%d s=%d reg=%d id=%llx\n", accAttached ? 1 : 0,
             accStarted ? 1 : 0, acc->inPlane(gIOServicePlane) ? 1 : 0,
             acc->getRegistryEntryID());
+        if (native_boot_log_flush) native_boot_log_flush();
+        // Matching by class name walks the instance set of the metaclass whose
+        // name is the string in the dictionary. The accelerator's class is the
+        // local AGXAccelerator, so it must be added to the original
+        // IOAcceleratorES meta's set explicitly (its gMetaClass is bound to
+        // the original object by the accelerator bindings).
+        const OSSymbol *accSym = OSSymbol::withCString("IOAcceleratorES");
+        const OSMetaClass *accMeta = accSym
+            ? OSMetaClass::getMetaClassWithName(accSym) : nullptr;
+        kprintf("d2acc meta=%d size=%u self=%d\n", accMeta ? 1 : 0,
+            accMeta ? accMeta->getClassSize() : 0,
+            accMeta == (const OSMetaClass *)&IOAcceleratorES::gMetaClass ? 1 : 0);
+        if (native_boot_log_flush) native_boot_log_flush();
+        if (accAttached) {
+            acc->registerService(kIOServiceSynchronous);
+            kprintf("d2sv3b mp acc registered\n");
+            if (native_boot_log_flush) native_boot_log_flush();
+            if (accMeta) {
+                IOAcceleratorES::gMetaClass.addInstance(acc);
+                kprintf("d2acc added\n");
+                if (native_boot_log_flush) native_boot_log_flush();
+            }
+        }
+        if (accSym) {
+            accSym->release();
+        }
     } else {
         kprintf("d2sv3 mp acc alloc fail\n");
     }
