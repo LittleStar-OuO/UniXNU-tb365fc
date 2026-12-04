@@ -1359,6 +1359,17 @@ extern "C" void native_mali_service_start(void)
         return;
     }
     done = true;
+    // The original IOAcceleratorES metaclass is registered only when
+    // IOGPUFamily starts; without it the class lookup is empty and the
+    // catalogue walk over the subclass's parent chain hangs. Load it here,
+    // at t=90 with the log writer running, so the result (and any freeze)
+    // is on the persistent log.
+    kprintf("d2kl begin\n");
+    if (native_boot_log_flush) native_boot_log_flush();
+    const kern_return_t iogpuRc =
+        OSKextLoadKextWithIdentifier("com.apple.iokit.IOGPUFamily");
+    kprintf("d2kl iogpu=%x\n", (unsigned)iogpuRc);
+    if (native_boot_log_flush) native_boot_log_flush();
     NativeMaliService *svc = new NativeMaliService;
     if (!svc) {
         kprintf("d2sv0 mp alloc fail\n");
