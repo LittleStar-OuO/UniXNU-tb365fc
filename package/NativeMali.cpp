@@ -1276,17 +1276,19 @@ IOReturn NativeMaliUserClient::externalMethod(uint32_t selector,
         { NativeMaliUserClient::sLog, 0, sizeof(MaliLogIn), 0, 0 },
         { NativeMaliUserClient::sGop, 0, sizeof(MaliGopIn), 0, sizeof(MaliGopOut) },
     };
+    // `target` is NULL on the userspace entry (callExternalMethod invokes the
+    // two-argument form); the handlers need the client object itself.
     if (selector == 13 || selector == 14) {
         return IOUserClient::externalMethod(selector, arguments,
             const_cast<IOExternalMethodDispatch *>(&kMaliExtra[selector - 13]),
-            target, nullptr);
+            this, nullptr);
     }
     if (selector < kMaliAbiMethodQuery || selector > kMaliAbiMethodQueryParam) {
         return kIOReturnUnsupported;
     }
     return IOUserClient::externalMethod(selector, arguments,
         const_cast<IOExternalMethodDispatch *>(&kMaliMethods[selector - 1]),
-        target, nullptr);
+        this, nullptr);
 }
 
 // The accelerator carries the original class name so the system Metal
