@@ -907,14 +907,20 @@ extern "C" IOReturn native_mali_new_user_client(IOService *provider,
         return kIOReturnNoMemory;
     }
     if (!client->initWithTask(owningTask, securityID, type, properties)) {
+        kprintf("d2uf %s init\n", provider->getName() ? provider->getName() : "?");
         client->release();
         return kIOReturnBadArgument;
     }
     if (!client->attach(provider)) {
+        kprintf("d2uf %s attach\n", provider->getName() ? provider->getName() : "?");
         client->release();
         return kIOReturnError;
     }
     if (!client->start(provider)) {
+        MaliCore *c = maliCoreGet();
+        kprintf("d2uf %s start core=%d up=%d\n",
+            provider->getName() ? provider->getName() : "?",
+            c ? 1 : 0, (c && c->up) ? 1 : 0);
         client->detach(provider);
         client->release();
         return kIOReturnError;
