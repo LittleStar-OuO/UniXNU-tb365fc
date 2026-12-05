@@ -22,6 +22,8 @@
 #include <kern/thread.h>
 #include <kern/task.h>
 #include <sys/vnode.h>
+#include <sys/uio.h>
+#include <sys/kauth.h>
 #include "OriginalAcceleratorABI.h"
 #include "NativeMaliABI.h"
 
@@ -1402,10 +1404,15 @@ extern "C" void native_mali_service_start(void)
             if (!err && vp) {
                 struct vnode_attr va;
                 VATTR_INIT(&va);
-                VATTR_WANTED(&va, va_size);
+                VATTR_WANTED(&va, va_data_size);
                 int gerr = vnode_getattr(vp, &va, ctx);
-                kprintf("d2fs %s ok=1 size=%lld gerr=%d\n", paths[i],
-                    (long long)va.va_size, gerr);
+                unsigned char head[16] = {};
+                int aresid = 0;
+                int rerr = vn_rdwr(UIO_READ, vp, (caddr_t)head, sizeof head, 0,
+                    UIO_SYSSPACE, 0, kauth_cred_get(), &aresid, NULL);
+                kprintf("d2fs %s ok=1 size=%lld gerr=%d rerr=%d m=%02x%02x%02x%02x\n",
+                    paths[i], gerr ? -1LL : (long long)va.va_data_size, gerr, rerr,
+                    head[0], head[1], head[2], head[3]);
                 vnode_put(vp);
             } else {
                 kprintf("d2fs %s ok=0 err=%d\n", paths[i], err);
