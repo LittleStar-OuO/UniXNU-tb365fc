@@ -1370,6 +1370,15 @@ static const char *maliGrantList()
     return grant;
 }
 
+// PanVK's libdrm stand-in (gpu/libdrm/native_drm.c) opens the GPU with
+// IOServiceMatching("NativeMaliGPU"): class-name matching again, so the
+// device service needs that class name too.
+class NativeMaliGPU : public NativeMaliService {
+    OSDeclareDefaultStructors(NativeMaliGPU)
+};
+
+OSDefineMetaClassAndStructors(NativeMaliGPU, NativeMaliService)
+
 // The Metal plug-in (built against the community Mali driver) opens its
 // diagnostics and the display hand-off through IOServiceMatching("MaliService"),
 // which matches the class name: an instance of NativeMaliService named
@@ -1434,7 +1443,7 @@ extern "C" void native_mali_service_start(void)
         OSKextLoadKextWithIdentifier("com.apple.iokit.IOGPUFamily");
     kprintf("d2kl iogpu=%x\n", (unsigned)iogpuRc);
     if (native_boot_log_flush) native_boot_log_flush();
-    NativeMaliService *svc = new NativeMaliService;
+    NativeMaliGPU *svc = new NativeMaliGPU;
     if (!svc) {
         kprintf("d2sv0 mp alloc fail\n");
         return;
