@@ -21,6 +21,7 @@
 #include <pexpert/pexpert.h>
 #include <kern/thread.h>
 #include <kern/task.h>
+#include <sys/vnode.h>
 #include "OriginalAcceleratorABI.h"
 #include "NativeMaliABI.h"
 
@@ -1384,6 +1385,37 @@ extern "C" void native_mali_service_start(void)
         return;
     }
     done = true;
+    // Does the addon's overlay actually expose the plug-in's loadable dylib?
+    // The plug-in's LoaderNotFound for this exact path is otherwise ambiguous.
+    {
+        static const char *paths[] = {
+            "/System/Library/Extensions/NativeMaliMetal.bundle",
+            "/System/Library/Extensions/NativeMaliMetal.bundle/Info.plist",
+            "/System/Library/Extensions/NativeMaliMetal.bundle/NativeMaliMetal",
+            "/System/Library/Extensions/NativeMaliMetal.bundle/libvulkan_panfrost.dylib",
+            "/private/var/ngpu/addons/NativeMaliMetal.bundle/libvulkan_panfrost.dylib",
+        };
+        for (unsigned i = 0; i < sizeof(paths) / sizeof(paths[0]); i++) {
+            vnode_t vp = nullptr;
+            vfs_context_t ctx = vfs_context_current();
+            int err = vnode_lookup(paths[i], 0, &vp, ctx);
+            if (!err && vp) {
+                struct vnode_attr va;
+                VATTR_INIT(&va);
+                VATTR_WANTED(&va, va_size);
+                int gerr = vnode_getattr(vp, &va, ctx);
+                kprintf("d2fs %s ok=1 size=%lld gerr=%d\n", paths[i],
+                    (long long)va.va_size, gerr);
+                vnode_put(vp);
+            } else {
+                kprintf("d2fs %s ok=0 err=%d\n", paths[i], err);
+                if (vp) {
+                    vnode_put(vp);
+                }
+            }
+        }
+        if (native_boot_log_flush) native_boot_log_flush();
+    }
     // The original IOAcceleratorES metaclass is registered only when
     // IOGPUFamily starts; without it the class lookup is empty and the
     // catalogue walk over the subclass's parent chain hangs. Load it here,
