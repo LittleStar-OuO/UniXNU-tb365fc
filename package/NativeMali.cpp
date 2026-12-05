@@ -1266,7 +1266,7 @@ IOReturn NativeMaliUserClient::externalMethod(uint32_t selector,
     if (selector < 16) {
         d2UcCounters[selector]++;
     }
-    if (d2UcLogged < 40) {
+    if (d2UcLogged < 40 && selector != 13) {
         d2UcLogged++;
         kprintf("d2uc sel=%u n=%u in=%u out=%u\n", selector,
             selector < 16 ? d2UcCounters[selector] : 0,
@@ -1281,17 +1281,26 @@ IOReturn NativeMaliUserClient::externalMethod(uint32_t selector,
     };
     // `target` is NULL on the userspace entry (callExternalMethod invokes the
     // two-argument form); the handlers need the client object itself.
+    IOReturn d2Rc;
     if (selector == 13 || selector == 14) {
-        return IOUserClient::externalMethod(selector, arguments,
+        d2Rc = IOUserClient::externalMethod(selector, arguments,
             const_cast<IOExternalMethodDispatch *>(&kMaliExtra[selector - 13]),
             this, nullptr);
+    } else if (selector < kMaliAbiMethodQuery || selector > kMaliAbiMethodQueryParam) {
+        d2Rc = kIOReturnUnsupported;
+    } else {
+        d2Rc = IOUserClient::externalMethod(selector, arguments,
+            const_cast<IOExternalMethodDispatch *>(&kMaliMethods[selector - 1]),
+            this, nullptr);
     }
-    if (selector < kMaliAbiMethodQuery || selector > kMaliAbiMethodQueryParam) {
-        return kIOReturnUnsupported;
+    static unsigned d2UcFailLogged;
+    if (d2Rc != kIOReturnSuccess && selector != 13 && d2UcFailLogged < 30) {
+        d2UcFailLogged++;
+        kprintf("d2ucf sel=%u rc=%x in=%u out=%u\n", selector, (unsigned)d2Rc,
+            arguments ? (unsigned)arguments->structureInputSize : 0,
+            arguments ? (unsigned)arguments->structureOutputSize : 0);
     }
-    return IOUserClient::externalMethod(selector, arguments,
-        const_cast<IOExternalMethodDispatch *>(&kMaliMethods[selector - 1]),
-        this, nullptr);
+    return d2Rc;
 }
 
 // The accelerator carries the original class name so the system Metal
