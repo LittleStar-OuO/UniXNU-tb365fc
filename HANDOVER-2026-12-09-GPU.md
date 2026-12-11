@@ -914,6 +914,27 @@ render 测试是 **8×8 纹理**：清屏蓝（48 像素）+ 一个**无纹理�
 ⇒ **重编后的 selftest 结果不可作为判据**；修复回归前，draw 的最小复现可信数据只有 diag672 的
 `render_bad=16`（那时还是原 bridge）。恢复原 1.98 工具链或确认 1.100 无回归前，不要再重编 bridge。
 
+**★ v9 draw 路径的静态分析（设备挂起期间离线完成，待真机验证）**
+本板的 arch 9 在 `panfrost/vulkan/jm/panvk_vX_cmd_draw.c` 里有**自成一体的 ~733 行 draw 实现**
+（`#else /* PAN_ARCH == 9 */`，1929–2662 行），不是空桩：`v9_cmd_draw` 会准备 fb/TLS/tiler/
+描述符/驱动集/push 常量，并以一个 **MALLOC_VERTEX 作业**（Valhall 统一的 vertex→tiler→fragment
+单作业）下发，带齐 VS/FS 的 shader、blend/zsd、tiler 描述符、scissor、render target mask 等。
+所以 draw 是**完整下发**的，问题在其内部某个判据让片元被丢弃。
+
+头号嫌疑：`cfg.flags_1.render_target_mask = color_attachment_written_mask(fs, &cal)`
+（`panvk_vX_cmd_draw.c:2350`）。它用「着色器的 `outputs_written` 经 `cal.color_map[]` 映射」算出
+本作业的 RT 写掩码——**若为 0，所有片元被掩掉**：load 清屏照常（所以 630/631 与 667 的清屏一直正常），
+draw 却什么都不写（正是全部现象）。注意这与 663 的 `pipe-c c0 mask=15` 是**两套**：后者是 Vulkan
+管线的写掩码（插件读的），前者是 v9 作业自己算的掩码，二者可以不一致。
+次要候选：VS 的位置输出（`spds.pos_triangles` 的 POSITION 段）、tiler 描述符、fb.bo 追踪
+（`panvk_vX_cmd_buffer.c:254` 有 "TODO(v9): fb.bo_count/bos tracking not implemented" 的注释）。
+
+**diag675（已构建，待设备恢复后跑）**：在 v9 路径打印
+`v9 rtmask mask=%x out=%llx cm=%x,%x,%x,%x rtc=%u`（作业掩码、着色器 outputs_written、
+cal.color_map 前 4 项、rt_count）。判据：`mask=0` 而 `out` 非零 ⇒ 确认是掩码/映射问题，按
+`outputs_written` 与 `color_map` 的实际值修（让 v9 掩码与 Vulkan 管线掩码一致）；`mask!=0` ⇒
+转向 POSITION/tiler 段。
+
 **diag674 事故（设备挂起，自动复位未触发）**：674 用重编后的 bridge（加了像素值直写内核日志）
 启动后设备再未回 fastboot，USB 层完全无设备（adb/fastboot/Windows PnP 都没有），已 >50 分钟。
 `auto-bcb-delay` 是内核线程（`MtTouchSpi.cpp` 的 `lateLoop`，`IOSleep(10000)` 计到 600s 调
