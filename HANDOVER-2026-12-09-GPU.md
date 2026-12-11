@@ -836,6 +836,22 @@ wb #5 get id=10 fmt=42475241 … nz=66065/66065 mid=ff000000
 - 表面变**红** ⇒ 清色正常，黑是 draw 输出（查 fixed_frag 的 XR 采样/解码）；
 - 表面仍黑/零 ⇒ 连清色都被写成黑（清色值转换/load op 本身坏了）。
 
+**667 的裁决：清色正常落盘，draw 就是黑源。**
+```
+pass-end id=1 draws=0 clear=ff0000ff
+wb #1 get id=1 fmt=26424741 … nz=66065/66065 rgb=66065 mid=ffff0000 RRRR…   ← 红！
+wb #2/#3 同上（id=2/3 也全红）
+```
+⇒ **清色/写回/表面/`&BGA` 纹理全部正常**；放回 draw 后表面变不透明黑 ⇒ **断点就是 draw 的片元输出**。
+剩下的唯一问题：两个全屏 draw 采样壁纸（`f500 3416x3416`，'420f' YCbCr 表面、运行时的
+扩展范围/R32_UINT 解码路径）后输出不透明黑。`gop frame px0=0`/`dscan` 仍陈旧 —— 送显链路
+（surface→scanout）是**另一层**问题，排在 draw 之后。
+
+**diag668**：把 `dump tex` 采样区从前 32 行改为**颜色画布中间 32 行**（`y=…`，可见区域），
+带 `mali-dump=1,8` —— 直接回答"shader 采样到的源在可见区域有没有像素"：
+- 中间有内容 ⇒ 源正常、片元解码/颜色运算坏了；
+- 中间为零 ⇒ YCbCr→纹理的转换/拷贝在可见区域就是空。
+
 ## 0.3 历史推导过程（613→627，含被后续实验否证的中间结论；当前结论见 0.0–0.2）
 
 在 `renderCommandEncoderWithDescriptor` 里把显示面 pass 强制 `loadAction=Clear, clearColor=(0,1,0,1)`
