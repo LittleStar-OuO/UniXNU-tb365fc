@@ -926,14 +926,21 @@ render 测试是 **8×8 纹理**：清屏蓝（48 像素）+ 一个**无纹理�
 本作业的 RT 写掩码——**若为 0，所有片元被掩掉**：load 清屏照常（所以 630/631 与 667 的清屏一直正常），
 draw 却什么都不写（正是全部现象）。注意这与 663 的 `pipe-c c0 mask=15` 是**两套**：后者是 Vulkan
 管线的写掩码（插件读的），前者是 v9 作业自己算的掩码，二者可以不一致。
-次要候选：VS 的位置输出（`spds.pos_triangles` 的 POSITION 段）、tiler 描述符、fb.bo 追踪
-（`panvk_vX_cmd_buffer.c:254` 有 "TODO(v9): fb.bo_count/bos tracking not implemented" 的注释）。
+
+**（自定更正）掩码假设基本排除**：本树 `shader_enums.h:1028` 是 **`FRAG_RESULT_DATA0 = 4`**（不是 16），
+故日志里的 `v9 nir stage=4 out=10` 正是 bit4＝DATA0 已写，`(0x10>>4)&0xFF = 1`，
+`render_target_mask` 应为 1（正常）。⇒ 嫌疑转向 **VS 的位置输出（`spds.pos_triangles` 的 POSITION 段）/
+tiler 描述符（`batch->tiler.ctx.valhall.desc`）/ 变长布局（`vary_stride`、`vertex_packet_stride`）**——
+这正是 `#if PAN_ARCH != 9` 注释所说"需要 from-scratch MVS/SPD rewrite"的几处，且注释里
+"vkcube-only hardcoded guess" 的历史表明该路径主要按 vkcube 调过。次要候选：fb.bo 追踪
+（`panvk_vX_cmd_buffer.c:254` 的 "TODO(v9): fb.bo_count/bos tracking not implemented"）。
 
 **diag675（已构建，待设备恢复后跑）**：在 v9 路径打印
 `v9 rtmask mask=%x out=%llx cm=%x,%x,%x,%x rtc=%u`（作业掩码、着色器 outputs_written、
-cal.color_map 前 4 项、rt_count）。判据：`mask=0` 而 `out` 非零 ⇒ 确认是掩码/映射问题，按
-`outputs_written` 与 `color_map` 的实际值修（让 v9 掩码与 Vulkan 管线掩码一致）；`mask!=0` ⇒
-转向 POSITION/tiler 段。
+cal.color_map 前 4 项、rt_count）。判据：`mask=0` ⇒ 掩码问题（虽按 `FRAG_RESULT_DATA0=4` 推算
+应为 1，仍需实测确认）；`mask!=0` ⇒ 转向 POSITION/tiler/varying 段——接着在 `v9_emit_malloc_vertex_job`
+里打印 `spds.pos_triangles` 的分配、`tiler.ctx.valhall.desc`、`vary_stride/vertex_packet_stride`、
+`cfg.draw_mode`、`index_count`，并（在有人看屏时）用一个已知的三角形最小复现核对。
 
 **diag674 事故（设备挂起，自动复位未触发）**：674 用重编后的 bridge（加了像素值直写内核日志）
 启动后设备再未回 fastboot，USB 层完全无设备（adb/fastboot/Windows PnP 都没有），已 >50 分钟。
