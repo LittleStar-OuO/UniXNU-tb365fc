@@ -807,6 +807,18 @@ gop frame px0=00000000 / dscan 仍是陈旧绿帧
 （645 只证了性能、没证正确性），之后按脏区/页维护；若仍不落盘 ⇒ 转查 `&BGA` 表面
 与显示纹理的 shadow/别名状态。
 
+**665 结果：flush 假设被否证。** 打开 flush 后红清屏**仍不落盘**（`wb #1 get id=1 nz=0`，
+三块显示面全零）。同轮确认：被 shadow 的只有 **600x600（行距 2400）**，显示面不是 shadow；
+行宽纠正（4982–4992）把 `&BGA` 的 1600 纠正为 alloc/height=6400，纹理行宽正确。
+另一组对照：**631 `dswap sub=482 xfer=482 ts=0`（482 帧全传输）vs 665 `sub=3 xfer=0 ts=ffffffff`**
+——合成器只提交 3 帧、送显 0 传输，显示与渲染双双停滞。
+
+**diag666 的决定性探针**：在 `-finish` 的写回**之前**，先 `dc civac` 失效本 CPU 的陈旧缓存行，
+再**直接读 IOSurface 自己的页**（`pre id=… px0=… pmid=…`），配合写回后的 `wb mid=` 一起看：
+- `pre` 有红 + `mid` 有红 ⇒ 别名渲染正常（问题在送显）；
+- `pre` 有红 + `mid` 零 ⇒ GPU 写进了表面，但运行时的 getBytes/拷回把表面**覆盖成零**；
+- `pre` 零 + `mid` 零 ⇒ GPU 根本没写进这块内存（目标另有其处）。
+
 ## 0.3 历史推导过程（613→627，含被后续实验否证的中间结论；当前结论见 0.0–0.2）
 
 在 `renderCommandEncoderWithDescriptor` 里把显示面 pass 强制 `loadAction=Clear, clearColor=(0,1,0,1)`
