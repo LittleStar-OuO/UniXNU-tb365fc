@@ -929,10 +929,26 @@ draw 却什么都不写（正是全部现象）。注意这与 663 的 `pipe-c c
 
 **（自定更正）掩码假设基本排除**：本树 `shader_enums.h:1028` 是 **`FRAG_RESULT_DATA0 = 4`**（不是 16），
 故日志里的 `v9 nir stage=4 out=10` 正是 bit4＝DATA0 已写，`(0x10>>4)&0xFF = 1`，
-`render_target_mask` 应为 1（正常）。⇒ 嫌疑转向 **VS 的位置输出（`spds.pos_triangles` 的 POSITION 段）/
-tiler 描述符（`batch->tiler.ctx.valhall.desc`）/ 变长布局（`vary_stride`、`vertex_packet_stride`）**——
-这正是 `#if PAN_ARCH != 9` 注释所说"需要 from-scratch MVS/SPD rewrite"的几处，且注释里
-"vkcube-only hardcoded guess" 的历史表明该路径主要按 vkcube 调过。次要候选：fb.bo 追踪
+`render_target_mask` 应为 1（正常）。
+
+**作业结构（v9.xml 源码）**：v9 有两种渲染作业——**`Malloc Vertex`**（aggregate 384B：Header/
+Primitive/InstanceCount/Allocation/Tiler/Scissor/PrimitiveSize/Indices/Draw/Position/Varying，
+`Draw` 段带 flags、vertex array、blend/zsd/occlusion 地址、**FS 的 Shader Environment**——即一个
+"顶点+分块+片元"的统一作业，**但没有 RT/FB 地址段**）与 **`Fragment`**（Payload 带
+`Framebuffer`，其 `Render Target` 结构才有 RT 地址/stride/format）。
+- draw 侧（`v9_emit_malloc_vertex_job`）只发 **MALLOC_VERTEX**（每个 draw 一个）；
+- **Fragment job 在 batch 关闭时**发（`jm/panvk_vX_cmd_buffer.c:220` → `panvk_cmd_prepare_fragment_job`），
+  条件是 `batch->fb.desc.cpu && (vtc_jc.first_tiler || render.fb.needs_store)`，fb 描述符由
+  `pan_emit_fb_desc` 生成（含 RT 地址）。
+- 清屏（630/631/667 的红/绿/蓝）走的应是这条 pass 级 Fragment job（`needs_store` 为真）；而
+  **draw 的片元若依赖 MALLOC_VERTEX 内的 FS 路径**，断点就在：该统一作业是否真的按 v9 硬件期望
+  执行了片元、`fb.desc` 是否为 NULL、`vtc_jc.first_tiler` 是否因 MALLOC_VERTEX 未被当作 "tiler"
+  而为 0（`pan_jc_add_job` 的 first_tiler 只认 TILER 类型）、以及 MALLOC_VERTEX 与 Fragment job
+  是否重复/互斥地消费同一 tiler 列表。
+
+⇒ **真机验证顺序**：① 打印 `batch->fb.desc.cpu`、`vtc_jc.first_tiler`、`needs_store`（batch 关闭处）；
+② 打印 v9 rtmask 行（已加）；③ 若 `first_tiler=0`，查 `pan_jc_add_job` 对 MALLOC_VERTEX 的
+`first_tiler` 记账是否漏了该类型——这正好符合"清屏有、draw 无"。次要候选：fb.bo 追踪
 （`panvk_vX_cmd_buffer.c:254` 的 "TODO(v9): fb.bo_count/bos tracking not implemented"）。
 
 **diag675（已构建，待设备恢复后跑）**：在 v9 路径打印
