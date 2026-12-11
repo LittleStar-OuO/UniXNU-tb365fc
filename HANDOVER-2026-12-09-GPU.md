@@ -884,6 +884,14 @@ host 导入——并对期望像素计数（`render_bad`）。这是不走 CoreA
 - `render_bad=0` ⇒ 运行时+PanVK 的渲染/采样本身正常，问题在 CA/管线/描述符组合；
 - `render_bad>0` ⇒ 渲染/采样在驱动层就坏了，按 self-test 定位。
 
+**670 只走到 open 就失败（缓存目录权限，非渲染）**：
+```
+selftest: result 0x6501 … compute_bad 0 render_bad 0 import_bad 0
+selftest: device: ShaderCache(ShaderCacheError { path: "/private/var/tmp/m2v-selftest", kind: Permission… })
+```
+backboardd 的沙盒不允许 `/private/var/tmp`。**diag671** 把自检缓存改到
+`<pw_dir>/m2v-selftest`（插件建创建设备用同一可写路径），重跑自检。
+
 ## 0.3 历史推导过程（613→627，含被后续实验否证的中间结论；当前结论见 0.0–0.2）
 
 在 `renderCommandEncoderWithDescriptor` 里把显示面 pass 强制 `loadAction=Clear, clearColor=(0,1,0,1)`
