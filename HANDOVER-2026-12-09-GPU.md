@@ -703,6 +703,13 @@ shim 的 `native_stat`（`native_drm_darwin.c:1414`）对 `/dev/dri/*` 本就能
 5. `git checkout` 丢的代码，恢复时**必须逐块核对补丁全量**（本例 v9 移植三块只补回一块），
    并**用一次真机运行验证每一块都还在生效**，而不是只验证"编译通过"。
 
+**刷机正确姿势（用户指出，已固化为 `/e/workspace/tmp/flash-b.sh`）**：
+- 进 fastboot 用 **`adb reboot bootloader`**；`fastboot reboot fastboot` / `adb reboot fastboot`
+  会把设备带进 recovery，不干净。
+- 镜像分区名是 **`vendor_boot_b`**（不是 `b`；`fastboot flash b` 报
+  `partition does not exist`）。镜像在 `UniXNU/out/tb365fc/test-bootloop-*/diagNNN-vendor_boot.img`。
+- 刷完 `--set-active=b` 再 `reboot`；a 槽永远不动。
+
 ## 0.3 历史推导过程（613→627，含被后续实验否证的中间结论；当前结论见 0.0–0.2）
 
 在 `renderCommandEncoderWithDescriptor` 里把显示面 pass 强制 `loadAction=Clear, clearColor=(0,1,0,1)`
