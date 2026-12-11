@@ -819,6 +819,23 @@ gop frame px0=00000000 / dscan 仍是陈旧绿帧
 - `pre` 有红 + `mid` 零 ⇒ GPU 写进了表面，但运行时的 getBytes/拷回把表面**覆盖成零**；
 - `pre` 零 + `mid` 零 ⇒ GPU 根本没写进这块内存（目标另有其处）。
 
+**666 结果：渲染→写回→表面这条链是通的。**
+```
+pre id=10 1600x2560 … px0=00000000 pmid=00000000     ← 新表面，零
+（一个 pass 之后）
+pre id=10 1600x2560 … px0=ff000000 pmid=ff000000     ← 写回后成了不透明黑
+wb #5 get id=10 fmt=42475241 … nz=66065/66065 mid=ff000000
+```
+⇒ GPU 确实渲染进了纹理镜像、写回把内容拷到了 IOSurface 页上（`BGRA` 表面 id=10 可证）。
+**问题因此收敛为：draw 输出的就是不透明黑**（红清色被 2 个全屏 draw 覆盖成黑）。两个 draw
+都采样壁纸 `f500 3416x3416 J120.HEIC`（BGR10_XR，走运行时的 R32_UINT + 扩展范围解码路径；
+运行时把该格式映射为 `combined(R32_UINT, ExtendedRange)`）。`&BGA` 表面（id=1/2/3）写回仍为零
+——是另一条（格式相关的）支线。
+
+**diag667**：红清屏 + **跳过全部 draw**（`mali-skip-draws=1,1,9999`）。区分：
+- 表面变**红** ⇒ 清色正常，黑是 draw 输出（查 fixed_frag 的 XR 采样/解码）；
+- 表面仍黑/零 ⇒ 连清色都被写成黑（清色值转换/load op 本身坏了）。
+
 ## 0.3 历史推导过程（613→627，含被后续实验否证的中间结论；当前结论见 0.0–0.2）
 
 在 `renderCommandEncoderWithDescriptor` 里把显示面 pass 强制 `loadAction=Clear, clearColor=(0,1,0,1)`
