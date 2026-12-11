@@ -662,6 +662,47 @@ ICD 已重建（17 targets），包 `diag660-vendor_boot.img`。
    **必须对比修改前后的进程覆盖面**（641–656 的 0 拒绝 vs 658 的 27 拒绝）；
 3. 现场观察（白块、闪退、拖不动）与日志逐条对齐，比任何单一指标都可信。
 
+## 0.30 ★★★ 660 的真相：渲染服务器从 657 起就没拿到设备，根因是丢失的 `case 9`
+**660 的日志推翻了 0.29 对 660 的验收假设。** 逐轮对比 `status:` 行数（`statusThread` 只在
+`device && server`，即 backboardd 拿到设备时才启动，是渲染服务器是否持有设备的铁证）：
+
+| diag | `status:` 行数 | backboardd 建设备 |
+|---|---|---|
+| 642–656 | 467–636 | **成功**（`device object ready`、`device ready`） |
+| 657 / 658 / 659 / 659b / 660 | **0** | **`no device`** |
+
+660 里 backboardd 的完整路径：`Found compatible device '/dev/dri/renderD128'` →
+`shim gipa vkCreateDevice -> 1` → **`metal: no device (2156 ms)`**。全轮 0 条 `status:`。
+
+⇒ **0.28/0.29 宣称的"658 桌面由 GPU 渲染"不成立**：从 657 起渲染服务器（backboardd，唯一该拿到
+设备做 GPU 合成的进程）根本没建起设备，桌面画面来自别处（非本 GPU 栈的合成路径）。之前据照片
+判定的"里程碑"必须撤回。
+
+**根因**：657 的 `git checkout` 事故丢掉的"约 47 行"里，v9 移植有三块，658 只补回了第一块
+`PER_ARCH_FUNCS(9)`，**漏了 `case 9`**。`panvk_physical_device_init_kbase` 的 arch 开关
+（`panvk_physical_device.c:410`）只列了 `case 6/7/14` 与 `case 10/12/13`，**没有 `case 9`**，
+本板 JM arch 9 直接落到 `default:` → `VK_ERROR_INCOMPATIBLE_DRIVER "not supported"` →
+物理设备创建失败 → `vkCreateDevice` → `no device`。
+
+**同时澄清 0.29 的红鲱鱼**：660 的 `get_drm_device_ids` 回退（上游 `stat()`）本身**没错**——
+shim 的 `native_stat`（`native_drm_darwin.c:1414`）对 `/dev/dri/*` 本就能让 `stat()` 成功；
+660 的 `no device` 纯粹来自缺 `case 9`，与 `stat`/`dev_t` 无关。第 2 块
+`panvk_kbase_sync_gpu_wait_targets` 依赖的 `kbase_cpu_sync` 基础设施在本树完全不存在
+（补丁针对更新版 mesa），不适用、不被引用，本树 v9 移植只需前两块。
+
+**修复**：补 `case 9:`（提交 `9f173a0`），重建 ICD（hash `123f95b5`），包 `diag661`。
+
+**661 验收**：① backboardd 出现 `device object ready`/`device ready`、`status:` 行恢复 ⇒
+渲染服务器重新拿到设备（这是本轮最关键判据）；② `device refused` 归零；③ 桌面内容确由本 GPU
+栈渲染（`dscan` 帧哈希变化 + `dswap rej=0` + `status: G` 帧时基线）；④ 白块是否随渲染服务器
+恢复而消失。
+
+**教训（写死，追加）**：
+4. **用"进程是否拿到设备"的硬证据（`status:` 行、`device ready`）判定渲染服务器状态，不要
+   用"桌面有画面"反推**——画面可以来自非 GPU 路径，会给出假阳性里程碑；
+5. `git checkout` 丢的代码，恢复时**必须逐块核对补丁全量**（本例 v9 移植三块只补回一块），
+   并**用一次真机运行验证每一块都还在生效**，而不是只验证"编译通过"。
+
 ## 0.3 历史推导过程（613→627，含被后续实验否证的中间结论；当前结论见 0.0–0.2）
 
 在 `renderCommandEncoderWithDescriptor` 里把显示面 pass 强制 `loadAction=Clear, clearColor=(0,1,0,1)`
