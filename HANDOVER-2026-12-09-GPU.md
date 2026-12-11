@@ -758,6 +758,30 @@ shim self = 4   shim icd ok = 4             ← shim/ICD 正常加载
 零面积图元 / 片元输出未落附件 0 / 采样纹理黑。为腾出命令行 1000 字节，去掉了 3 个
 `offline-hid-auto-home` 触控注入参数（转储不需要）。
 
+## 0.32 ★★ diag663 的逐 draw 数据：输入全部正常，目标精确全黑
+**设备层保持健康**（`status=824`、`device refused=0`、`no device=0`）。转储的关键读数：
+```
+dump cb 4: pass 1 draw 1: prim 3 start 0 count 6 | PBGRAXm_TimgA2Xhf_Ixrg v=fixed_vert_lph_spc f=fixed_frag_lph_cph c0=f80 c1=f80m0
+  vertex  1 buffer …: -532.4 3013 0 1  0.0007494 0.9994 …  2132 3013 0 1     ← 顶点位置+texcoord，正常
+  vertex  2 buffer …: 0.00125 0 0 0 0 -0.0007813 0 0 0 0 0 0 -1 1 0 1       ← 变换矩阵，合理非零
+  fragment 1 buffer …: 0 0 0 0 …（前 16 字全零）
+  fragment 2 buffer …: 0 0 0 0 1 1 0 0 0.00125 0 0 0 0 -0.0007813 0 0
+  fragment texture 3: type 2 f500 3416x3416 surface J120.HEIC               ← 壁纸，dump tex 有内容
+pass 1 color 0 … 1600x2560 f80 L0 S0 c0 0..0 mean 0 … |................................|   ← 目标精确全黑
+```
+⇒ **顶点数据、变换矩阵、采样纹理（`nz=3914`、`first=1a1a1b00`）都有内容，管线写掩码
+`c0 mask=15`、光栅化开、视口/scissor 全屏，但 pass 结束后目标精确全黑。**
+⇒ 事故前 0.15 的"draw 执行了但附件 0 不变"在此完全复现，且输入侧被逐项证实正常。
+剩余可能只剩三类：**顶点着色器算出的位置退化（零片元）**、**片元着色器采样/颜色运算输出黑**、
+**片元输出未落到附件 0**。管线/顶点特化日志（`S`/`R`）显示变体与 spec 常量均成功
+（纹理 index 3、sampler spec 0 fields→6、fixed_frag SPIR-V 5396 词），无法从日志判对错。
+
+**diag664 的决定性对照**：插件加 `mali-red-clear=1`（受 boot arg 控制）——显示 pass
+**强制不透明红清屏 + 保留全部 draw**。事故前 656 做过但当时 642 的 host-linear 让清色
+根本不落盘；现在 642 已回退、设备正常，红清屏会真正写入：
+- 表面/面板**留红** ⇒ draw 什么都没写（顶点退化或着色器丢弃）→ 查 fixed_vert 翻译；
+- 表面/面板**变黑** ⇒ draw 写了黑（采样/颜色运算）→ 查 fixed_frag 与 f500 采样。
+
 ## 0.3 历史推导过程（613→627，含被后续实验否证的中间结论；当前结论见 0.0–0.2）
 
 在 `renderCommandEncoderWithDescriptor` 里把显示面 pass 强制 `loadAction=Clear, clearColor=(0,1,0,1)`
