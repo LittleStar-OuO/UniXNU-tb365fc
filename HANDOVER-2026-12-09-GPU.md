@@ -896,6 +896,34 @@ backboardd 的沙盒不允许 `/private/var/tmp`。**diag671** 把自检缓存�
 **diag672** 改为完全复用插件自己建设备用的
 `<pw_dir>/Library/Caches/com.apple.<progname>/m2v-selftest`（构造期先 mkdir 父目录），重跑自检。
 
+**672 结果（自检跑通到 render）：**
+```
+step 0x6501 open ✓  0x6502 library ✓  0x6503 compute ✓ (compute_bad 0)
+0x6504 render ✓ 但 render_bad = 16
+0x6505 import ✗（HostMemory Unsupported）
+```
+render 测试是 **8×8 纹理**：清屏蓝（48 像素）+ 一个**无纹理、纯顶点色**的 quad 画左上 4×4 橙色；
+`render_bad=16` 恰是那 16 个 quad 像素错、清屏的 48 个对 ⇒ **draw 本身（顶点/片元/颜色写入）不产出像素**，
+与 CA 的黑一致，且与纹理采样、格式无关。这是整条链上最后一个断点的**最小复现**。
+（`import` 步失败的 HostMemory 是另一条独立问题，见 diag669 的 `no-copy buffer refused`。）
+
+**重编 bridge 的隐患（重要）**：为在 render 步打印实际像素值，我在本机重编了 Rust bridge
+（`build-bridge.sh`）。原 1.98.0 rustup 工具链已损坏（manifest 缺失），改用默认 1.100.0 构建；
+`.env` 也丢失、按现有环境重建。重编后 **673 的 render_bad 从 16 变成 64**（连清屏都坏），
+可能是 1.98→1.100、fixture 的 `llvm-as`（系统只有 18/19，原注释要求 21+）或重编本身引入的差异。
+⇒ **重编后的 selftest 结果不可作为判据**；修复回归前，draw 的最小复现可信数据只有 diag672 的
+`render_bad=16`（那时还是原 bridge）。恢复原 1.98 工具链或确认 1.100 无回归前，不要再重编 bridge。
+
+**diag674 事故（设备挂起，自动复位未触发）**：674 用重编后的 bridge（加了像素值直写内核日志）
+启动后设备再未回 fastboot，USB 层完全无设备（adb/fastboot/Windows PnP 都没有），已 >50 分钟。
+`auto-bcb-delay` 是内核线程（`MtTouchSpi.cpp` 的 `lateLoop`，`IOSleep(10000)` 计到 600s 调
+`systemReset()`）——**内核活着就必复位**；未复位说明内核已停在（很可能：self-test 的真实 GPU draw
+触发作业超时，`ml-timeout-lock-panic-scale=40` 把它变成 panic，panic 停住全部 CPU，复位线程随之停止）。
+⇒ **事故性质**：复位机制本身没坏（内核线程），是 GPU 硬挂 + panic 把它停住了；需要**长按电源手动重启**。
+⇒ **安全教训（写死）**：**不要在生产/无人值守轮次里跑会真实绘制到 GPU 且无人监管的 self-test**
+（`mali-selftest=1`）；它可能挂 GPU。最小复现的调试应放在有人看屏的窗口，或用 `mali-skip-draws` 之类
+不提交真实几何的路径。
+
 ## 0.3 历史推导过程（613→627，含被后续实验否证的中间结论；当前结论见 0.0–0.2）
 
 在 `renderCommandEncoderWithDescriptor` 里把显示面 pass 强制 `loadAction=Clear, clearColor=(0,1,0,1)`
