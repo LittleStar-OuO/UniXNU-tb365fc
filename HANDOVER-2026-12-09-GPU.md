@@ -852,6 +852,20 @@ wb #2/#3 同上（id=2/3 也全红）
 - 中间有内容 ⇒ 源正常、片元解码/颜色运算坏了；
 - 中间为零 ⇒ YCbCr→纹理的转换/拷贝在可见区域就是空。
 
+**668 结果：源在可见区域有内容，采样把有内容的 XR 纹理采成了 0。**
+```
+dump tex f500 3416x3416 y=1692 surface read=ok nz=27328/109568 first=abaaaaaa   ← 中间灰，非空
+dump tex f80  600x600  y=284  nocopy  read=ok nz=6389/19456  first=cacacaca     ← 也有内容
+dump cb 4: pass 1 color 0 … c0 0..0 mean 0                                       ← draw 输出 RGB 全 0
+```
+`0xabaaaaaa` 的 BGR10_XR 三通道码都是 682，按运行时的解码 `(c-384)/510` = **0.584（中间灰）**，
+draw 本应输出约 0x95 的灰，却输出 0 ⇒ **采样返回 0**（码 0 解码为 -0.75 → 截断为 0）。
+运行时把 BGR10_XR 表示为 `R32_UINT + ExtendedRange`（usampler2D 采样 + 着色器解码），
+所以嫌疑收敛到 **PanVK 对该 R32_UINT 采样视图/采样器返回 0**。
+
+**diag669**：`narrowXR` 把 `f500 → 80`（BGRA8，同为 4 字节/像素）。若 draw 出现壁纸的灰色内容
+⇒ 证实是 R32_UINT（扩展范围）采样路径的问题；若仍黑 ⇒ 更深层（采样器/描述符）。
+
 ## 0.3 历史推导过程（613→627，含被后续实验否证的中间结论；当前结论见 0.0–0.2）
 
 在 `renderCommandEncoderWithDescriptor` 里把显示面 pass 强制 `loadAction=Clear, clearColor=(0,1,0,1)`
