@@ -951,12 +951,17 @@ Primitive/InstanceCount/Allocation/Tiler/Scissor/PrimitiveSize/Indices/Draw/Posi
 `first_tiler` 记账是否漏了该类型——这正好符合"清屏有、draw 无"。次要候选：fb.bo 追踪
 （`panvk_vX_cmd_buffer.c:254` 的 "TODO(v9): fb.bo_count/bos tracking not implemented"）。
 
-**diag675（已构建，待设备恢复后跑）**：在 v9 路径打印
-`v9 rtmask mask=%x out=%llx cm=%x,%x,%x,%x rtc=%u`（作业掩码、着色器 outputs_written、
-cal.color_map 前 4 项、rt_count）。判据：`mask=0` ⇒ 掩码问题（虽按 `FRAG_RESULT_DATA0=4` 推算
-应为 1，仍需实测确认）；`mask!=0` ⇒ 转向 POSITION/tiler/varying 段——接着在 `v9_emit_malloc_vertex_job`
-里打印 `spds.pos_triangles` 的分配、`tiler.ctx.valhall.desc`、`vary_stride/vertex_packet_stride`、
-`cfg.draw_mode`、`index_count`，并（在有人看屏时）用一个已知的三角形最小复现核对。
+**diag675（已构建，ICD `f1783daa`，待设备恢复后跑）**：两处日志：
+① v9 路径的 `v9 rtmask mask=%x out=%llx cm=%x,%x,%x,%x rtc=%u`（作业掩码、着色器
+outputs_written、cal.color_map 前 4 项、rt_count）；
+② batch 关闭处的 `v9 close fb=%d first_tiler=%d needs_store=%d needs_load=%d vtc_jobs=%u frag_jobs=%u`
+（fragment job 的门：`fb.desc` 是否为 NULL、是否分过块、是否要 store、两条 job 链的作业数）。
+判据：`mask=0` ⇒ 掩码问题（虽按 `FRAG_RESULT_DATA0=4` 推算应为 1，仍需实测）；`mask!=0` 但
+`fb=0` 或 `first_tiler=0 且 needs_store=0` ⇒ Fragment job 没发，画出的 tile 无人着色；
+`mask!=0` 且 `fb=1/first_tiler=1` ⇒ tiler 列表为空或 FBD 与作业不匹配——接着在
+`v9_emit_malloc_vertex_job` 里打印 `spds.pos_triangles` 的分配、`tiler.ctx.valhall.desc`、
+`vary_stride/vertex_packet_stride`、`cfg.draw_mode`、`index_count`，并（在有人看屏时）用
+一个已知的三角形最小复现核对。
 
 **diag674 事故（设备挂起，自动复位未触发）**：674 用重编后的 bridge（加了像素值直写内核日志）
 启动后设备再未回 fastboot，USB 层完全无设备（adb/fastboot/Windows PnP 都没有），已 >50 分钟。
