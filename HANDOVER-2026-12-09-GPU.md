@@ -866,6 +866,24 @@ draw 本应输出约 0x95 的灰，却输出 0 ⇒ **采样返回 0**（码 0 �
 **diag669**：`narrowXR` 把 `f500 → 80`（BGRA8，同为 4 字节/像素）。若 draw 出现壁纸的灰色内容
 ⇒ 证实是 R32_UINT（扩展范围）采样路径的问题；若仍黑 ⇒ 更深层（采样器/描述符）。
 
+**669 结果：黑不是 XR 特有——普通 BGRA8 纹理同样被采成 0。**
+```
+dump cb 1/2: fragment texture 3: f80 600x600 nocopy com.apple.coreanimation.image-client-storage
+dump tex f80 600x600 y=284 nocopy read=ok nz=6389/19456 first=cacacaca    ← 采样源有内容（灰）
+dump cb … color 0 … c0 0..0 mean 0                                        ← draw 仍输出全 0
+```
+⇒ **通用采样问题**：draw 采样任何有内容的纹理（BGRA8 或 XR）都得到 0。另确认：
+- `no-copy buffer refused: HostMemory Unsupported(NotRepresentable)` 在 662 起每轮都有（55 次），
+  是长期条件（插件退回拷贝式导入），非本轮新增；
+- `forced_linear`（`panvk_image.c:205`）对宿主导入的 image 已生效，线性布局，故不是 AFBC；
+- v9 后端的 draw 已正确设置 `cfg.textures/samplers`（`panvk_vX_cmd_draw.c:1051`）。
+
+**diag670**：插件加 `mali-selftest=1`（bundle 加载时在后台线程调用 `nmm_selftest(0)`，并置
+`M2V_NO_PRIME` 避开会挂起的 priming）。它跑运行时**自己的**三步自检——compute 核、render pass、
+host 导入——并对期望像素计数（`render_bad`）。这是不走 CoreAnimation 的独立判据：
+- `render_bad=0` ⇒ 运行时+PanVK 的渲染/采样本身正常，问题在 CA/管线/描述符组合；
+- `render_bad>0` ⇒ 渲染/采样在驱动层就坏了，按 self-test 定位。
+
 ## 0.3 历史推导过程（613→627，含被后续实验否证的中间结论；当前结论见 0.0–0.2）
 
 在 `renderCommandEncoderWithDescriptor` 里把显示面 pass 强制 `loadAction=Clear, clearColor=(0,1,0,1)`
