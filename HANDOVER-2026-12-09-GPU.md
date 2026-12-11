@@ -703,12 +703,21 @@ shim 的 `native_stat`（`native_drm_darwin.c:1414`）对 `/dev/dri/*` 本就能
 5. `git checkout` 丢的代码，恢复时**必须逐块核对补丁全量**（本例 v9 移植三块只补回一块），
    并**用一次真机运行验证每一块都还在生效**，而不是只验证"编译通过"。
 
-**刷机正确姿势（用户指出，已固化为 `/e/workspace/tmp/flash-b.sh`）**：
+**刷机正确姿势（用户指出，应走 `/e/workspace/tmp/run-diag.sh`）**：
 - 进 fastboot 用 **`adb reboot bootloader`**；`fastboot reboot fastboot` / `adb reboot fastboot`
   会把设备带进 recovery，不干净。
 - 镜像分区名是 **`vendor_boot_b`**（不是 `b`；`fastboot flash b` 报
   `partition does not exist`）。镜像在 `UniXNU/out/tb365fc/test-bootloop-*/diagNNN-vendor_boot.img`。
 - 刷完 `--set-active=b` 再 `reboot`；a 槽永远不动。
+
+**必须写 gpuaddon 到 LBA 2605056（diag661 踩到）**：shim/ICD 不在启动镜像里，而在
+`unixnu` 分区 **LBA 2605056**（`board.toml: gpu-addon-lba=2605056`），内核从那里读。
+**只刷 vendor_boot_b 不写 addon** 的后果：设备上仍是旧 shim（嵌旧 ICD 名），而新启动镜像的
+信任包只信任新 shim 的 cdhash ⇒ 旧 shim 不受信 ⇒ dlopen 在 dyld 阶段失败（**构造函数都没跑**，
+无 `shim self=` 行）⇒ `device refused: LoaderNotFound`。所以每轮必须走
+**`/e/workspace/tmp/run-diag.sh N`**（ADB `dd` 写 addon + 恢复 init_boot_b + `bootctl set-active-boot-slot 1`
++ 刷 vendor_boot_b + 启动），不能只 `fastboot flash`。660 能工作是因为它那轮的信任包与设备上
+已有的旧 addon 恰好匹配。
 
 ## 0.3 历史推导过程（613→627，含被后续实验否证的中间结论；当前结论见 0.0–0.2）
 
