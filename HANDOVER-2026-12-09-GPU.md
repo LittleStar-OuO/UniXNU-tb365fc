@@ -623,6 +623,45 @@ iPad 默认抽象渐变壁纸（粉/橙/绿/青）、Dock 里的信息/Safari/�
 帧率（`ctc≈570ms`，根因是 shadow 拷进拷出，需在 PanVK 正确支持宿主内存的线性图像与调用方行距）→
 稳定性（`shim STUCK`）→ 撤除插桩 → 长稳。
 
+## 0.29 ★★ 658/659 的真实状态与 660 的修复（含一次我自己造成的回归）
+**现场观察（用户）**：桌面出现，但
+- 主屏小组件 = 白色实心大方块；负一屏 = 黑底 + 若干白块；
+- 打开"设置"闪退回桌面，此后再无响应；
+- 长按电源的滑动关机界面变形、滑块拖不动。
+
+**日志对应**（659b，uptime 631s）：
+```
+[iconservicesagent] bundle loaded ×15   device refused ×15
+[SpringBoard] refused ×5   [backboardd] refused ×3   [posters] refused ×2
+shim STUCK pid=56 ×3
+```
+`iconservicesagent` 画 App 图标与小组件内容，它**一次都没拿到设备** ⇒ 白块；
+backboardd 后期挂住 ⇒ 无响应。
+
+**这是我引入的回归，不是既有缺陷**：
+| 版本 | device refused |
+|---|---|
+| 641 / 643 / 650 / 656 | **0** |
+| 658 / 659 | **27**（iconservicesagent 占 15） |
+
+起因链：`git checkout` 丢了 47 行未提交代码 → 我**重写** `get_drm_device_ids()`，
+用**固定合成 `dev_t`** 兜住 `stat` 失败。但事实是 **shim 早已实现 `native_stat`**
+（`native_drm_darwin.c:1414`，对 `/dev/dri/*` 返回成功并给出**按节点区分**的 `st_rdev`），
+上游代码本就能工作；我的固定值把所有节点压成同一个 rdev，导致除渲染服务器外的进程都建不出设备。
+
+**660 的修复**：完全撤销该补丁，恢复上游实现（本文件仅保留必需的 `PER_ARCH_FUNCS(9);`）。
+ICD 已重建（17 targets），包 `diag660-vendor_boot.img`。
+
+**660 验收**：① `device refused=0`、`iconservicesagent` 成功建设备 ⇒ 小组件/图标出现真实内容（不再是白块）；
+② 桌面壁纸/图标/文字仍渲染；③ 取到 `status: G/K` 帧率基线；④ `shim STUCK` 是否复现。
+
+**教训（写死）**：
+1. 恢复丢失代码前，**先确认依赖侧是否已具备该能力**（本例 shim 已实现 stat 拦截），
+   不要凭"上游在这里会失败"的推测直接改写；
+2. 任何"看起来更宽松"的兜底（把失败变成功、把多值变常量）都可能只对本进程无害、对其他进程致命；
+   **必须对比修改前后的进程覆盖面**（641–656 的 0 拒绝 vs 658 的 27 拒绝）；
+3. 现场观察（白块、闪退、拖不动）与日志逐条对齐，比任何单一指标都可信。
+
 ## 0.3 历史推导过程（613→627，含被后续实验否证的中间结论；当前结论见 0.0–0.2）
 
 在 `renderCommandEncoderWithDescriptor` 里把显示面 pass 强制 `loadAction=Clear, clearColor=(0,1,0,1)`
