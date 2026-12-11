@@ -1,0 +1,1066 @@
+# HANDOVER 2026-12-11 — TB365FC GPU：GPU 写入已实证上屏 / 合成内容为何是不透明黑
+
+接手对象：联想小新 Pad 12.1 (2025) / Lenovo TB365FC，MT6835 + Mali-G57 MC2 (JM, arch 9)。
+目标系统：iPadOS 17.7.11 (21H461)，XNU 10063.141.1。
+本轮设备只动 **b 槽**：a = Android（有 11-29 备份，未再改动），b = 各 diag。
+**内核 `kernel.macho` 自 614 起未变（`231e48e2f97a98f1…`）**，`auto-bcb-delay` 保留 ⇒
+自动复位回 fastboot 的链路始终有效；613–647 全部只改用户态（插件 / bridge / PanVK ICD / payload 参数）。
+
+---
+
+## 0. 最新进展（2026-12-11，diag613–654）
+
+## 0.0 已验证：GPU 写入的内容可以上屏（630 纯绿 / 631 纯蓝，三方一致）
+- **630**（强制绿清屏 + 跳过 draw）：面板整屏纯绿持续 8 分钟；
+  `pass-end id=1/2 draws=0 clear=ff00ff00`、`wb … nz=66065/66065 mid=ff00ff00` 网格全 `G`、
+  内核 `dscan … nz=32768/32768 px0=pxmid=ff00ff00`。
+- **631**（强制蓝清屏 + **保留** draw）：面板纯蓝（照片），内核 `dscan px0=pxmid=ff0000ff nz=32730/32768`，
+  `pass-end id=1/2 draws=2 clear=ffff0000`（偶发 17/28/35）。
+  → **蓝底几乎未被覆盖**：合成 pass 实际只落地极少量绘制，**层树基本是空的**；
+  631 照片中央曾出现一个 GPU 画出的小深色方块（632 同配置下没有，说明是瞬态元素）。
+- 因此卡点已从"GPU/显示链路"彻底收敛为：**backboardd 合成时拿不到（或没有）内容层**。
+
+## 0.1 本轮踩到并修掉的两个自伤错误
+1. **强制清色必须写在附件拷贝之前**：`renderCommandEncoderWithDescriptor` 里
+   `pass.colors[i].clear` / `out.load` 由 `for(unsigned i=0;i<8;i++) attachment(...)` 从
+   `MTLRenderPassDescriptor` 拷出；628/629 把改写放在该循环之后，于是"跳过 draw 生效、清色从未生效"
+   （629 `wb id=1/2 nz=0` 连清屏色都没有）。630 起已移到循环之前并补 `storeAction=MTLStoreActionStore`。
+2. **`startDumpFromBootArgs()` 里存在提前 return**：`if (!bootArgValue("mali-dump"…)) { …; return; }`
+   位于函数中段，632 的 dump setenv 放在它之后 ⇒ 全部无效（632 零 dump 输出）。
+   633 起把 setenv 移到函数开头（`char value[256];` 之后）。
+3. **dump 时间窗必须贴着复位点**：msgbuf 环只有 512KB（`rounds=95` ⇒ 约 10 秒覆盖一轮），
+   窗口设在 300–330s 会在取日志前被冲掉；633 改为 **860–895s**（`auto-bcb-delay=900` 之前）。
+
+## 0.2a 633/634 的新事实与两处修正
+- **渲染服务器会在 t≈661s 挂住**：633 日志尾部最后一条状态行是 `K89 t=661.826s`，伴随
+  `shim STUCK pid=444 / pid=447`；`status: G commit-to-complete n=93 total=18957ms max=1552ms mean=203842us`
+  ⇒ 每帧 200ms 级、会话约 11 分钟后停摆。**634 起把 `auto-bcb-delay` 从 900 改为 420**（仅 payload 参数，
+  内核不变），使采样窗口落在挂死之前，同时缩短单轮周期。
+- **合成内容量已量化**：`status: K<idx> t=… rp<passes> dr<draws>` ⇒ 稳定在 **`rp1 dr2`～`rp1 dr9`**
+  （每帧 1 个 render pass、2–9 次 draw）。SpringBoard 全会话仅 **4 次** GPU 提交（内存 65→121MB，进程存活）。
+  壁纸表面内容真实且在变化（`J120.HEIC '420f'` 两次采样网格不同），但合成底几乎不被覆盖
+  ⇒ **卡点是"层内容没有进入合成"，不是 GPU/显示链路**。
+- **dump 无输出的真正原因是输出汇**：`dumpReadback()` 原先用 `fprintf(stderr,…)`，而 backboardd 的 stderr
+  并不通向内核控制台（633/634 设了环境变量也一行不出）。635 起改为 `native_bridge_metal_klog_raw()` 打印
+  （本文件其它行都走这条通道）。
+- 读数更正：`samp tex … fmt=500 nz=403/8429` **不能**证明壁纸纹理为空 —— 我对 YCbCr 两平面纹理按 4 字节/像素
+  取样本身不成立。判断纹理内容请以 `wb`（按表面）与 635 的按 draw 转储为准。
+
+
+## 0.2d 635 改变了诊断方向（重要）
+635 修好了 dump 的输出汇（`klog_raw`），拿到两类数据：
+
+1. **backboardd 整段会话只提交约 21 个 command buffer**（`dump cb 1…21`、`status: K` 最大 21）——
+   画面静止时 CA 不提交，这是正常的按需重绘。
+2. **但这些帧里有大量真实绘制**：`rp/dr` 分布为
+   `rp1 dr2`×53（空闲帧）、**`rp7 dr36`×28、`rp6 dr77`×25、`rp6 dr93`×14、`rp11 dr73`×13、`rp12 dr66`×9** 等。
+
+⇒ 结论修正：**CA 确实在合成 36–93 次 draw 的丰富帧**，并非"层树为空"。
+而 631/633 的面板只有"蓝底 + 一个小方块"，说明**这些帧的产物没有到达我们观测/强制清色的那块显示面**，
+或到达后被别的路径覆盖。
+
+3. 同时 `dump cb N: 0 targets` 说明目标收集被过滤空了：`dumpTargets` 只在
+   `NATIVE_METAL_DUMP_SAMPLED` + `NATIVE_METAL_DUMP_SIZE` 满足时填充（`attachment()` 只进 `_surfaces`，不进 `dumpTargets`），
+   所以按 draw 的纹理明细行也不会出现。要用这条路需同时设 `DUMP_SAMPLED` 与 `DUMP_SIZE`。
+
+**636 的做法**：撤掉强制底色（恢复真实画面），新增**显示面秒级监视线程** `framebufferWatchThread`
+（只读采样 8×8 网格，变化才打印 `fbmon id=… nz=… <grid>`；绝不写表面——写只读映射是 627 的 SIGSEGV 根因）。
+它给出"送显表面内容随时间的变化"，与面板实际显示对照，即可判定断点在合成侧还是送显侧。
+
+
+## 0.2e 其它已确认事实
+- 631 另有 **16 次作业提交失败 `md sub FAIL … kr=e00002ca`（kIOReturnNoDevice）**，
+  原日志无 pid，无法归属进程；632 起 shim 的该日志已带 `pid=`（`native_drm_darwin.c`，用户态）。
+  内核 `sSubmit` 本身只返回 NotReady/BadArgument，故 0xca 来自调用层，待 pid 归属后再查。
+- 632 观测到显示面被后续 pass 当作**源**采样时是满屏有值的：
+  `samp tex 1600x2560 fmt=80 nz=8534/8534 rgb=8534 id=2 lbl=com.apple.coreanimation.framebuffer-surface`
+  （即 ping-pong 读上一帧），而 `…image-client-storage` 层纹理读回仍为 0。
+- 本插件（NSBundle 后期加载）的 `__DATA,__interpose` 对 `MGCopyAnswer` 之外的符号**无效**：
+  `IOSurfaceCreate`、`IOConnectCallStructMethod`、`IOConnectCallMethod` 四处探针全程零日志；相关死代码已删。
+
+
+## 0.2f 636：显示面整段会话为空（监视线程，只读）
+`framebufferWatchThread` 每秒采样一次，60 行全部是
+`fbmon id=1 1600x2560 nz=0/4096 kkkk…` —— **CA 自己的帧从未写入这块显示面**；
+同轮 `dswap sub=14 acc=14 rej=0`、`dscan … pxmid=ff000000`（拷进去的是空帧）、0 崩溃。
+而 630/631 的强制清色能把**同一块**表面写满 ⇒ 写入通道没问题。
+
+结合 635（`rp6 dr93`、`rp7 dr36` 等丰富帧）⇒ **那些 draw 落在别处（离屏纹理），
+"离屏 → 显示面"的收尾一步没有发生**：要么 CA 用的是 blit/resolve 而我们这条路径失败，
+要么显示附件被以 `MTLStoreActionDontCare` 存储（结果直接丢弃）。
+
+## 0.2g 637 的两枚探针（正在跑）
+1. `pass-target` 加上 **`load=`/`store=`** 与纹理标签，上限 12→400
+   （`store=2` 即 DontCare 会一眼看出）；
+2. 新增 **`blit->surf`**：`copyFromTexture:toTexture:` 与 `copyFromBuffer:toTexture:` 的目标若是表面，
+   记录 `kind/t/origin/src 尺寸/表面 id/texfmt/ok|FAILED`，上限 60。
+本轮只有 14–21 个 command buffer，日志量极小，环形缓冲（约 10 秒一轮）足以留住。
+
+
+
+## 0.2h 637 排除两种猜测，断点收敛到 draw 本身
+- `pass-target id=1/2 … **load=1 store=1** lbl=com.apple.coreanimation.framebuffer-surface`
+  ⇒ 显示附件是 **Clear + Store**，**不是** `MTLStoreActionDontCare`，不存在"结果被丢弃"。
+- **`blit->surf` 零行** ⇒ CA 从不以 blit 方式写入显示面；它就是直接渲染并存储。
+- 于是"显示面为空（636）+ 帧里有 36–93 次 draw（635）"只剩一种解释：
+  **draw 执行了但没有写出可见像素**（几何被视口/裁剪排除、着色器输出为 0、或采样到的纹理为空）。
+
+## 0.2i 635/637 的 dump 为何只有头行（已修）
+`dumpLine()` 受 `dumpTimeOpen()` 时间门约束，而 `dumpReadback()` 的头行**不受**该门约束。
+635 把窗口设在 412:416 秒，但 backboardd 只在画面变化时提交（整轮仅 21 个 command buffer），
+窗口内没有提交 ⇒ 只有头行、没有 draw 明细。
+638 起时间门放开（`NATIVE_METAL_DUMP_TIME=0:1000000`），`DRAWS=1:4`、`DRAWS_TEX=1`、`WORDS=4`；
+总量很小（每 pass 前 4 次 draw，整轮 21 个 cb），环形缓冲足以留住。
+
+
+## 0.4 ★★ 黑屏总根因（638 完整通告，639 修复验证中）
+```
+[metal2vulkan-degrade-shadowed-texture] a 2D BGRA8Unorm texture of 1600x2560 over a buffer at offset 0
+with rows of 6400 bytes: the buffer is a no-copy buffer, and the device makes no linear image of the texture:
+the device's image format query reports no linear image of VK_FORMAT_B8G8R8A8_UNORM,
+usage TRANSFER_SRC|TRANSFER_DST|SAMPLED|COLOR_ATTACHMENT, flags MUTABLE_FORMAT_BIT **for host allocations**;
+and the device's image format query reports no DRM_FORMAT_MOD_LINEAR image of VK_FORMAT_…
+```
+
+**含义**：PanVK 对**宿主导入内存（`VK_EXT_external_memory_host`）不支持创建 linear image**。
+因此即使行距完全正确（6400 = 1600×4），metal2vulkan 仍会给**每一块 IOSurface 纹理**建 shadow 图像：
+GPU 的像素留在运行时私有图像里，**IOSurface 自身页面永远拿不到内容** ⇒ 送显为空 ⇒ 黑屏。
+
+**与本轮改动的因果关系**：
+- 622 打开 host-memory 扩展 → 表面导入改为零拷贝（623）；
+- 623 我据此加了 `aliased` 判定，认为"零拷贝无需写回"，**恰好关掉了 616 起唯一有效的补救路径**
+  （`nmb_texture_get_bytes` 会把 shadow 的像素拷回）；
+- 于是 636/638 的显示面整段会话 `nz=0`，而 630 的强制清色能落盘（那轮走的是写回）。
+
+**639 的修复**：`surfaceWriteBackTexture` 不再以"是否零拷贝"决定是否写回，改为**无条件** `getBytes` 写回
+（`const bool aliased=false;`），并保留 memcpy 兜底。验证指标：
+`wb … id=1/2 … get` 的 8×8 网格应出现非均匀分布；`fbmon` 应随之变化；`dscan` 的 `nz`/`pxmid` 同步。
+
+**后续真正该做的（比写回更根本）**：让 PanVK 能对 host 导入内存创建 linear image
+（`panvk_get_physical_device_format_properties` 对 `VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT`
+的 image 支持位），或让运行时对"宿主 buffer + 纹理"走 **DRM 格式修饰符线性图像 + 直接绑定宿主内存**；
+否则每帧都要 shadow 拷进拷出，既慢又依赖写回。
+
+
+## 0.5 ★ 崩溃真因（此前被我误记为旋转代码）：诊断采样越界读
+627/628/639/640 的 `native-metal crash: signal 11 … finish+0x1a8` 与 640 的符号化一致，
+但**根因不是 diag627 的 `rotateFramebuffer180`**（它确实也越权写，但删掉后崩溃仍在）。
+真正越界的是**我自己的诊断采样**：
+
+```c
+const size_t bpp=(fmt==0x26424741||fmt==0x42475241)?4:8;      // 非 BGRA 一律按 8 字节/像素“猜”
+for(size_t i=0;i<px;i+=step){ const uint32_t v=sp[i*bpp/4]; … }  // px = sw*sh
+```
+
+`'420f'`（YCbCr 4:2:0）实际约 **1.5 字节/像素**，按 8 估 ⇒ 3416×3416 会读到 **≈93 MB**，
+而该表面映射只有 ≈17.5 MB ⇒ 越界读 SIGSEGV。`mid=(sh/2)*row` 同样可能越界。
+`fbmon` 监视线程有相同写法，同样已加边界（按 `IOSurfaceGetAllocSize/4` 收敛）。
+
+**教训**：诊断代码里的“按四cc 猜字节数 + 整幅扫描”必须始终以 `length`/`allocSize` 为界；
+否则崩溃会被误归因到被测功能上（本次就误判了一轮）。
+
+## 0.6 SpringBoard 在反复重启（很可能是上述崩溃的下游后果）
+640 的保留窗口里 SpringBoard 出现**三个不同 pid**（380、402、415），每次都重新加载插件；
+整段会话 SpringBoard 只有 **4 次 GPU 提交**。若 `finish` 的越界读会杀掉持有 command buffer 的进程，
+那么 SpringBoard 的反复重启正源于此 —— 这也直接解释了“合成层几乎为空”。
+**641（正在跑）**：修好边界后核对三件事 —— 崩溃数是否归零、SpringBoard 是否不再换 pid、
+`fbmon`/`wb` 是否终于出现非均匀网格。
+
+
+## 0.7 ★ 性能塌方的量化与 panvk 侧的根本修复（641→642）
+**641（越界读修复后）的量化**：崩溃 0、SpringBoard 只剩 **pid 28 一个实例**（不再重启）—— 但
+`dswap` 整段会话只从 0 涨到 **11**，且
+```
+status: K17 t=275.305s rp12 dr69 kpx12493 ctc=1082328us
+status: K16 t=272.094s rp0  dr0  kpx0     ctc=2048781us
+status: vkpipe n=56 failed=0 total=2682ms max=212ms cache hit 0 miss 111
+```
+⇒ **单个 command buffer 的 commit-to-complete 要 1–2 秒**。每帧 12 个 pass、69 次 draw 本该十几毫秒，
+慢就慢在 **shadow 图像**：因为运行时无法把表面别名成 linear image，每帧要把 16 MB 级像素**拷进再拷出**多次。
+这同时解释了"合成层几乎为空"——不是没层，而是**根本来不及画**。
+
+**根因定位到 panvk 的一处答复**（`src/panfrost/vulkan/panvk_physical_device.c`，
+`panvk_get_external_image_format_properties`）：
+```c
+const VkExternalMemoryHandleTypeFlags supported_handle_types =
+   VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT |
+   VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;      // 缺 HOST_ALLOCATION
+```
+对 image 的外部内存查询因此对 host 分配返回 `VK_ERROR_FORMAT_NOT_SUPPORTED`，
+metal2vulkan 只能给每块表面纹理建 shadow（即 638 那条完整通告的含义）。
+
+**642 的修复**（用户态 ICD，内核不变）：
+1. `supported_handle_types` 加入 `VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT`；
+2. host 分配时只报 `VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT`（host 不可导出；
+   `DECODABLE` 在本树头文件里属于 Flags2，直接引用会编译失败）；
+3. 返回值中 host 情形下 `exportFromImportedHandleTypes=0`、`compatibleHandleTypes` 只含 host。
+重建命令：`在 ICD 构建目录（meson build dir）里 ninja src/panfrost/vulkan/libvulkan_panfrost.dylib`
+（注意：`ninja vulkan_panfrost` 目标名不存在；且**编译失败时 mk 脚本仍会用旧 dylib 打包**，必须先看编译结果）。
+
+**642 的判据**：`shadowed-texture` 通告应大幅减少乃至归零、`ctc` 应从 1–2 s 降到几十 ms、
+`dswap sub` 应重新增长到数百、`fbmon`/`wb` 的显示面网格应出现非均匀内容。
+若 image 创建改为报错（`CreateImage` 失败），则说明还需在 `panvk_CreateImage` 里支持绑定 host BO 的线性布局。
+
+
+## 0.8 642 的结果：panvk 修复生效一半，卡点最终收敛为"源纹理是黑的"
+**生效的部分**：
+- 内核 host 导入正常：`d2ih ok addr=10d000000 bytes=16449536 va=1510000`；
+- **`1600x2560` 的 shadow 通告归零** ⇒ 显示面已直接别名宿主内存；
+- 剩余 shadow 只发生在**小纹理**上，通告文本已变成新的原因：
+  `its linear image for host allocations lays rows 2432 bytes apart … Metal wants 2400`
+  以及 `the driver refuses a DRM_FORMAT_MOD_LINEAR image for host allocations with rows 2400 bytes apart (ERROR_INITIALIZATION_FAILED)`
+  ⇒ 下一步可修两点：让 panvk 线性图像接受调用方给定的 16 对齐行距（而非强制 32 取整），
+  或让 `VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT + host 分配` 的显式修饰符创建不被拒。
+
+**未解决的部分（真正的卡点）**：
+- `fbmon id=1 nz=0` 依旧，但 641 已给出更准的读数：
+  `wb #15 get id=9 fmt=42475241 1600x2560 nz=66065/66065 rgb=0 mid=ff000000`
+  ⇒ **显示面被完整写入了，只是写进去的是"不透明黑"** —— 层确实被绘制，颜色是黑。
+- 于是问题从"像素没落到表面"进一步收敛为：**着色器采样到的源纹理本身没有像素**。
+
+**643 的探针**：在逐 draw 转储里，对每个被绑定的 fragment 纹理**实际取样其像素**
+（`nmb_texture_get_bytes` 读前 32 行，统计非零字数与首个非零字），打印
+`dump tex f<fmt> WxH <mode> read=ok|FAILED nz=…/… first=…`。
+这会直接指出是哪些源为空（图标？字形遮罩？壁纸？），以及是否连读回都被拒。
+
+
+## 0.9 643 的点名结果，以及"性能数字被我自己污染了"的更正
+**643 的逐 draw 纹理取样（120 行，0 崩溃）**：
+```
+dump tex f70  120x120 nocopy  read=ok    nz=3562/4096   first=12081207   ← 图标有内容
+dump tex f1   531x55  nocopy  read=ok    nz=1408/17408                   ← 字形遮罩有内容
+dump tex f1   672x270 nocopy  read=ok    nz=300/21504
+dump tex f80  32x32   own     read=ok    nz=1024/1024  first=4a5462c2    ← 离屏目标有内容
+dump tex f500 3416x3416 surface read=ok  nz=3914/109568                  ← 壁纸稀疏但非空
+dump tex f80  600x600 nocopy  read=ok    nz=0                            ← 该客户端图像为空
+dump tex f80  176x64 / 64x64 / 114x134 / 631x339 own  read=FAILED        ← 离屏目标读回被拒
+```
+⇒ **多数源纹理是有内容的**，"源全空"的假设不成立。
+
+**行距限制是硬件性的，不是缺陷**：`pan_linear_or_tiled_row_align_req()`（`src/panfrost/lib/pan_layout.h`）
+对 arch≥7 的默认线性行对齐是 **64 字节**，故 Metal 的 2400 行距（600×4，仅 16 对齐）只能取整到 2432，
+这类纹理必然 shadow。Apple GPU 允许 16 字节对齐，是我们这代 Mali 不行 —— 属可接受边界。
+
+**重要更正：642/643 的 `ctc` 1–9 秒主要是诊断自身造成的。**
+那些 `status: K16 t=272s rp0 dr0 kpx0 bl1 ctc=2048781us` / `K18 … ctc=8891689us` 的行
+**pass=0、draw=0、blit=1** —— 它们是 `dumpReadback()` 为回读每个目标而建立的**插件自己的 command buffer**。
+643 又把逐 draw 的纹理取样全打开，回读量更大。所以端口的真实帧率至今没有被干净地测过。
+
+**644（正在跑）**：关掉全部 dump（`NATIVE_METAL_DUMP_*` 注释掉），保留零拷贝别名、无条件写回、`fbmon` 监视，
+测真实指标：`dswap sub` 增长速率、`status: K` 的 `ctc`、`fbmon` 网格是否出现非均匀内容。
+
+
+## 0.10 644（关闭全部诊断回读后的干净测量）
+```
+dswap  sub=15 acc=15 rej=0            ← 420 秒只有 15 帧（≈1 帧/28 秒）
+status: G commit-to-complete n=16 total=9134ms max=1681ms mean=570895us
+status: K7 t=257s rp1 dr5  kpx4000 ctc=525239us     ← 5 次 draw 也要 525 ms
+status: K9 t=267s rp13 dr58 kpx12275 ctc=518895us
+status: J surface cache n=54 bytes=760070016 us=142309 max=26514
+crashes=0  md sub FAIL=0  shadowed-texture=37
+```
+⇒ **性能确实是硬约束**（不是诊断造成的）：平均 **570 ms / command buffer**。
+
+**最可疑的开销**：`flushSurfaces()` 在每次提交时对**该 cb 触及的每块表面整幅**做 `dc civac`。
+本板表面是 16–32 MB 级，54 次导入累计 760 MB 字节；整幅清理按每 64 字节一条指令计算，
+每帧就是数十万条 `DC CIVAC`，与 570 ms 的量级吻合。
+（注：上游 `AdrenoMetal` 同样整幅清理，但它的 Turnip 路径与 iPadOS 27 的 `sys_dcache_flush`
+只是屏障——见本文件 1418 行的旁注；我们目标是 iOS 17，所以真的在做维护。）
+
+**645（正在跑）的 A/B**：`kSurfaceFlush=false`，只去掉每次提交的整幅清理，
+**保留**写回路径里针对实际写入字节的那次清理。判据：
+`status: G … mean=` 是否显著下降、`dswap sub` 是否明显增长、
+`fbmon`/`wb` 是否仍正确（若内容开始错乱，说明该清理对本板是必需的，需改成按脏区维护）。
+
+**仍存的观测盲区**：`own`（运行时自建的离屏渲染目标）纹理 `getBytes` 返回 `FAILED`，
+因为 `framebufferOnly` 使运行时不给它 `VK_IMAGE_USAGE_TRANSFER_SRC_BIT`。
+要看到各层离屏渲染结果，需要改 bridge/运行时放宽 usage —— 这是"为什么最终是黑"的最后一块未知，
+排在 645 的帧率结论之后做。
+
+
+## 0.11 645 否定结果 + 对"慢"的重新理解
+**645（关闭每次提交的整幅表面 flush）与 644 几乎完全相同**：
+```
+644: dswap sub=15 acc=15 | ctc mean=570895us | total=9134ms n=16
+645: dswap sub=15 acc=15 | ctc mean=571032us | total=9136ms n=16
+```
+⇒ **整幅 `dc civac` 不是瓶颈**，该假设被证伪（`kSurfaceFlush=false` 已保留，因为它至少无害）。
+
+**重新理解这组数字**：420 秒里总共只有 **16 次提交、15 帧**，`total=9136ms` ——
+系统绝大部分时间是**空闲**的，不是"画太慢来不及"。也就是说：
+**没有东西要求重绘**，而不是重绘跟不上。
+
+**645 的 `dexit` 65 行**经核对主要是正常启动进程（`ngpu-init/fsck/mount/seputil`）与
+`fairplayd.A2`×19 之类的守护进程重启，**SpringBoard 不在其中**（已稳定为单实例）。
+
+**唯一剩下的未知**：各层的**离屏渲染目标**里有没有像素 —— 643 显示这些 `own` 纹理
+`getBytes read=FAILED`，因为 `framebufferOnly` 的纹理拿不到 `VK_IMAGE_USAGE_TRANSFER_SRC_BIT`。
+
+**646（正在跑）**：
+1. 前端 `textureDescriptor()` 在 `NATIVE_METAL_FORCE_READABLE` 下强制
+   `usage|=ShaderRead`、`framebuffer_only=0` ⇒ 离屏目标可被读回；
+2. 重新打开逐 draw 转储（本轮目标是内容，不再看帧率；已知回读会放大 `ctc`）。
+判据：`dump tex … own read=ok nz=…` —— 若离屏目标**有**像素而显示面仍全零，
+断点就在"离屏 → 显示面"的那一步（合成器没有把这些目标画上去）；
+若离屏目标也是零，断点在更上游（层内容/绘制本身）。
+
+
+**(1) 摄像头照片不等于上屏证据。** 00:14 那张"完整 iOS 界面（图标/中文/时钟）"是**假阳性**：图标是
+bilibili/快手/夸克/WPS/应用商店/资金中心，并有"点击获取天气"胶囊 —— 那是**这台平板自己的 Android(ZUI) 桌面**
+（625 约 00:11 自动复位 → cycle 切 a 槽 → 00:12 起 Android）。所谓"画面旋转 180°"只是平板相对相机放反。
+据此加的 180° 旋转在 627 造成 SIGSEGV（`-[NBCommandBuffer finish]+0x1a8`），已删除。
+暗场下摄像头只会给出 `YAVG≈45-50 / SATAVG≈4-5` 的噪点，**不能**用来判断有无内容。
+
+**(2) `dscan` 是有效的上屏证据（先前判断已更正）。** diag630 里内核 `dscan` 与用户态 `wb`、摄像头三者一致：
+`dscan … nz=32768/32768 px0=ff00ff00 pxmid=ff00ff00` 对应面板纯绿。
+628/629 之所以 `dscan` 全零，是因为**拷进扫描缓冲的帧本身就是空的**，不是采样地址无关。
+（注意 `bright` 阈值偏严，纯绿时仍报 `bright=0`，应看 `nz` 与 `px0/pxmid`。）
+判断"是否上屏"的三件套：**摄像头（仅亮内容可信）+ `dscan` 的 `nz`/`px0`/`pxmid` + 用户态 `wb` 网格**。
+
+## 0.12 646：合成器画满了整屏，但画的是"不透明黑"
+```
+wb #17 get id=9 1600x2560 nz=66065/66065 rgb=0 mid=ff000000   网格全 k
+dscan nz=23926/32768 pxmid=ff000000
+pass-end id=1/2/9 draws=1..39（存在 31-draw 的最终 pass）
+```
+⇒ 显示面被**整屏写满**：每个采样字非零、RGB 全 0、alpha=255 ⇒ **不透明黑**。
+而源纹理确有内容（图标 `120x120 nz=3562/4096`、字形 `531x55 nz=1408`、`315x41 nz=3404`、
+`32x32 own nz=1024/1024`）⇒ "源全空"假设也被否证。
+
+**同时否证的两条**
+- `NATIVE_METAL_FORCE_READABLE` 无效：`176x64/64x64/114x134 own` 仍 `read=FAILED` ——
+  它们是 pass 的 **memoryless 第二附件**（`c1 … memoryless`），本就无 CPU 可见内存；
+- "整幅表面 flush 是瓶颈"（645 与 644 的 `ctc`/`dswap` 完全一致）。
+
+**遗留矛盾**：`dump cb 8: pass 7 1600x2560 … scissor 455,2336 690x192` —— 31 次 draw 似乎都在
+690×192 窗口内，可表面是整屏写满。原因是 dump 只记录**前 4 次 draw 之前**的状态，
+其余 draw 的 scissor/viewport 从未被记录。
+
+**647（正在跑）**：对显示尺寸 pass 无条件记录每次 `setScissorRect:`（`scissor x,y WxH (draw N)`），
+并把 dump 的 draw 范围放开到全部。判据：
+- scissor 都很小 ⇒ **内容被裁剪**，合成只剩背景；
+- scissor 为全屏 ⇒ 内容画了但为黑色，转向混合/着色器输出。
+
+
+## 0.13 647 否证"裁剪"假设，并把范围收到最后一步
+```
+native-metal: scissor  出现 42 次：
+   12 × 0,0 1600x2560 (draw 0/9/11/13/18/26/34…)     ← 多数是全屏
+    2 × 840,135 520x520 / 529,84 240x240 / 238,899 520x520 / 238,466 520x240 / 228,84 240x240
+```
+⇒ **draw 并未被裁进小窗口**，那些小 scissor 是合理的分层裁剪（图标/小组件尺寸）。
+
+同时 647 的 `pass-end` 显示所有显示 pass 的 **`clear=00000000`（透明黑）**，
+而 646 的 `wb` 测到表面是 **`ff000000`（不透明黑）** ——
+⇒ 有一次**全屏不透明黑填充**落地（CA 的背景层），而其余 15–39 次 draw **没有产生可见结果**。
+
+**常量为何没打印**：`NATIVE_METAL_DUMP_DRAWS_TEX=1` 会**跳过 buffer 绑定**，
+而 CoreAnimation 的颜色/矩阵常量正是以 buffer 传入的（647 因此零条 `bytes` 行）。
+
+## 0.14 648 的两处改动（正在跑）
+1. **pass 结束时回读自己的目标**（`NBRenderEncoder.endEncoding`，`pass-out id=… draw=… read=… nz=… rgb=… first=…`）：
+   直接回答"这个 pass 有没有改变它的目标表面"，而不是等到命令缓冲结束；
+2. **转储改为前 2 次 draw 的完整状态**（去掉 `DRAWS_TEX`）⇒ 会打印绑定 buffer 的首字，
+   即 CA 传进来的颜色/矩阵常量到底是不是 0。
+
+判据组合：
+- `pass-out … nz` 小且 `rgb=0` ⇒ 该 pass 自己就没画出东西 → 看常量与绑定；
+- `pass-out` 有内容、但命令缓冲结束时表面又是不透明黑 ⇒ **后面的 pass 把它涂黑了**（背景层顺序或混合问题）。
+
+
+
+## 0.15 648 的决定性结果：draw 对颜色附件 0 什么都没写
+```
+pass-out id=1 draw=2  read=ok nz=0/1601 rgb=0 first=00000000
+pass-out id=2 draw=32 read=ok nz=0/1601 rgb=0 first=00000000
+pass-out id=2 draw=15 read=ok nz=0/1601 rgb=0 first=00000000
+pass-out id=9 draw=2  read=ok nz=0/1601 rgb=0 first=00000000
+```
+（`pass-out` 是在 `endEncoding` 里、该 pass 刚结束时回读它自己的目标。）
+
+⇒ **不是"后面被涂黑"**：显示 pass 自己画完 32 次 draw 后，其颜色附件**依旧全零**。
+⇒ 结合 646/647（源纹理有内容、scissor 多为全屏、clear 为透明黑），
+剩下的可能只有：**写掩码 / 混合因子 / 输出附件索引 / 光栅化** 这几处状态映射把 draw 变成了空操作。
+（646 看到的 `ff000000` 不透明黑来自**另一次全屏填充**，而非这些内容 draw。）
+
+注意显示 pass 的附件是**两个**：`c0=f80`（表面）+ `c1=f80m0`（memoryless）。
+若管线把结果写到输出 1，或 `write_mask=0`，或 `blending` 因子映射错，都会出现"执行了但附件 0 不变"。
+
+## 0.16 649 的探针（正在跑）
+在 `newRenderPipelineStateWithDescriptor:` 里打印每条管线**前两个颜色附件**的
+`format / write_mask / blending / srcRGB / dstRGB / opRGB` 与 `rasterization`
+（`native-metal: pipe-c c0 f… mask=… bl=… …/… op… | c1 f… mask=… bl=… | raster=…`，前 60 条）。
+判据：
+- 出现 `mask=0` 或 `c1` 才是可写目标 ⇒ 前端映射或 CA 约定问题，按此修正；
+- 掩码与因子都正常 ⇒ 转向顶点数据/图元装配（几何退化）与 framebuffer-fetch 模拟。
+
+
+
+## 0.17 ★★★ 黑屏的最终根因：管线被建成"关闭光栅化"
+**（本节的结论已被 651 否证，保留仅作教训：见 0.18/0.19。`raster=0` 是日志位置错误的假象，光栅化一直是开启的。）**
+
+649 的 `pipe-c` 转储（56 条，全部）：
+```
+c0 f80  mask=15 bl=0 1/0 op0 | c1 f80 mask=0  bl=0 | raster=0     ×20
+c0 f115 mask=15 bl=0 1/0 op0 | c1 f115 mask=0 bl=0 | raster=0     ×14
+c0 f80  mask=15 bl=1 1/5 op0 | c1 f80 mask=0  bl=0 | raster=0     ×12
+c0 f80  mask=0  bl=0 1/0 op0 | c1 f80 mask=15 bl=0 | raster=0      ×4
+```
+**每一条管线 `raster=0`**。来源是 `renderDescriptor()` 里的
+`p->rasterization = d.rasterizationEnabled;`，而运行时
+（`bridge/NativeMetalObjects.rs:1626`）做的是
+```rust
+out.rasterization_enabled = d.rasterization != 0;
+```
+⇒ 管线以 **rasterization_enabled = false** 创建 ⇒ **draw 只跑顶点阶段、不产生任何片元** ⇒
+颜色附件永不改变。
+
+这解释了此前所有互相矛盾的观测：
+- 强制清色能上屏（清色由 load 操作完成，与光栅化无关）；
+- 源纹理有内容、scissor 全屏、掩码 `mask=15`、混合因子正常，但 `pass-out` 回读全零；
+- `d.rasterizationEnabled` 恒为 0：Metal 的默认值是 YES，且 CA 的每条管线都有 fragment 函数
+  （按规范不可能关光栅化）⇒ 是我们这一侧读到的值不对。
+
+**650 的修复**：只有当描述符**确实回答**该 getter 且明确为 NO 时才传 0，否则按 Metal 默认传 1：
+```objc
+p->rasterization=1;
+if([d respondsToSelector:@selector(isRasterizationEnabled)] && !d.rasterizationEnabled) p->rasterization=0;
+```
+（属性声明是 `getter = isRasterizationEnabled`，点语法会走该 getter；用 `respondsToSelector` 兜底。）
+
+**650 判据**：`pipe-c … raster=1`、`pass-out … nz>0 rgb>0`、`wb` 网格出现非均匀内容、
+`dswap sub` 重新增长、以及照片上出现真实 UI。
+
+
+
+## 0.18 650 的 `raster=0` 是我自己的测量错误（已纠正）
+650 仍报 32 条 `raster=0`，看似修复无效 —— 但 `pipe-c` 那行日志**被插在 `p->rasterization` 赋值之前**，
+打印的是零初始化的结构体字段，**与描述符的真实值无关**。
+⇒ 650 不能否证 650 的修复；必须把日志移到赋值之后重测。
+
+**651（正在跑）的两处改动**：
+1. **关闭全部 draw 转储**（`NATIVE_METAL_DUMP_*` 全去掉）：`dumpBind` 会在**每次绑定**时构造字符串
+   （本文件自己的注释就写过：某次 `setScissorRect:` 曾占驱动开销线程的 1/5），
+   649/650 都开着它 —— 这既可能污染状态读取，也解释了"pass 数不少但 draw 很少"的观感；
+2. 新增 `pipe-rast`（在赋值之后打印）：`raster=… answers=… value=…`，
+   直接判定描述符是否回答 `isRasterizationEnabled`、回答什么、以及我们最终传给运行时什么。
+
+保留 `pass-out`（648 的 pass 结束回读）作为结果判据：
+- `raster=1` 且 `pass-out nz>0` ⇒ 光栅化就是根因，画面应随之出现；
+- `raster=1` 但 `pass-out nz=0` ⇒ 关闭光栅化不是根因（或还有第二处），转向顶点/图元装配与 framebuffer-fetch；
+- `answers=1 value=0` ⇒ CA 真的传了 NO，需要查我们传给 `renderDescriptor` 的描述符是不是我们自己的对象。
+
+
+
+## 0.19 651 否证光栅化假设，并给出新的头号嫌疑：管线与附件格式不匹配
+```
+pipe-rast raster=1 answers=1 value=1     ← 全部 40 条
+pass-out id=1/2/9 draw=1..39 read=ok nz=0/1601 rgb=0
+```
+⇒ 描述符**确实**回答 `isRasterizationEnabled` 且返回 YES，原代码传的也是 1。
+**光栅化不是根因**；649/650 的 `raster=0` 是日志写在赋值之前的假象。
+（教训：状态日志必须写在赋值之后；否则会把零初始化的结构体字段当成被测对象的值，
+ 从而把整条调查带向错误的"根因"。）
+
+**新的头号嫌疑**：651 的管线分成两类 —— `c0 f80` 与 **`c0 f115`**，
+而显示面纹理是 `texfmt=80`（`pass-target` 行）。
+`f115` 来自我在 diag618/619 把 `narrowXR` 的 550–555 改映射为 `RGBA16Float(115)`。
+若 CA 用 `f115` 的管线画 `f80` 的附件，Vulkan 侧该 draw 无效 ⇒
+正好表现为"draw 执行、光栅化开启、附件却全零"。
+
+**652 的验证**：在 `setRenderPipelineState:` 里比较管线 `c0` 格式与本 pass 附件格式，
+统计并打印不匹配（`pipe-mismatch pass=f.. pipe=f..`，前 40 条）。
+若不匹配成立，修法二选一：
+(a) 显示面（4 字节/像素的 'BGRA'/'&BGA'）不再走 115，恢复 80/81；
+(b) 让附件纹理与管线同源（按管线格式创建表面纹理）。
+
+## 0.20 652：格式不匹配假设也不成立（且探针自身有缺陷）
+```
+pipe-rast   raster=1 c0=f80 ×23 ,  raster=1 c0=f115 ×17
+pipe-mismatch ×19：  pass=f80 pipe=f4346013184 c1=f80      ← 数值非法
+pass-out id=1/2 draw=1..15 read=ok nz=0/1601
+```
+`pipe-mismatch` 打印的管线格式是明显非法的值（`c1` 正常、`c0` 是垃圾），
+说明**探针读错了字段**（`NBRenderPipeline` 新属性的合成/读取问题），不能据此下结论；
+而 `c0=f80` 的管线明明有 23 条，`pass-out` 在这些 pass 之后**依然全零**
+⇒ 不匹配即使存在，也不是"附件为空"的充分解释。
+
+**方法论教训（连续三轮被自己的测量缺陷带偏）**：627 的"旋转导致崩溃"（实为采样越界）、
+649 的"光栅化被关闭"（实为日志写在赋值之前）、652 的"格式不匹配"（实为探针读错字段）。
+⇒ 新探针必须**先自证读数可信**：赋值之后再打印、校验取值域、并用已知为真的对照样本校准。
+
+## 0.21 653：不依赖任何日志的对照实验（正在跑）
+`finish` 里用 **CPU 直接填**显示面（`NATIVE_METAL_FILL_TEST`）：横向蓝→白渐变 + 中部一条横贯红带。
+该图案任何着色器都意外产生不了，且**完全不经过 GPU**。
+
+- 面板出现图案 ⇒ `表面 → swap → 扫描输出 → 面板` 全链路可靠，黑屏只可能出在 **CA 自己的绘制产物**；
+- 面板仍黑 ⇒ 显示读的内存不是我们手里这块（回到送显/direct scanout 一侧查）。
+
+判据用**照片 + 内核 `dscan`**（`nz`、`px0/pxmid` 应出现红/蓝通道值），不再依赖自写日志。
+
+## 0.22 653 的对照结果：Metal 侧的表面不是送显的那块
+```
+native-metal: fill-test id=9  1600x2560 row 6400
+native-metal: fill-test id=11 1600x2560 row 6400
+dscan … nz=23926/32768 pxmid=ff000000        ← 仍是“不透明黑”
+dswap sub=15 acc=15 rej=0 copy=15  crashes=0
+```
+照片：17:44 是内核开机彩条（`drivers 0 loaded / acpi 0 / kits 0` + UniXNU 标志），17:45 起转黑。
+
+⇒ **CPU 填充确实执行了**（两块表面、带可写判定与缓存清理），但面板与内核采样都看不到。
+⇒ 结合 630/631（强制清色能上屏）：**被送显的表面 ≠ 我们在 Metal 侧观察/写入的那块**。
+（630 的“能上屏”是通过改写 CA 自己渲染里的 `loadAction` 实现的，走的正是送显那条路径。）
+
+## 0.23 654：从送显路径本身取证（正在跑）
+启用 boot-arg **`sheng-fb-gpu=1`**（内核侧 `GopFramebuffer/NativeGOPPresenter` 已在当前 `kernel.macho` 内，
+**不重编内核**；呈现线程失败时内核会退回 CPU 拷贝）。插件 `presenterThread` 会收到
+**每一帧真正交给显示的表面**（地址/宽高/行距/字节数），新增
+`gop frame N: … px0=… pmid=… nz=…` 直接采样它。
+
+判据：
+- `gop frame` 有值且面板随之变化 ⇒ 送显路径正常，问题在 CA 交给它的表面内容；
+- `gop frame` 全零 ⇒ 送显拿到的就是空帧，需查 CA 为何交出空表面；
+- 若日志是 `gop: no GPU hand-off in the display driver` ⇒ 本内核未开该路径，回到 CPU 拷贝侧取证。
+
+## 0.24 655 排除顶点阶段；嫌疑收敛到"双附件顺序"
+```
+pipe-vtx  c0=f80 :  a0=f31@0/b1 s48  a1=f29@16/b1 s48  a2=f29@24/b1 s48  a3=f27@32/b1 s48
+（SDK: 31=Float4, 29=Float2, 27=Half4）
+v9 draw go total=4..7 (vtx=6 inst=1)
+```
+⇒ 顶点描述符是**完全正常**的 `Float4@0 / Float2@16 / Float2@24 / Half4@32`，stride 48；
+draw 也确实带 6 顶点进入 GPU。**顶点映射不是根因。**
+
+至此前端每一项都被逐项证实正常：零拷贝别名、行距、格式族、光栅化、写掩码、scissor/viewport、
+顶点描述符、作业提交成功、送显交接与 GPU 拷贝（654）。而 `gop frame 1 … nz=0/64` 说明
+**交给显示的那一帧本身全零**。
+
+**唯一未验证的具体位置**：显示 pass 有两个颜色附件 —— `c0=f80`（表面，store）与
+`c1=f80 memoryless`。若着色器输出 0 实际落到 memoryless 那个附件，就会出现"清色生效、draw 全落空处"。
+
+## 0.25 656：一次定性的双色实验（正在跑）
+显示 pass 强制 **不透明红清屏**（`loadAction=Clear, clearColor=(1,0,0,1), storeAction=Store`），
+**保留全部 draw**；判据看 `gop frame` 的 `px0`（送显帧本身，而非我们的自写日志）与照片：
+- `px0=ff0000ff`（红）⇒ 清色到达送显表面，draw 什么都没盖 ⇒ **输出被写到另一个附件**；
+- `px0=00000000` ⇒ 连清色都没到达送显表面 ⇒ 我们渲染的表面与被 swap 的不是同一块。
+两种结果都直接给出下一步的修法，且都不需要重编内核。
+
+## 0.26 ★★ 656 发现 642 是回归，已回退（657 验证中）
+656 把显示 pass 强制**不透明红清屏 + 保留全部 draw**，结果：
+```
+pass-out id=1/2/3/10 draw=2 read=ok nz=0/1601      ← 连清色都没落盘
+gop frame 1: 1600x2560 stride 6400 px0=00000000 pmid=00000000 nz=0/64
+```
+而 **630/631 的强制绿/蓝是明确能上屏的**（照片 + `dscan px0=ff00ff00` + `wb mid=ff00ff00`）。
+两者之间唯一的实质变化就是 **642 打开的 panvk host linear image 支持**。
+
+⇒ **判定**：642 让运行时认为可以直接别名宿主内存，于是**不再做 shadow 拷回**；
+但宿主页上的这些写入实际没有落到 IOSurface 的物页 ⇒ 表面永远全零。
+即 642 在"消除 shadow 通告"的同时，**关掉了唯一被验证有效的写回通路**，是净负面改动。
+
+⇒ **已回退** `panvk_get_external_image_format_properties` 的三处改动，恢复"shadow + 拷回"。
+（回退时踩坑：`git checkout` 连带删掉了此前会话加的 **`PER_ARCH_FUNCS(9);`** —— 本板 arch 9 的
+ v9 入口点声明，缺它则 `panvk_arch_dispatch` 编译失败；已补回并重建 ICD。）
+
+**657 的判据**：恢复后，强制红清屏应重新出现在 `pass-out`/`gop frame`/照片里。
+若能复现红 ⇒ 写路径恢复，剩下的只是 CA 内容问题（回到 0.25 的双附件顺序假设）；
+若仍全零 ⇒ 说明 630/631 的上屏另有原因，需要重新审视送显与别名的关系。
+
+
+
+## 0.27 ★★ 操作事故与恢复：`git checkout` 丢失了未提交的 Darwin 适配
+**教训**：本 Mesa 树的**全部端口改动都是未提交状态**（`git status` 显示 `M src/panfrost/...`）。
+对其中任何文件执行 `git checkout <file>` 都会**不可逆地丢掉此前会话的适配**。本次即因此丢掉了
+`panvk_physical_device.c` 的约 47 行改动，导致 **657 全线失败**：
+```
+mali: user: m2v: native-metal: device refused: device: NoDevice      ← 每个进程都是
+```
+（ICD 能加载、`shim icd ok`、`gipa` 查询正常，但物理设备初始化失败。）
+
+**恢复清单**（已做）：
+1. `PER_ARCH_FUNCS(9);` —— 本板 arch 9 的 v9 入口点声明，缺则 `panvk_arch_dispatch` 编译失败；
+2. `get_drm_device_ids()` —— shim 给出的 `MALI_DEVICE_PATH` 是**伪节点、无法 stat**；
+   上游在此返回 `VK_ERROR_INITIALIZATION_FAILED` 会**丢掉物理设备**，Metal 侧即 `NoDevice`。
+   改为 `stat` 失败时使用稳定合成 `dev_t`（本端口不用它做显示/lease）。
+   （已确认 shim 的 `drmGetVersion` 返回 `"panfrost"`，故 `create_kmod_dev` 的名称检查本身可过。）
+
+**规则（写死）**：
+- **禁止**对本树任何文件使用 `git checkout` / `git restore`；
+- 改动前先 `cp` 备份；能用前端开关或 boot-arg 回退的，优先不动 ICD；
+- 每次 ICD 改动都保留上一版 dylib 副本，便于单独回滚。
+
+**658** 用恢复后的 ICD 重跑 657 的配置（红清屏 + 保留 draw + `gop frame` 采样）。
+判据：`device refused: NoDevice` 应消失；红若重新出现在 `pass-out`/`gop frame`，
+则 642 的回归判定成立且写路径已恢复，可回到 0.25 的双附件顺序假设继续；
+若设备正常但红仍不落盘，则需重新审视 630/631 当时上屏的真实原因。
+
+## 0.28 ★★ 里程碑（diag658，19:17–19:19）：iPadOS 桌面已由 GPU 渲染并肉眼可见
+照片（`shots658live/now.png`）内容确认为 **iPadOS 桌面**，不是 Android：
+iPad 默认抽象渐变壁纸（粉/橙/绿/青）、Dock 里的信息/Safari/照片图标、
+`App Store` 与 `Settings` 图标及其**文字标签**、若干小组件占位、状态栏 `4:05 PM Wed Dec 31` 与电量。
+
+三方交叉验证：
+```
+内核   dscan nz=32768/32768 bright=15724 px0=ff011919   帧哈希在变（559a07eb… → a543b542…）
+显示   dswap sub=19 acc=19 rej=0 copy=19
+照片   整屏真实内容（YAVG 95.9 / SATAVG 29.8）
+```
+⇒ ①–⑧ 全链路（Metal→前端→metal2vulkan→PanVK→shim→内核驱动→GPU→IOSurface→swap→DPU→面板）**已打通**。
+
+**方向已确认正常**：设备平放桌面、横向拍摄，照片里的"旋转 90°"是相机视角所致。
+⇒ **不要给扫描输出加任何旋转**：diag627 我曾据误读照片加过 180° 翻转，造成 22 次 SIGSEGV。
+
+**658 同时暴露的残留问题**：客户端进程被拒
+```
+[SpringBoard] device refused: device: NoDevice   ×5
+[CollectionsPoster]/[PhotosPosterProvider] 同上  ×2 each
+```
+而 640/641 时 SpringBoard 是能拿到设备并有 GPU 提交的 ⇒ 小组件空白与此对应。
+待定原因：(a) 0.27 事故残留（`get_drm_device_ids` 是我重写的，非原样恢复）；
+(b) backboardd 大量 16–32 MB 表面（shadow 拷贝）耗尽 BO/VA 资源。
+
+**剩余待办（按序）**：干净基线（关掉强制清屏与全部回读）→ 客户端 NoDevice →
+帧率（`ctc≈570ms`，根因是 shadow 拷进拷出，需在 PanVK 正确支持宿主内存的线性图像与调用方行距）→
+稳定性（`shim STUCK`）→ 撤除插桩 → 长稳。
+
+## 0.3 历史推导过程（613→627，含被后续实验否证的中间结论；当前结论见 0.0–0.2）
+
+在 `renderCommandEncoderWithDescriptor` 里把显示面 pass 强制 `loadAction=Clear, clearColor=(0,1,0,1)`
+并跳过该 pass 的全部 draw 后：
+- `pass-end id=1/2 draws=0`（生效）；
+- **`wb #96 id=4 lbl=com.apple.coreanimation.framebuffer-surface fmt=42475241 1600x2560 nz=66065/66065
+  rgb=66065 mid=ff00ff00`，8×8 网格全 `G`** —— 我们强制的纯绿**确实写进了显示用 framebuffer 表面**。
+
+注意：显示面是一个**多块轮换的池**（日志里出现 id=1/2/4/5/9/10/11…），单看某一块为黑不能说明问题。
+
+**629 否证了 628 的"绿已写入"**：629 把强制绿扩到整段会话后，`pass-end id=1/2 draws=0`（跳过 draw 生效）
+但 `wb id=1/2 nz=0/66065`（**连清屏色都没有**）。原因是一个实现错误：
+`renderCommandEncoderWithDescriptor` 里 `pass.colors[i].clear` 与 `out.load` 是在
+`for(unsigned i=0;i<8;i++) attachment(...)` 循环里从 `MTLRenderPassDescriptor` **拷贝**的，
+而我把 `d.colorAttachments[0].loadAction/clearColor` 的改写放在该循环**之后**（`NmbCommandBuffer *handle=_handle;` 附近），
+等于从未传给运行时。→ 628 里 id=4 的那块绿来自别的写入路径，不能作为"显示面已带我们的内容"的证据。
+630 已把改写移到循环之前（并同时置 `storeAction=MTLStoreActionStore`），另加"命令缓冲完成后把显示尺寸表面
+涂绿"（`paintSurfacesGreen`，带 `vm_region_64` 可写判定）作双保险。
+
+**另一条必须记住的事实**：本插件（经 NSBundle 后期加载）里的 `__DATA,__interpose`
+对 `MGCopyAnswer` 之外的符号**没有生效** —— `IOSurfaceCreate`、`IOConnectCallStructMethod`、
+`IOConnectCallMethod` 三处 interpose 在 626/627/628/629 全程零日志。相关死代码已在 630 删除；
+不要再走 interpose 路线去观测 CA 的表面创建或 IOMFB 调用。
+
+生效改动链（逐轮排除）：
+1. **616** 写回改走运行时 `nmb_texture_get_bytes`（shadow 的唯一回拷路径）；
+2. **617** 证明层树非空（`pass-end draws=39`），但 '&w4a' 表面仍零；
+3. **618/619** 8B/px 表面改用 `RGBA16Float(115)` 以精确别名；行距按 `alloc/height` 推断；
+4. **620/621** `newBufferWithBytesNoCopy` 被拒不再返回 nil；
+5. **622** 打开 PanVK 的 `VK_EXT_external_memory_host`（当年"会崩渲染服务器"实为已修的 CTR_EL0 SIGILL）；
+6. **623** 表面导入恢复上游零拷贝语义（`alias`，0 拒绝，0 崩溃）；
+7. **624** 把清除 QuartzCore `CADeviceUseCIF10` 深色字节提前到插件加载轮询 → **`dswap rej=0`**，
+   显示面固定为 'BGRA' row=6400；
+8. **625** `dswap sub=223 acc=223 rej=0`，`pass-end id=1/2 draws=67/39/32/28`，源表面有结构
+   （`420f 3416x3416`、`80AL 900x150` 的网格非均匀）；**但 1600x2560 显示面 `mid=ff000000` 全黑**。
+9. **626 从未刷入**（`run-diag.sh 626` 当时设备既无 adb 也无 fastboot，脚本直接退出；slot b 仍是 625）。
+10. **627** 增加显示面原地 180° 翻转（`rotateFramebuffer180`，仅对 `com.apple.coreanimation.framebuffer-surface`）
+    —— 该改动的前提（"画面颠倒"）已被证伪，属无效改动，待有画面后再评估是否保留。
+
+**当前真正的卡点**：合成 pass 确实执行（最多 67 次 draw）、源表面确有结构、swap 全部被接受，
+但送显的 1600×2560 表面内容是**不透明黑**（`mid=ff000000`，8×8 网格全 `k`）。
+需要区分：(a) 被采样的层纹理在 GPU 里其实是空的（跨进程/跨表面的内容没到位）；
+(b) 混合/状态把结果压成黑（如源 alpha=0、writeMask、blend 因子）；
+(c) 送显表面与 `wb` 采到的并非同一块（626 的 `id=/lbl=` 探针未上机，尚未排除）。
+下一步应做 **626 的两枚探针**（`wb` 带 `id=/lbl=`、枚举 IOMobileFramebuffer user-client selector）
++ **按 pass 回读**（`mali-dumpx`，注意 `mkNNN.sh` 由 `sed s/62x/62y/` 生成时会把 `argsNNN.txt` 文件名一起改掉，
+导致注入静默失败——必须显式创建对应 args 文件）。
+
+
+### 0.1 最重要的参照：本仓库自己的 `drivers/AdrenoMetal`（同前端、已跑通）
+不要再去外部项目猜，**UniXNU 的 AdrenoMetal 就是权威参照**（`E:\workspace\Repository\UniXNU\drivers\AdrenoMetal`）：
+
+- `NativeBridgeMetalFrontend.mm:391 surfaceBuffer()`：IOSurface 用
+  `nmb_buffer_new_no_copy_releasing(gDevice, base, bytes, Shared, releaseSurface, CFRetain(surface))`
+  **零拷贝导入表面自身页**；不是"拷贝快照 + 写回"。
+- `NativeBridgeMetalFrontend.mm:1831`（**与我们的症状逐字对应**）：
+  *"Extended-range 10-bit (XR10) framebuffers are withheld: this display chain presents 8-bit BGRX scanout only.
+  The render server picks its wide-gamut 64-bit (and Apple-compressed) framebuffer when a device offers them, and
+  the display driver could not show it (**int-089: the swap's surface was '&w4a', 8 bytes per pixel, and every
+  swap was refused**)."* 解法：`if(!strcmp(name,"supportsExtendedXR10Formats")) value=0;`
+  （我们的对应行在 `frontend/NativeBridgeMetalFrontend.mm:4992`，对 backboardd 已生效）。
+- `GpuScanoutPresenter.h`：呈现是 **GPU blit**——合成器的 IOSurface 页与固件扫描缓冲都用
+  `newBufferWithBytesNoCopy:` 导入，"No CPU touches a pixel"，调用返回即 GPU 已完成。
+  另有 `GpuScanoutClient.h`（内核在 swap 前等 GPU 完成）。
+- 结论：**我们的显示/呈现架构应向它对齐**（零拷贝表面 + GPU 呈现），而不是 CPU 拷贝 + 写回。
+
+### 0.2 本轮已做的改动（全部仅用户态；kernel.macho 仍为 `231e48e2…`，复位 fastboot 链不变）
+- **diag616**：写回改走运行时 `nmb_texture_get_bytes`（唯一会把 shadow 像素拷回的路径）+ 只读页保护。
+  结果：显示面首次拿到真实像素（`wb … nz=66065/66065 … get`），`dswap acc` 由 2 增至 30+。
+- **diag617**：加 `pass-end id=… draws=… clear=…` 与 `wb` 的 8×8 颜色网格。测得 `pass-end id=3 draws=39`
+  → **层树不是空的**，CA 确实在画；但 '&w4a' 表面仍回零。
+- **diag618/619**：8B/px 表面的纹理不再收窄成 BGRA8，改用同字节数的 `RGBA16Float(115)`（行距 12800=1600×8 可精确别名）；
+  表面行距改由 `alloc/height` 推断（修 `RowPitch 6400 vs 12800`）。
+- **diag620/621**：`newBufferWithBytesNoCopy` 被拒时不再返回 nil，而是退化为"普通 buffer + 提交时重读调用方内存"。
+- **diag622（关键）**：在 PanVK ICD 打开 `VK_EXT_external_memory_host`
+  （`src/panfrost/vulkan/panvk_vX_physical_device.c:171`，ninja 目标
+  `src/panfrost/vulkan/libvulkan_panfrost.dylib`）。测得 `no-copy buffer refused=0`、`md ih fail=0`、
+  无崩溃、无 FAIL —— **当年"host 路径崩渲染服务器"就是已修掉的 CTR_EL0 SIGILL**。
+- **diag623**：`surfaceBuffer()` 恢复上游零拷贝语义（no-copy 优先、失败才退回拷贝），
+  零拷贝时跳过自我写回（日志标 `alias`）。
+- **diag624 候选（已编译，待刷）**：把 `clearDeepFramebuffer()` 提前——插件构造函数里起
+  `early-deep-clear` 线程，20ms×300 轮询（QuartzCore 未加载时 dlsym 为空即跳过）。
+  依据：614/615/617 是 '&w4a'、616/618/622 是 BGRA，**非确定性正来自这个竞态**。
+
+### 0.3 当前卡点（623 之后需复核）
+GPU 执行、表面导入、swap 接受、面板呈现均已通；显示面被写成**不透明黑**（`mid=ff000000`，网格全 `k`）。
+注意测量伪象：`samp` 在**编码期**读被采样纹理，若该纹理是同一 command buffer 稍后才渲染的离屏目标，必然读到旧值——
+不能据此断言"层是空的"。可信信号是命令缓冲结束后的 `wb` 网格与内核 `dscan`。
+
+- **日志偏移坑**：`cycle614.sh` 把日志窗口写成了 `skip=2614248`（正确的是 **2613248**），读到全零还误报
+  "no log header"。已修正；614 日志本身完好（uptime 932s，rounds=95，errors=0）。
+- **显示驱动是好的**：开机扫描缓冲有内容（`dscan ... nz=32768/32768 px0=ff00ff00 pxmid=ffffffff`，
+  就是用户看到的"白框一闪"），CA 接手后同一地址变全零（`nz=0 dark=32768`）。
+- **主显示面格式错配（新根因）**：CA 的显示 swap 面是 `'&w4a'` = `MTLPixelFormatBGRA10_XR (552)`，
+  Apple 按 **8 字节/像素** 存储（1600×2560 alloc=32,899,072）。前端因 panvk/metal2vulkan 不支持 552
+  作颜色附件，把它**收窄成 BGRA8(80)**；但 4 字节纹理盖在 8 字节表面上会"落到别处"
+  （代码注释 diag609：566 次 draw 后 copy buffer 仍全零；614 `wb` 全零印证）。
+  而显示驱动只接受 BGRA(4B/px)，因此 `dswap sub=310 acc=6 rej=304`——绝大多数 swap 被拒。
+- **不是空 layer tree**：合成确实采样到了有颜色的源（`J120.HEIC` 壁纸、900×150 CA 面），
+  但写入的显示面始终为零，所以屏黑。
+- 社区对照：HackiOS 的 CA 显示面是**普通 BGRA8 1125×2436**（`Documentation/metal-glass.md`），
+  他们也必须把渲染纹理拷回 IOSurface；ios-topaz 用 `SweetSurface`+IOMobileFramebuffer，MDP 直接扫
+  iOS surface，双缓冲且做真正的 cache maintenance。
+- **diag615 结果：IOSurfaceCreate 改写无效但拿到真因**。interpose 装上（5 个进程都有 `display surfaces interposed`），
+  但 `made plain BGRA` **0 次**，显示面仍是 `sf=26773461 reqfmt=552 row=12800`——说明 backboardd 在插件加载后
+  根本没再走 `IOSurfaceCreate` 建显示面。615 其余指标与 614 完全一致（`dswap sub=314 acc=2 rej=312`、全零、无崩溃）。
+- **真因（diag615 第 783 行运行时通告）**：
+  `[metal2vulkan-degrade-shadowed-texture] a 2D BGRA8Unorm texture of 1600x2560 over a buffer at offset 0 with
+  rows of 12800 bytes: the device's linear image ... lays its texels out otherwise than Metal ... (rows 6400 bytes
+  apart, a subresource of 16384000 bytes, aligned to 4096); its texels are copied into an image before each use
+  and back after each write`。
+  即：**Metal 的行距(12800) 与 panvk 线性图像的行距(6400) 不一致 → 运行时把纹理 shadow 化**，像素画在运行时私有图像里；
+  我们写回时读的是 import 的 copy buffer（渲染前的旧内容）→ 永远全零。这就是"画了却落不到表面"的机制。
+  另一条同类通告：`a 2D RG16Float texture of 900x150 over a buffer ... rows of 3616 bytes`（同样被 shadow）。
+- **diag616 措施（仅用户态）**：`surfaceWriteBackTexture` 改为走运行时自己的 CPU 读路径
+  `nmb_texture_get_bytes(handle, surface_base+offset, row=表面行距, ...)`——只有这条路径会把 shadow 的像素拷回；
+  失败才退回读 copy buffer。写回后做 `sys_dcache_flush`；`wb` 日志改为采样**表面本身**并标注走的是 `get` 还是 `copy`。
+  另外加只读页保护（`vm_region_64` 判 `VM_PROT_WRITE`），避免踩别的进程映射的只读表面（曾致 SpringBoard SIGSEGV）。
+- **diag617 候选（已编译，未刷）**：显示面格式的源头在 IOMobileFramebuffer 的 user-client 应答里。
+  在 backboardd 拦截 `IOConnectCallStructMethod` / `IOConnectCallMethod`，把应答结构体里出现的深色 fourcc
+  （`&w4a`/`b3a8`/`w30r`/`w4s8`/`w40a`）整字替换成 `BGRA`，让 CA 自己按 8bit 分配显示面（无需内核逐帧转换）；
+  同时给 `IOSurfaceCreate` 加观察日志 `surface create %08x WxH`，确定显示面到底由谁创建。
+  链接需 `-Wl,-U,_IOConnectCallMethod -Wl,-U,_IOConnectCallStructMethod`（已加进 build-plugin19.sh）。
+
+
+---
+
+## 1. 一句话结论
+
+**GPU 执行层已经打通**：job slot/配置、MMU 页表与 TLB、并发、内存/BO 管理、host 页导入都修正后，
+fragment / compute / MALLOC_VERTEX(顶点瓦片) 三类作业全部成功，`md sub FAIL = 0`（diag553/554）。
+
+**backboardd 的 SIGILL 根因已找到并修复（diag573 起）**：前端自写的 `sys_dcache_flush`
+（frontend/NativeBridgeMetalFrontend.mm）第一条指令 `mrs x8, CTR_EL0` 在本内核上被 trap 成
+SIGILL（iOS/XNU 对 EL0 的 CTR_EL0 读取会 trap；mesa 的 `cache_ops_aarch64.c` 在 `__APPLE__`
+下也是硬编码 128 字节行、从不读 CTR_EL0）。surface 回写第一次调用该函数时渲染服务器就死，
+正好对应"约 80–130 次绘制后 st=4"。**修复：行大小固定 64 字节**（Cortex-A76/A55 为 64；
+128 字节行的核只是重复冲洗，无害）。diag573/575 中 st=4 风暴消失。
+
+**剩余问题**：backboardd 在会话 t≈260s 起、每个实例存活约 10s 后以 SIGABRT(st=6) 退出。
+探针帧回溯 + dladdr 已确认 abort 栈：
+`abort ← MALI_PRIMITIVE_print ← pandecode_abort_on_fault ← panvk_v9_gpu_queue_submit ← vk_queue_submit_final ← vk_queue_flush ← vk_common_QueueSubmit`。
+即插件硬编码的 `PANVK_DEBUG=startup,sync` 让 panvk 在每次提交后解码作业链，作业头的
+`exception_status` 因 CPU 缓存里有提交前的旧值（本板 GPU 与 CPU 不缓存一致）而读到 0 ≠ 0x1，
+`pandecode_abort_on_fault` 就 abort()。内核无任何 `md sub FAIL`、fence 正常递增——是调试路径的
+缓存一致性伪象，不是真 GPU 故障。**修复：`PANVK_DEBUG=startup`（去掉 sync）**，diag577 验证中。
+
+---
+
+## 2. 本轮改动（按层）
+
+### 2.1 内核 `package/NativeMali.cpp`
+- **job slot 布局纠正**：厂商寄存器捕获证明槽位块是 `0x1840 + n*0x80`（slot0=fragment，slot1=顶点/tiler/compute），
+  不是常见的 0x40 步进；`JOB_INT` 完成位 bit0/bit1、故障位 bit16/bit17。
+- **JS_CONFIG 纠正**：按链首作业类型写 `0x85000 | (type<<8)`（如 `0x85300`/`0x85B00`）；此前固定 `0x3700`(type 7=TILER)
+  导致 compute 被按瓦片作业执行并报 `TILE_RANGE_FAULT (0x58)`。
+- **槽位选择**：按提交自带的 `PANFROST_JD_REQ_FS` 标志（fragment→slot0，其余→slot1），与 kbase 一致。
+- **BO 清零**：新分配 BO 全部 bzero（kbase 语义；panvk 依赖作业头/瓦片堆初始为零）。
+- **MMU**：1 GiB VA（496×2 MiB 窗口）；页表为一次非连续分配，每窗口独立 4 KiB L3 表；
+  映射按窗口切分并做 **AS LOCK+FLUSH_MEM（TLB 失效）**；修复跨窗口映射越界的老问题。
+- **惰性 AS 初始化**：`dev.init` 只上电；页表在**首次用户态 GPU 操作**时建立，避免启动 late-probe 上下文
+  IOKit 分配死锁（此前 546/547 引导卡死即此）。
+- **全局并发锁**：BO 表/VA 位图/提交共用一把无分配原子锁（OSCompareAndSwap），消除多进程并发导致的
+  随机 `TILE_RANGE`/`INSTR_INVALID_ENC`（diag552→553 的 3 次失败→0）。
+- **host 页导入**（`VK_EXT_external_memory_host` 内核侧）：新增 `kMaliAbiMethodBoImport`，
+  `IOMemoryDescriptor::withAddressRange` + prepare（InOut→In→Out 方向回退，支持只读页），映射进 GPU 窗口。
+- BO 表 64→128（ABI 两份头同步：`package/NativeMaliABI.h`、mesa 树副本）。
+
+### 2.2 PanVK v9 ICD（mesa 工作树（`tmp/mesa-git`，未入库））
+- `VK_EXT_external_memory_host` 全链路：`panvk_AllocateMemory` 导入分支、`panvk_MapMemory` 返回宿主指针、
+  `vkGetMemoryHostPointerPropertiesEXT`、external buffer properties、Properties2 链的
+  `minImportedHostPointerAlignment=4096`（`panvk_apple_entrypoints.c`）。
+- 现**关闭** `.EXT_external_memory_host`（见第 4 节：运行时 host-memory 路径疑似崩溃源；改走拷贝式表面）。
+- `native_drm_darwin.c`：`native_mali_import_host()`（按指针导入），失败作业链转储（`md jc/md jcw`），
+  异常返回码在 `MaliAbiSubmitReply` 里带出。
+
+### 2.3 Metal 插件（`MaliMetal/metal-plugin`）
+- IOSurface 导入改为**拷贝式**（`nmb_buffer_new`，缓存命中时刷新），`presentDrawable` 完成回调把纹理回写 IOSurface；
+  绕开 host-memory 导入路径。
+- `narrowXR` 扩展：550/551（BGR10_A2 / sRGB）也窄化为 BGRA8，并且 **默认全局开启**（渲染服务器的设备可能走
+  discovery 路径而非 `newDevice`）。
+- 崩溃探针（`installAbortProbe`）总是安装（SIGILL/SIGTRAP/SIGABRT/SIGSEGV/SIGBUS），
+  裸 klog（`native_bridge_metal_klog_raw`，无 mutex）+ 72 字节崩溃记录写 frames.trace。
+- stderr 转发（pipe+线程）**已移除**：会让渲染线程卡死（st=9，0 提交）。
+
+---
+
+## 3. 验证结果（关键 diag）
+
+| diag | 配置 | 结果 |
+| --- | --- | --- |
+| 543 | 槽位/配置修正、BO 清零、旧 VA | **全部提交成功**；8 次绘制；无 UI 崩溃（但表面被拒，未真正渲染） |
+| 550 | host 导入、1 GiB VA、惰性 AS | 用户态起、导入成功；backboardd 崩溃 |
+| 551/552 | + TLB/锁 | 提交失败 1/3 次，故障为并发型；553 起归零 |
+| 553 | + 全局锁 | **`md sub FAIL=0`；136 次绘制；backboardd 仍 SIGILL** |
+| 554 | + 只读导入方向回退 | `md sub FAIL=0`；导入 prep 失败归零；仍 SIGILL |
+| 556 | 关闭 host 扩展、拷贝式表面 | 表面导入 0 拒绝；88 次提交；仍 SIGILL |
+| 562 | 拷贝式 + gNarrowXR 全局 + 裸 klog 探针 | 109 次提交；仍 SIGILL；探针无输出 |
+| 563/564 | 崩溃探针自检（`__builtin_trap` / `raise(SIGILL)`） | 自检进程 st=5 / st=4，**探针没有任何日志**（通道不可靠） |
+| 565 | stderr→裸 klog 转发 | 渲染线程卡死（st=9，0 提交）；已回退 |
+| 566 | 恢复版（无 stderr 转发） | 回到 562 状态 |
+| 567 | `fc_extended_range`/`fc_framebuffer_fetch` 强制 0 | 特化行确认 `53:00`；**仍 SIGILL** → 该路径无罪 |
+| 568 | （旧插件误装）验证异常端口 | 无意义，插件未更新 |
+| 569 | Mach task 异常端口（构造函数） | backboardd 卡死在 bundle 加载（dladdr 于 dyld 锁内）→ watchdog st=9 |
+| 570 | 同上，改在 device ready 安装 | 仍每 10s 卡死：**`task_set_exception_ports` 对 hardened 进程触发 kGUARD_EXC_EXCEPTION_BEHAVIOR_ENFORCE**（内核源码 ipc_tt.c），Mach 端口方案不可行 |
+| 571 | 异常端口逐步日志 | 证实卡在 `task_set_exception_ports` 不返回 |
+| 572 | sigaction 夺回 + 周期性守卫 + 自检 | 探针首次工作：**CA 在 device ready 前用 0x…83c 覆盖了 SIGILL/ABRT/SEGV/BUS**；自检 trap 有 `native-metal crash: signal 04 …`；随后抓到真实崩溃 **pc 恒为 abortProbe-0x4e4** |
+| 573 | 修复 `sys_dcache_flush`（固定 64 字节行，不读 CTR_EL0） | **st=4 风暴消失**；剩余 SIGABRT(st=6) 每实例 ~10s 一次，abort 栈上一帧在 PanVK ICD 内 |
+| 574 | 帧回溯探针（240s 复位） | 4 分钟恰在 abort 阈值(t≈260s)前复位，未抓到 |
+| 575 | 同上，900s | 拿到 abort 帧链；`shim fps` 证明主线程在 CFRunLoop 空闲，abort 线程帧在 0x108…（ICD 段） |
+| 576 | 帧回溯带 dladdr（image+0x…） | abort 栈符号化：`pandecode_abort_on_fault ← panvk_v9_gpu_queue_submit`，调试 SYNC 路径的缓存伪象 |
+| 577 | `PANVK_DEBUG=startup`（去 sync） | **整场 0 崩溃、backboardd 单实例存活 15 分钟**；`v9 draw go total=256`、更大着色器（bin=19456）编译成功、fence 到 243。但 t≈320s 一次 **MMU fault @0x0f0325f40**（超出 0x200000–0x40000000 的 GPU VA 窗口）导致该提交永不完成，客户端挂 fence（12 次超时后停止提交；会话本身未崩） |
+| 578 | 内核失败路径加链转储（d2cfault/d2cj/d2cp/d2cfa） | 未复现 fault（空闲会话，9 次绘制） |
+| 579 | + pid 日志 + 周期 Home 注入 | 未复现（依旧空闲；HID 注入未见效果） |
+| 580 | + `mali-cache=cold1` 冷缓存 | 未复现（39 条 S 特化但仅 9 次绘制） |
+| 581 | 内核加扫描缓冲采样（dscan：GOP 映射或 PE console 经 ml_io_map；每 30s 打非零字比例+FNV 哈希） | **内核构建失败被 tail 掩盖**（`ml_io_map` 未在 kext 导出头），mk581 打包了旧内核 → 无 dscan；但抓到 1 次 slot1 job fault（raw=0x20000，链头 ty=11 IDVS，payload 地址均在窗口内，d2mmu st=0）——与 577 的 MMU fault 不同型 |
+| 582 | 修复 `ml_io_map` 声明（extern 手声明），重建内核（sha 2e5892d3…） | `dscan` 生效：**面板扫描缓冲 1600×2560 整场哈希恒定**（从未更新）；`lfp` 心跳 prepare/retire/transfer 计数全 0（显示驱动交换路径没有帧进入）；又抓到 1 次 slot1 job fault（同 581 型） |
+| 583 | dswap 采样 + 链遍历修正（next@0x18）+ 载荷 dump 扩到 0x180 | **黑屏根因锁定**：`dswap sub=7395 acc=0 rej=7395 rs=4` —— CA 提交 7395 帧全部被显示驱动 `validateSwap` 拒绝（reason=4 = 几何通过但表面级检查失败）；面板缓冲 15 分钟零更新 |
+| 584 | drej 采样（被拒表面的 w/h/format/planes/stride/alloc/desc + 请求 state/options） | **黑屏根因确定**：CA 表面 `w=1600 h=2560 fmt=0x26424741('&BGA'，驱动本就接受) planes=1 **stride=1600** alloc=desc=16449536`。alloc=6400×2560+64KiB 证明真实行宽是 **width×4=6400**；'&BGA' 对象把像素宽当行宽报告，`native_legacy_surface_bounds` 因 `stride<width*4` 拒绝。45k+ 帧全部 reason=4 |
+| 585 | 显示驱动加 `nativeSurfaceStride()`：stride 装不下一行但 allocation 够时用 width×4（校验/拷贝/翻转/GPU 提交全部统一） | **帧开始被接受**：acc 0→18，`ts=0`（传输成功），`dscan` 哈希变化。但接受的是 '&BGA'（全黑 nz=0）；**142 次拒绝变成 'b3a8' 两平面 XR10** |
+| 586 | open 时立即清 deep + 状态线程持续清 | deep 在 t=80 即清（open），但 CA 改用 **'x3s8'**（0x26783338，单平面 8B/px）——清 flags 无效；acc 仍只 20+ |
+| 587 | interpose `MGCopyAnswer` 让 deep-colour 键答 false | interpose 安装成功（original 解析到），但**该键不再被调用**（CA 已缓存 deep 能力）；仍 'x3s8'。**结论：CA 的 10-bit 决策在 bundle 加载前完成，MG interpose/清 flags 都无效** |
+| 588-590 | dsurf 采样（内核物理映射） | 格式 hex 判断写错；**590 物理映射触发内核挂死、设备失联**（已移除 dsurf、手动强制重启恢复） |
+| 591-595 | 用户态 10-bit 表面采样（插件 IOSurfaceGetBaseAddress 直读，安全） | **决定性结论**：CA 的 10-bit 显示表面（'&w4a' 1600×2560 8B/px）整场 80 次采样 **nz=0、哈希恒定——完全空**；插件 64 个 PBGRA pass、623 次 draw 都渲染成功，但 `presentDrawable`/`nextDrawable` **从未被调用**（插件无 CAMetalDrawable 实现）。no-copy 请求 127 次全被拒（QuartzCore+0xa13a8，1.4MB/60KB 等） |
+
+| 596-602 | 呈现修复：commit 完成时把渲染目标 surface 写回 | **根因找到并修复**：`NBTexture.buffer` getter 对 surface 纹理返回 nil（`return _surface?nil:_buffer`），所以 `surfaceWriteBackTexture` 的 `t.buffer` 永远 nil → 写回一直是空操作。新增 `importBuffer` 内部访问器绕过。**diag602：扫描缓冲从全零变成 nz=25798/32768（79% 有内容）！黑屏→有画面** |
+
+### 🎉 突破（diag602，2026-12-10）
+
+**屏幕从全黑到有内容画面**：
+- 根因：拷贝式 surface import 的写回从不发生（`NBTexture.buffer` getter 对 surface 返回 nil）。
+- 修复：`finish` 时用 `importBuffer`（内部 `_buffer`）把渲染目标 surface 的拷贝 buffer 写回 surface。
+- 结果：dscan 从 `nz=0`（全黑）→ `nz=25798/32768`（79% 非零），哈希 `35ac2ce9`（新内容），0 崩溃。
+- 注意：画面**静态**（22 次采样哈希不变，虽 acc 帧数在增长）；被接受/出画的是 id=2/3 的 '&BGA' 表面，id=1 的 10-bit 表面仍被拒（rej=310）。
+- 下一步：确认画面正确性（颜色/布局），以及为何静态（CA 是否只重绘一帧 / 动画未推进）。
+
+### diag603 更正（写回修复后仍黑）
+- `dscan` 带颜色统计后看清：最终画面 `px0=ff000000 pxmid=ff000000`（**不透明黑**），`dark=32768/32768 bright=0`。
+- 即 nz=25798 只是 alpha=0xFF（不透明黑），**不是彩色内容**。写回修复让 alpha 正确了，但 UI 内容仍是黑。
+- 启动帧有彩色（`px0=ff00ff00` 绿、`pxmid=ffffffff` 白）——那是 UEFI 画的 logo，非我们的 GPU。
+- CA 把 UI 渲染进 10-bit 目标（c0=550/554）和 BGRA（c0=80）共 69 个 pass、623 draws，全 ok=1；三个显示表面（id=1 10-bit、id=2/3 '&BGA'）都是渲染目标，但写回内容为黑/零。
+- **结论**：渲染/写回机制已通（alpha、不透明、进扫描缓冲），但**CA 渲染出的 UI 内容是黑的**——问题在层内容/合成（10-bit 中间纹理的采样/混合，或层本身透明）。
+- 下一步：用插件的 dump 框架（`mali-dump-image`/`mali-dump-map`）dump 一个合成 pass 的实际渲染颜色，定位为何是黑（采样源空？混合错？10-bit 目标读取问题？）。
+
+### 🎥 相机复核（2026-12-10，Iriun Webcam，重要更正）
+
+用 Iriun Webcam 实际拍屏幕（`ffmpeg -f dshow -i video="Iriun Webcam"`）：
+- 启动早期：彩色条纹 + 内核日志文字（UEFI/内核画的自检画面）。
+- 进入 iOS 阶段后：**蓝紫渐变背景，RGB≈(69,67,110)，明显非黑**，静态（相机帧哈希微变=噪声，内容稳定）。
+- **更正 dscan 结论**：屏幕**不是全黑**，显示蓝紫渐变。dscan 读到 ff000000 是采到了错误的/非活动的扫描缓冲（或时序错位），不可全信。
+- 含义：**显示链路真的在输出渲染画面**（渐变），但缺 UI 元素（锁屏时钟/图标）——即 CA 渲染出了背景层，但没有前景层内容。
+- 工具：`ffmpeg -f dshow -i video="Iriun Webcam" -frames:v 1 out.png`，可周期性抓帧看屏幕。
+
+### diag604（相机 + 遥测对齐）
+
+- **显示链路确认在工作**：`lfp c=0 pid=54 pc=4 rg=322 pg=322 rf=2`（retired/presented generation=322）——之前全 0，现在显示驱动**真的在呈现帧**；`dswap acc=36 xfer=36 copy=36`。
+- 相机拍 Android 待机=RGB(9,10,11) 近黑，拍 iPadOS=RGB(69,67,110) 蓝紫——**相机可信，iPadOS 确实显示蓝紫渐变**。
+- `dscan` 读 `v=fffffff89a998000` 全黑（dark=32768），与相机矛盾 → **dscan 采样的缓冲不是实际扫描/呈现的那个**，不可作为"是否黑屏"的依据。相机是真相。
+- 写回采样 `wb #1` 见过彩色源（200×320 ARGB 表面 `d806037f`，S=D 一致）；主表面 1600×2560（fmt w4s8/&BGA）写回后仍黑。
+- 604 渲染量：c44/d44、R149、D954 draws，c0 目标 41 个 BGRA8（c0=80）+ 2 个 10-bit（c0=554）。
+- **当前精确问题**：显示链路正常输出（蓝紫渐变背景，322 帧呈现），但**缺 UI 前景元素**（锁屏时钟/图标/桌面）——CA 渲染的内容没有合成出完整 UI，或前景层为空。
+
+### 下一步（相机为主验证）
+
+1. 用相机**全程录像**一个渲染充分的会话（设备稳定运行 10+ 分钟），看蓝紫渐变之外是否出现锁屏/桌面元素。
+2. 若只有渐变：查 CA 前景层为何空——dump 主显示表面完整内容 vs 相机画面，对齐"渲染的"和"显示的"。
+3. `dscan` 需改为采样实际呈现的扫描缓冲地址（从显示驱动 lfp/bootMapping 取），或弃用、以相机为准。
+
+### diag604 相机全程观察（2026-12-10 13:44-13:51，b 槽）
+
+- **重要更正（用户指正）**：相机拍的"蓝紫渐变"是 **Iriun 摄像头低光噪点/偏色**，不是屏幕真实内容。**屏幕是纯黑背光**。dscan 的 `ff000000`/`dark=32768` 才是对的，dscan 可信。
+- 相机只能确认：启动早期有彩条/文字（那是亮画面，相机能拍到）；进入 iOS 后屏幕全黑，相机只拍到低光噪声。
+- 渲染目标几乎全 **c0=80（BGRA8）**；41 个 BGRA8 pass + 少量 10-bit。
+- 写回采样：**1600×2560 主表面源全黑**（wb #0/#2/#6/#7 的 S=00000000 或 ff000000）；**仅 200×320 小表面（id=11）有彩色**（`d806037f`，写回正确）。
+- **最终判断**：渲染+写回机制在小表面正常；**全屏主表面的合成输出黑**——CA 的 954 draws 渲染了内容，但全屏合成 pass 结果黑（或主表面被清屏 pass 覆盖 / 主表面纹理是 view 未接对 buffer / 合成采样失败）。
+- 下一步定位：插件 dump 主表面（1600×2560）在一次完整帧后的真实内容（已加全图 nz 统计 wb 采样），判断"渲染的就是黑"还是"写回丢失"。
+- **经验**：不要用 Iriun 相机判断"是否黑屏"（低光噪点误判）；以 dscan 内核采样（物理读扫描缓冲）为准。相机只在画面足够亮时可用。
+
+### diag605 全图 nz 统计（决定性）
+
+`wb #N fmt=... WxH nz=/ rgb= mid=`（nz=非零 word，rgb=有 RGB 通道的 word）：
+- **1600×2560 主表面**（'&w4a' / '&BGA'）：**nz=0/66065 rgb=0 mid=00000000 —— 全零/全黑**
+- **900×150 表面**：nz=21525/67500 **rgb=21525 —— 有彩色**
+- **200×320 表面**：nz=32000/64000 **rgb=32000 mid=d806037f —— 有彩色**
+- **结论**：渲染+写回机制**在小目标上完全正常**（产出真实彩色）；**全屏主表面渲染/写回结果是黑**。这不是写回 bug，是**全屏合成 pass 输出黑**。
+- CA 用大量 **10-bit 渲染目标**：c0=550(11)、552(2)、554(7)=20 个 10-bit，c0=80=43 个 BGRA。`Pw30r*`（UI 元素如 apply_apl_dimming/luma_boost/p3_clamp）用 c0=554。
+- **最可能根因**：全屏合成 pass 采样各层（10-bit 纹理 c0=550/554）得到黑 → 合成黑。需验证 10-bit 纹理采样/写入在我们设备上是否正确。
+- 下一步：dump 一个 c0=554 渲染目标（10-bit 中间纹理）的实际内容，确认 10-bit 目标渲染是否黑；若黑，则 panvk 的 A2B10G10R10 渲染/采样有问题（或 fc 钳位相关）。
+
+### 🎯 diag607 黑屏根因：GPU VA 空间耗尽（决定性）
+
+- 发现多个进程各自渲染：`[AegirPoster]`（calliope 动态壁纸，1650 draws）、`[KaleidoscopePoster]`（41 pass）、backboardd（合成）。
+- `[AegirPoster] first problem: surface import refused: buffer: OutOfMemory(Device)` ×181。
+- 内核日志：`d2bo va fail bytes=20971520/33554432 used=253892` —— **VA 分配失败**；`md bo fail kr=e00002bd`(kIOReturnNoResources)。
+- **used=253892 / kPages=253952（992MB 上限，仅剩 60 页）—— 1 GiB GPU VA 被耗尽**。
+- 根因：多个 32 MiB 的 10-bit 扩展表面（'&w4a' 8B/px=32MB、'&BGA' 16MB）由 backboardd + AegirPoster + KaleidoscopePoster 共同分配，1 GiB 窗口用满；backboardd 自己的合成表面分配失败 → 渲染到黑。
+- **这是黑屏的真正根因**（不是格式、不是写回、不是 10-bit 渲染）。
+- **修复**：MaliAs 从 496 窗口（1 GiB，单 L2 表 512 项封顶）扩到 **1023 窗口（≈2 GiB，两个 L2 表）**；kL3Base 0x3000→0x4000 腾出第二个 L2 表；init 用 l1[l1i]/l1[l1i+1] 挂 L2a/L2b，窗口按 flat=l2i+w 选表。构建中（kbuildC）。
+
+### diag608-611：VA 修复后仍黑，找到格式/布局关键
+
+- **diag608（2 GiB VA）**：`d2bo va fail`/`OutOfMemory` **= 0**，VA 耗尽问题彻底解决（used 21264 页，远低于上限）；0 崩溃。但主表面仍黑。
+- **diag609（写回前 dcache invalidate）**：主表面仍全零 → **不是 CPU 缓存问题**，buffer 里真是零。
+- **diag610（8B/px 表面不窄化，保持 552）**：`texfmt=552` 生效、管线 ok（panvk 竟接受 552 建管线）；但主表面仍零。
+- **diag611（不窄化 + row 修正）**：**关键发现**——
+  - 渲染管线 `setRenderPipelineState` 被拒：`Invalid(... AttachmentFormat(Color(0)))`，5 个 commit 失败——**panvk 确实不支持 552/10-bit 作为 color attachment**（不窄化是错误方向，已回退）。
+  - **但** `wb #2 fmt=77333072('w4s8') 1600x2560 rgb=23783` —— **一个 4B/px 的 1600×2560 主表面渲染出了真实彩色内容（23783 个彩色像素）！** 今晚第一次在全屏主表面看到彩色。
+- **核心区分**：
+  - `'&w4a'(26773461)` 8B/px 表面（显示驱动要的那个）：**渲染/写回全零**。
+  - `'w4s8'(77333072)` 4B/px 表面：**有彩色内容**。
+- **当前精确问题**：CA 渲染进 4B/px 表面能出内容，但**显示驱动要的显示表面是 8B/px '&w4a'，CA 渲染进它全零**。需搞清 '&w4a' 8B/px 的像素布局，让 CA 正确渲染进它（或让显示驱动接受 4B/px 表面 / 做 4B↔8B 转换）。
+- **下一步**：dump 一个被 CA 部分写入的 '&w4a' 表面原始字节（确认 8B/px 布局），以及 'w4s8' 有内容表面的原始字节对照。
+
+### diag612（恢复窄化 + 布局诊断）
+
+- '&w4a'(8B/px) 和 '&BGA'(4B/px) 主表面：**first=无（全零）**。
+- 'w4s8'(4B/px) 1600×2560：nz=33033 但 rgb=0（只有 alpha 不透明黑）。
+- **200×320 小表面：first=0:d806037f，rgb=32000 有彩色**（但 612 这次会话无小表面渲染目标，是别的路径）。
+- 612 渲染：c28/0（全成功）、D527 draws、67 pass ok、VA fail=0、0 崩溃。
+- **结论修正**：恢复窄化后，**所有 1600×2560 全屏主表面都是黑/零**（4B/8B 都一样）；只有小表面（200×320）有彩色。**不是格式/布局问题，是全屏渲染本身**——527 draws 成功但输出黑，最可能是**全屏合成 pass 采样各层纹理得到黑**（小表面直接画几何不采样层，所以正常）。
+- 今晚净进展：崩溃全消（SIGILL/SIGABRT）、写回根因修复（importBuffer）、VA 耗尽修复（1→2 GiB）、排除 cache/格式/窄化；**精确收敛到"全屏合成采样层黑"**。
+- **下一步**：验证全屏合成 pass 的采样源——dump 它采样的层纹理内容（是否黑），或确认 GPU 纹理↔buffer 共享内存对大表面是否成立。
+
+### 官方文档调研（UniXNU/LLM-Docs，2026-12-10）
+
+读了 `porting/gpu`、`m2v/GPU_ARCHITECTURE_AND_ROADMAP.md`、`m2v/GPU_DEVELOPMENT_GUIDE.md`（Adreno/Turnip 栈，我们是 Mali/PanVK，但机制可参考）：
+- **C2 `CAMetalLayer` 三帧卡死**（macOS 专有）：`collectCompletionReports` 未写 presented 时间 → CAImageQueue 槽位不回收 → 3-6 帧卡死。**但上游 iOS 分支的 `collectCompletionReports` 与我们完全一致（`count=0; kIOReturnUnsupported`）→ 这是 macOS 专有修复，iOS 不适用，已排除为我们的黑屏原因。**
+- **`OverSeedState` 跨进程 GPU 写同步**（P0-B1）：跨进程 GPU 写同一 IOSurface 不递增 `IOSurfaceGetSeed()`，走 `Form::Copied` 的导入纹理须同时核对 seed 与 gpu_gen，否则**定格第一帧**。我们完全没有此机制——**这是"画面定格黑/第一帧"的强候选**（backboardd 采样其他进程渲染的 surface，CPU 侧看不到 GPU 写）。
+- `m2v-surface-use-cmdbuf`：surface 使用计数生命周期从纹理收紧到 command buffer。
+- `m2v` 8 GiB 内存治理（`m2v-trim-reserves`/`tu-bo-cache-trim`）——我们 VA 已扩 2 GiB，可参考 BO 复用。
+- 经验：`sheng` 禁止 flash UFS（仅 RAM fastboot boot + 只读 dd），我们用 vendor_boot_b 刷 b 槽，a 槽 Android 不动。
+
+**呈现/drawable 层完全缺失**，不是格式转换问题：
+- CA 在我们的 Metal 设备上渲染中间层内容（PBGRA pass 成功、623 draw），结果写进 import 的中间 IOSurface。
+- 但**最终显示合成不在我们设备上**：插件没有 `CAMetalDrawable`/`nextDrawable` 实现，`presentDrawable` 从未被调用。
+- 那个 10-bit 显示表面（被显示驱动拒绝、面板黑的表面）**整场为空**——CA 从没把合成结果写进去。
+- 之前追的"格式转换"是误区：即使转换格式，表面本来就是空的。
+
+### 下一步方向（架构补全）
+
+1. **实现 CAMetalLayer drawable / nextDrawable / presentDrawable**：让 CA 的显示合成走我们的设备，把合成结果写进显示 surface（并做 8-bit↔10-bit 转换）。这是"呈现"层的核心缺口（HANDOVER 旧文已列 "Not yet implemented: drawables/presentation"）。
+2. 先确认 CA 的显示合成路径：它现在把层内容渲染到哪个中间 surface、期望怎样被合成到显示。可能需要看 CA 的 render server 协议（IOMFB swap 请求里的 surface 来源）。
+3. 参考 HackiOS 的 `metal=1`/drawable 实现（同栈已出画面）。
+
+### ⚠️ 设备失联事件（2026-12-10 00:44 起，待手动恢复）
+
+- diag590 刷入后设备 USB 层完全无枚举（Windows 只见摄像头/打印机）。可能 diag590 的 dsurf 物理映射有问题，或该轮复位偶发失败，或停在无 USB 的 bootloader。
+- **需手动**：长按电源键 15s 强制重启 → 回 Android(a 槽)。恢复后 dsurf 已回退到安全版（仅 offset 0），直接重建内核 → diag591 继续。
+
+### 当前确切状态（黑屏最后一环）
+
+- GPU 渲染**全部成功**：CA 的 `Pb3a8Xm_*`、`PBGRA*` 管线 `ok=1`（diag587：64 条管线成功、0 崩溃、存活 15 分钟），`c0=80/550`（已窄化为 BGRA8 渲染目标）。
+- **问题在呈现**：CA 的 display/drawable IOSurface 是 10-bit（'x3s8' 单平面 8B/px，或 'b3a8' 两平面 5B/px），而插件渲染的是 BGRA8（4B/px）。显示驱动拒收 10-bit 表面；接受的少数 '&BGA' 是空帧（nz=0）。
+- **根因链**：CA 在 bundle 加载**之前**就查询 MobileGestalt 的 deep-colour 能力（`pref bits 0xc`），据此决定 display surface 为 10-bit 并缓存；之后清 display flags（diag585/586）、interpose `MGCopyAnswer`（diag587）都无法改变——该键不再被调用。
+
+### 下一步三条路径（需权衡）
+
+| 路径 | 做法 | 优点 | 缺点 |
+|---|---|---|---|
+| A. 显示驱动支持 x3s8 | 拷贝路径按 8B/px 读、取高位转 BGRA | 用户态+驱动内，不动 CA | 需先确认 10-bit 像素编码（dump 样本）；b3a8 两平面也要处理 |
+| B. 内核 display 返回 8-bit 格式 | patch 显示 archive，覆写原始 IOMFBDisplay 的 `framebuffer_pixel_format` 返回 8-bit | 从源头让 CA 用 BGRA，最干净 | 需定位原始方法地址并改绑定；改动内核，风险较高 |
+| C. panvk 支持 10-bit attachment | `VK_NV_linear_color_attachment` + A2B10G10R10 | 让渲染直接产 10-bit | 工程量最大，Mesa 侧改动 |
+
+推荐先 A（可先 dump x3s8 一个像素确定编码），若转换不可行再 B。
+
+**构建注意**：`./unixnu kernel … | tail` 会吞掉失败状态；必须 `> log 2>&1; echo rc=$?` 并 `grep error:`。mk 脚本不校验 kernel.macho 新鲜度——构建失败时会把旧内核打进包（diag581 即此）。
+
+### v9 作业头/载荷布局（Mesa `v9_pack.h`，用于解读 d2cj/d2cp 转储）
+
+- `mali_job_header_packed`（0x00–0x1f）：word0 异常状态（完成时硬件写 1）、word4(0x10) 类型位 [7:1]、**next 指针在 0x18/0x1c**（不是 0x30！）。
+- `MALLOC_VERTEX_JOB`（ty=11，长 0x180，对齐 128）：
+  PRIMITIVE@0x20 · INSTANCE_COUNT@0x30 · ALLOCATION@0x34 · TILER@0x38(8B，仅 address) ·
+  **0x40–0x67 是结构体显式 padding（硬件忽略，转储里的 0xffff… 不是故障源）** ·
+  SCISSOR@0x68 · PRIMITIVE_SIZE@0x70 · INDICES@0x78 · DRAW@0x80(0x80B) ·
+  POSITION(shader env)@0x100 · VARYING(shader env)@0x140。
+- 已知故障样本：581/582 的 slot1 job fault（raw=0x20000），链头均为 ty=11，`d2mmu st=0`（无 MMU fault），
+  载荷 0x100/0x140 段当时未采集；583 起采集全部 0x180。
+- 577 的故障是另一型：MMU fault（st=0x50003c1，fa=0x0f0325f40，超出 VA 窗口）。
+- 内核 `chainStatus`/`d2cj` 原先按 0x30 读 next（错，会误报 next 为垃圾）；583 起改 0x18，并按 BO 剩余长度限界。
+
+剩余崩溃的共同特征（562/554/553）：
+- 退出信号 st=4（SIGILL），个别时候 st=6/9；
+- 崩溃前最后一条日志是**渲染管线创建**的键转储，含
+  `fc_extended_range:53:01`、`fc_framebuffer_fetch:53:01`，`c0=550/554`（CA 的 10-bit 表面）；
+- 崩溃前一刻正在编译 `fixed_frag_lph_cpf`（QuartzCore uber shader 的运行时特化）；
+- `binary archive refused: QuartzCore/default.metallib (InvalidFile)` 同时出现——
+  CA 请求的管线库被 m2v 拒收，只能走运行时特化路径。
+
+---
+
+## 4. 已排除 / 已定位
+
+- **不是** GPU 提交错误（fence 递增、0 FAIL）。
+- **不是** host 导入本身（拷贝模式下仍崩）。
+- **不是** 内存不足/VA 不足（导入 0 失败，prep 0 失败）。
+- **不是** 槽位/`JS_CONFIG`/TLB/并发（这些修好后错误消失）。
+- **是**用户态渲染器/CA 与 m2v 在 10-bit/EDR + framebuffer-fetch + uber shader 特化路径上的问题。
+- 取证受限：klog（带锁/无锁，信号处理器内）无输出；`/dev/console`、stderr 管道均不可用
+  （后者会卡死渲染线程）；自检 SIGILL 都不产生日志 → SIGILL 可能经 Mach 异常端口投递，
+  或 CA 的处理器覆盖了我们的 sigaction。
+
+---
+
+## 5. 推荐下一步（按优先级）
+
+1. **CA 管线库/变体（最可复制 HackiOS 的做法）**
+   - 参考 `oosexgang/hakios-xnu-kernel` 的 `tools/ca-metallib.py` 与
+     `tools/m2v/adrenometal-ios16.patch`：从 QuartzCore 的 `default.pipelinelib` 取预特化 uber 变体，
+     合成 m2v 可加载的 `default.metallib`；前端加 `native_bridge_metal_variant_hook`，
+     在 `newRenderPipelineStateWithDescriptor` 中对 `fixed_*` 函数按管线 label 选变体。
+   - 我们的 iPadOS 17.7.11 的 `QuartzCore/default.metallib`（universal，含 air64 slice）已提取在
+     `QuartzCore-default.metallib`、`qc-air-slice.mtlb`（本地提取，未入库）；其中包含
+     `fixed_vert_lph_gen/spc`、`fixed_frag_lph_cpf/cph` 四个 uber shader。
+2. **线性颜色附件**：评估 panvk v9 支持 `VK_NV_linear_color_attachment`，或让 m2v 对全线性 pass 走线性附件，
+   绕开“tiled image + compute merge”与 10-bit 中间表面（日志中的 16×16、49×2 compute 合并作业即此路径）。
+3. **取证替代方案**（若还继续深挖 crash）：
+   - 用 LLDB/串口抓取（当前 UniXNU 没有可用通道）；
+   - 在 m2v 的 Rust 侧从 pipeline 创建处加日志（Rust 侧 panic 可能是 `ud2`，但自检说明信号通道不可用）；
+   - 让 backboardd 单进程跑 Metal（HackiOS 默认 `metal=1` 只给窗口服务器），减少并发变量。
+4. **保持可用性**：a 槽 Android 永远不动；diag 只刷 b；每轮复位后先回 Android 推 addon 再刷 b。
+
+---
+
+## 6. 构建 / 刷机 / 看护（本轮使用的路径）
+
+- 内核：`在 UniXNU 主仓 ./unixnu kernel -D <本板仓库> -j 16 --skip-setup`
+- ICD：`bash build-v9.sh`（在 ICD 工作目录）（dylib 输出在该构建目录下）
+- 插件：`bash build-plugin19.sh`，产物需手动拷到
+  `.../UniXNU-tb365fc-work/gpu/out/NativeMaliMetal.bundle/NativeMaliMetal`
+- 打包：`mk539.sh` 谱系（`mk566.sh` 为当前恢复版）；刷机：`run-diag.sh <N>`（只刷 vendor_boot_b，先 bootctl b）；
+  看护：`cycleNNN.sh`（等 fastboot → 回 a 槽 Android → 拉 sheng 日志窗口 LBA 2613248/8192 块）。
+- 设备当前：a=Android；b=diag566（恢复版：拷贝式表面、XR 窄化全局、无 host 扩展、无 stderr 转发）。
+
+---
+
+## 7. 参考项目（仅参考，不直接移植）
+
+- **HackiOS**（oosexgang/hakios-xnu-kernel）：同栈（metal2vulkan+Turnip+自研 GPU 驱动），窗口服务器已出画面；
+  `docs/reference/metal.md` 的 CA 管线库/变体、host 表面导入、线性附件、测量参数最有价值。
+- **ios-topaz**（MakrSas）及 ios-spes/ios-sapphire/ios-sweet：同族移植（Adreno/Redmi）。
+- **hackios-shiba-lab**（Pixel 8, Mali-G715）：Mali 侧 metallib→SPIR-V 工具链，Mali CSF 驱动仍在路线图。

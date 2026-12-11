@@ -18,12 +18,14 @@
 #include <libkern/c++/OSSharedPtr.h>
 #include <libkern/c++/OSMetaClass.h>
 #include <libkern/libkern.h>
+#include <libkern/OSAtomic.h>
 #include <pexpert/pexpert.h>
 #include <kern/thread.h>
 #include <kern/task.h>
 #include <sys/vnode.h>
 #include <sys/uio.h>
 #include <sys/kauth.h>
+#include <sys/proc.h>
 #include "OriginalAcceleratorABI.h"
 #include "NativeMaliABI.h"
 
@@ -207,25 +209,58 @@ bool gpuPowerOn(volatile uint32_t *g, uint32_t l2, uint32_t shader, uint32_t til
 }
 
 struct GpuMem {
-    OSPtr<IOBufferMemoryDescriptor> desc;
+    OSPtr<IOMemoryDescriptor> desc;
     uint8_t *cpu;
     uint64_t phys;
     size_t len;
+    bool imported;   // pages belong to the calling task (host-pointer import)
+    IOOptionBits dir; // the direction an imported range was prepared with
 };
 
 bool allocGpuMem(GpuMem &m, size_t len)
 {
-    m.desc = IOBufferMemoryDescriptor::withOptions(
+    IOBufferMemoryDescriptor *buf = IOBufferMemoryDescriptor::withOptions(
         (IOOptionBits)kIOMemoryPhysicallyContiguous | (IOOptionBits)kIODirectionInOut,
         len, 0x1000);
+    m.desc = buf;
     if (!m.desc) {
         return false;
     }
     IOByteCount segLen = 0;
     m.phys = m.desc->getPhysicalSegment(0, &segLen, kIOMemoryMapperNone);
-    m.cpu = reinterpret_cast<uint8_t *>(m.desc->getBytesNoCopy());
+    m.cpu = reinterpret_cast<uint8_t *>(buf->getBytesNoCopy());
     m.len = len;
+    m.imported = false;
     return m.phys != 0 && segLen >= len && m.cpu != nullptr;
+}
+
+// A BO's pages need not be physically contiguous: the GPU's page tables map it
+// 4 KiB at a time, so real workloads (a 24 MiB render target, a tiler heap) fit
+// a fragmented physical pool that a contiguous allocation of that size cannot.
+bool allocGpuMemPages(GpuMem &m, size_t len)
+{
+    IOBufferMemoryDescriptor *buf = IOBufferMemoryDescriptor::withOptions(
+        (IOOptionBits)kIOMemoryKernelUserShared | (IOOptionBits)kIODirectionInOut,
+        len, 0x1000);
+    m.desc = buf;
+    if (!m.desc) {
+        return false;
+    }
+    m.cpu = reinterpret_cast<uint8_t *>(buf->getBytesNoCopy());
+    m.len = len;
+    m.phys = 0;
+    m.imported = false;
+    IOByteCount segLen = 0;
+    if (m.cpu == nullptr ||
+        m.desc->getPhysicalSegment(0, &segLen, kIOMemoryMapperNone) == 0 ||
+        segLen == 0) {
+        m.desc->release();
+        m.desc = nullptr;
+        m.cpu = nullptr;
+        m.len = 0;
+        return false;
+    }
+    return true;
 }
 
 inline uint32_t asReg(int as, uint32_t reg) { return 0x2400 + ((uint32_t)as << 6) + reg; }
@@ -305,80 +340,244 @@ void putCacheFlushJob(uint8_t *jd, uint32_t index, uint32_t dep1, uint32_t dep2,
 }
 
 bool submitAndWait(volatile uint32_t *g, uint64_t headVa, uint32_t shader,
-    uint32_t jscfg, uint32_t *rawOut, uint32_t *jsstOut)
+    uint32_t jscfg, uint32_t *rawOut, uint32_t *jsstOut, int slot)
 {
+    // The vendor driver's job slots are 0x80 apart, not 0x40: slot 0 (the
+    // fragment slot, what the old driver used for everything) is at 0x1840 and
+    // slot 1 (vertex/tiler/compute) at 0x18c0. JOB_INT uses bit n for slot n's
+    // completion and bit 16+n for its fault.
+    const uint32_t base = 0x1840u + (uint32_t)slot * 0x80u;
+    const uint32_t doneBit = 1u << (uint32_t)slot;
+    const uint32_t faultBit = 1u << (16u + (uint32_t)slot);
     w32(g, 0x1004, 0xffffffff);
-    w32(g, 0x1860, 0);
-    w32(g, 0x1850, shader);
-    w32(g, 0x1854, 0);
-    w32(g, 0x1840, (uint32_t)headVa);
-    w32(g, 0x1844, (uint32_t)(headVa >> 32));
-    w32(g, 0x1858, jscfg);
-    w32(g, 0x1860, 1);
+    w32(g, base + 0x20, 0);
+    w32(g, base + 0x10, shader);
+    w32(g, base + 0x14, 0);
+    w32(g, base + 0x00, (uint32_t)headVa);
+    w32(g, base + 0x04, (uint32_t)(headVa >> 32));
+    w32(g, base + 0x18, jscfg);
+    w32(g, base + 0x20, 1);
 
     uint32_t raw = 0;
     for (int i = 0; i < 400; i++) {
         raw = r32(g, 0x1000);
-        if (raw & 0x00010001u) {
+        if (raw & (doneBit | faultBit)) {
             break;
         }
         IOSleep(5);
     }
     *rawOut = raw;
-    *jsstOut = r32(g, 0x1824);
-    return (raw & 1) != 0;
+    *jsstOut = r32(g, base + 0x24);
+    return (raw & faultBit) == 0 && (raw & doneBit) != 0;
 }
 
 // Single address space over the 2 MiB L2[1] window (VA 0x200000..0x3fffff).
 // The walk tables live in their own allocation; buffers are page-granular
 // bump allocations mapped with the PROVEN Mali-LPAE block PTE.
 struct MaliAs {
-    // L0, L1, L2 and four L3 tables: four 2 MiB windows, 8 MiB of user VA.
-    static const uint32_t kWindows = 4;
+    // One scatter-gather allocation holds L0, L1, two L2 tables and one 4 KiB L3
+    // table per 2 MiB VA window: the L3 tables live in the allocation's own 4 KiB
+    // physical pages, so no large physically contiguous block (and no per-table
+    // descriptor) is needed. Two L2 tables (one per 1 GiB region) cover ~2 GiB:
+    // a single 512-entry L2 tops out at 1 GiB, and several processes' 32 MiB
+    // extended-range display surfaces exhausted 1 GiB (diag607: used 253892 of
+    // 253952 pages, backboardd's own surface then failed to allocate and the
+    // panel stayed black).
+    static const uint32_t kWindows = 1023;          // 1023 * 2 MiB ≈ 2 GiB - 2 MiB
     static const uint32_t kWindowBytes = 0x200000;
+    static const uint32_t kPages = kWindows * 512;
+    static const size_t kL3Base = 0x4000;           // L0@0, L1@0x1000, L2a@0x2000, L2b@0x3000, L3@0x4000
     GpuMem tab;
+    volatile uint32_t *gpu = nullptr;
     uint32_t usedPages;
+    uint32_t bits[kPages / 32];
     uint64_t baseVa;
 
-    bool init(uint64_t va)
+    // Translations are cached by the MMU TLB; every PTE edit must invalidate
+    // them or a VA reused for a new buffer keeps its old translation (the GPU
+    // then fetches whatever the previous owner left). kbase/panfrost lock the
+    // whole range, then FLUSH_MEM, after each mapping.
+    void flushTlb()
     {
-        if (!allocGpuMem(tab, 0x4000 + kWindows * 0x1000)) {
+        if (!gpu) {
+            return;
+        }
+        w32(gpu, asReg(0, 0x10), 63);
+        w32(gpu, asReg(0, 0x14), 0);
+        for (int i = 0; i < 200; i++) {
+            if (!(r32(gpu, asReg(0, 0x28)) & 1)) {
+                break;
+            }
+            IOSleep(1);
+        }
+        w32(gpu, asReg(0, 0x18), 2);   // LOCK
+        for (int i = 0; i < 200; i++) {
+            if (!(r32(gpu, asReg(0, 0x28)) & 1)) {
+                break;
+            }
+            IOSleep(1);
+        }
+        w32(gpu, asReg(0, 0x18), 5);   // FLUSH_MEM
+        for (int i = 0; i < 200; i++) {
+            if (!(r32(gpu, asReg(0, 0x28)) & 1)) {
+                break;
+            }
+            IOSleep(1);
+        }
+    }
+
+    uint64_t tabPhys(size_t off)
+    {
+        IOByteCount segLen = 0;
+        return tab.desc->getPhysicalSegment(off, &segLen, kIOMemoryMapperNone);
+    }
+
+    uint64_t *l3Table(uint32_t w)
+    {
+        return reinterpret_cast<uint64_t *>(tab.cpu + kL3Base +
+                                            (size_t)w * 0x1000);
+    }
+
+    bool bitTest(uint32_t p) const { return (bits[p >> 5] >> (p & 31)) & 1; }
+    void bitSet(uint32_t p) { bits[p >> 5] |= 1u << (p & 31); }
+    bool bitClear(uint32_t p)
+    {
+        uint32_t m = 1u << (p & 31);
+        bool was = (bits[p >> 5] & m) != 0;
+        bits[p >> 5] &= ~m;
+        return was;
+    }
+
+    bool init(uint64_t va, volatile uint32_t *g)
+    {
+        gpu = g;
+        if (!allocGpuMemPages(tab, kL3Base + (size_t)kWindows * 0x1000)) {
             return false;
         }
         baseVa = va;
         usedPages = 0;
+        memset(bits, 0, sizeof(bits));
         uint64_t *l0 = reinterpret_cast<uint64_t *>(tab.cpu + 0x0000);
         uint64_t *l1 = reinterpret_cast<uint64_t *>(tab.cpu + 0x1000);
-        uint64_t *l2t = reinterpret_cast<uint64_t *>(tab.cpu + 0x2000);
-        uint32_t l2i = (uint32_t)((va >> 21) & 0x1ff);
-        l0[0] = (tab.phys + 0x1000) | 0x3;
-        l1[(va >> 30) & 0x1ff] = (tab.phys + 0x2000) | 0x3;
-        for (uint32_t w = 0; w < kWindows; w++) {
-            l2t[l2i + w] = (tab.phys + 0x4000 + w * 0x1000) | 0x3;
+        uint64_t *l2a = reinterpret_cast<uint64_t *>(tab.cpu + 0x2000);
+        uint64_t *l2b = reinterpret_cast<uint64_t *>(tab.cpu + 0x3000);
+        const uint64_t l0phys = tabPhys(0x0000);
+        const uint64_t l1phys = tabPhys(0x1000);
+        const uint64_t l2aphys = tabPhys(0x2000);
+        const uint64_t l2bphys = tabPhys(0x3000);
+        if (!l0phys || !l1phys || !l2aphys || !l2bphys) {
+            return false;
         }
+        // The walk: L0[0] -> L1; the base's 1 GiB region (L1 index) -> L2a, the
+        // next 1 GiB region -> L2b. kVaBase = 0x200000, so the first window sits
+        // at L2a[1]; windows 0..510 fill L2a[1..511] (the base 1 GiB), window 511
+        // starts the next 1 GiB region (L1+1 -> L2b[0]).
+        const uint32_t l2i = (uint32_t)((va >> 21) & 0x1ff);
+        const uint32_t l1i = (uint32_t)((va >> 30) & 0x1ff);
+        l0[0] = l1phys | 0x3;
+        l1[l1i] = l2aphys | 0x3;
+        l1[l1i + 1] = l2bphys | 0x3;
+        for (uint32_t w = 0; w < kWindows; w++) {
+            const uint64_t p = tabPhys(kL3Base + (size_t)w * 0x1000);
+            if (!p) {
+                return false;
+            }
+            // window w -> (region = (l2i+w)/512, index = (l2i+w)%512)
+            const uint32_t flat = l2i + w;
+            uint64_t *l2 = (flat < 512) ? l2a : l2b;
+            l2[flat & 0x1ff] = p | 0x3;
+        }
+        tab.desc->performOperation(kIOMemoryIncoherentIOStore, 0, tab.len);
         return true;
     }
 
     uint64_t allocVa(size_t len)
     {
         uint32_t pages = (uint32_t)((len + 0xfff) >> 12);
-        if (!pages || usedPages + pages > kWindows * 512) {
+        if (!pages || pages > kPages) {
             return 0;
         }
-        uint64_t va = baseVa + (uint64_t)usedPages * 0x1000;
-        usedPages += pages;
-        return va;
+        for (uint32_t p = 0; p + pages <= kPages;) {
+            if (bitTest(p)) {
+                p++;
+                continue;
+            }
+            uint32_t run = 0;
+            while (p + run < kPages && !bitTest(p + run)) {
+                run++;
+            }
+            if (run >= pages) {
+                for (uint32_t i = 0; i < pages; i++) {
+                    bitSet(p + i);
+                }
+                usedPages += pages;
+                return baseVa + (uint64_t)p * 0x1000;
+            }
+            p += run + 1;
+        }
+        return 0;
+    }
+
+    void freeVa(uint64_t va, uint32_t pages)
+    {
+        if (va < baseVa) {
+            return;
+        }
+        uint32_t p = (uint32_t)((va - baseVa) >> 12);
+        for (uint32_t i = 0; i < pages && p + i < kPages; i++) {
+            if (bitClear(p + i) && usedPages) {
+                usedPages--;
+            }
+        }
     }
 
     void mapRange(uint64_t va, uint64_t pa, size_t len)
     {
-        uint64_t *l3 = reinterpret_cast<uint64_t *>(
-            tab.cpu + 0x4000 + ((va - baseVa) >> 21) * 0x1000);
-        uint32_t first = (uint32_t)((va >> 12) & 0x1ff);
         uint32_t pages = (uint32_t)((len + 0xfff) >> 12);
-        for (uint32_t i = 0; i < pages; i++) {
-            l3[first + i] = (pa + (uint64_t)i * 0x1000) | 0x2c1;
+        for (uint32_t i = 0; i < pages;) {
+            const uint64_t v = va + (uint64_t)i * 0x1000;
+            const uint32_t w = (uint32_t)((v - baseVa) >> 21);
+            const uint32_t first = (uint32_t)((v >> 12) & 0x1ff);
+            uint32_t chunk = 512 - first;
+            if (chunk > pages - i) {
+                chunk = pages - i;
+            }
+            uint64_t *t = l3Table(w);
+            for (uint32_t j = 0; j < chunk; j++) {
+                t[first + j] =
+                    ((pa + (uint64_t)(i + j) * 0x1000) & ~0xfffull) | 0x2c1;
+            }
+            tab.desc->performOperation(kIOMemoryIncoherentIOStore,
+                                       kL3Base + (size_t)w * 0x1000, 0x1000);
+            i += chunk;
         }
+        flushTlb();
+    }
+
+    void mapRangePages(uint64_t va, GpuMem &m, size_t len)
+    {
+        uint32_t pages = (uint32_t)((len + 0xfff) >> 12);
+        IOByteCount segLen = 0;
+        for (uint32_t i = 0; i < pages;) {
+            const uint64_t v = va + (uint64_t)i * 0x1000;
+            const uint32_t w = (uint32_t)((v - baseVa) >> 21);
+            const uint32_t first = (uint32_t)((v >> 12) & 0x1ff);
+            uint32_t chunk = 512 - first;
+            if (chunk > pages - i) {
+                chunk = pages - i;
+            }
+            uint64_t *t = l3Table(w);
+            for (uint32_t j = 0; j < chunk; j++) {
+                const uint64_t pa =
+                    m.desc->getPhysicalSegment((uint64_t)(i + j) * 0x1000,
+                                               &segLen, kIOMemoryMapperNone);
+                t[first + j] = (pa & ~0xfffull) | 0x2c1;
+            }
+            tab.desc->performOperation(kIOMemoryIncoherentIOStore,
+                                       kL3Base + (size_t)w * 0x1000, 0x1000);
+            i += chunk;
+        }
+        flushTlb();
     }
 };
 
@@ -390,6 +589,7 @@ struct MaliBo {
     uint64_t va;
     uint32_t pages;
     bool used;
+    void *owner;
 };
 
 struct MaliDevice {
@@ -400,6 +600,36 @@ struct MaliDevice {
     MaliAs as;
     MaliBo bo[kMaxBo];
     uint32_t fence = 0;
+
+    bool asReady = false;
+
+    volatile UInt32 asState = 0;   // 0 none, 1 initializing, 2 ready
+
+    // The address space's walk tables are allocated on the first GPU operation
+    // instead of at service start: the late boot probe runs in a context where
+    // IOKit allocations deadlock (the port's notes call this out), and a
+    // ~1 GiB window needs a 2 MiB table allocation.
+    bool ensureAs()
+    {
+        if (asState == 2) {
+            return true;
+        }
+        if (!OSCompareAndSwap(0, 1, &asState)) {
+            for (int i = 0; i < 4000 && asState != 2; i++) {
+                IOSleep(1);
+            }
+            return asState == 2;
+        }
+        if (!as.init(kVaBase, gpu)) {
+            asState = 0;
+            kprintf("d2as init fail\n");
+            return false;
+        }
+        as.tab.desc->performOperation(kIOMemoryIncoherentIOStore, 0, as.tab.len);
+        mmuProgram(gpu, 0, as.tabPhys(0) | 0x7, 0, 0x008d0888u);
+        asState = 2;
+        return true;
+    }
 
     bool init(volatile uint32_t *g)
     {
@@ -413,34 +643,100 @@ struct MaliDevice {
         if (!gpuSoftReset(g) || !gpuPowerOn(g, l2, shader, tiler)) {
             return false;
         }
-        if (!as.init(kVaBase)) {
-            return false;
-        }
-        as.tab.desc->performOperation(kIOMemoryIncoherentIOStore, 0, as.tab.len);
-        mmuProgram(g, 0, as.tab.phys | 0x7, 0, 0x008d0888u);
+        asState = 0;
         return true;
     }
 
-    int boAlloc(size_t bytes)
+    int boAlloc(size_t bytes, void *owner = nullptr)
     {
         for (int i = 0; i < kMaxBo; i++) {
             if (bo[i].used) {
                 continue;
             }
-            if (!allocGpuMem(bo[i].mem, bytes)) {
+            if (!ensureAs()) {
                 return -1;
+            }
+            if (!allocGpuMemPages(bo[i].mem, bytes)) {
+                kprintf("d2bo phys fail bytes=%u\n", (unsigned)bytes);
+                return -1;
+            }
+            // kbase hands userspace zeroed memory, and panvk relies on it: a
+            // job header's exception-status word and the tiler heap's tiling
+            // field are only written when the GPU runs, so the allocation must
+            // not carry a previous owner's words.
+            if (bo[i].mem.cpu) {
+                bzero(bo[i].mem.cpu, bytes);
             }
             const uint64_t va = as.allocVa(bytes);
             if (!va) {
                 bo[i].mem.desc->release();
                 bo[i].mem = GpuMem{};
+                kprintf("d2bo va fail bytes=%u used=%u\n", (unsigned)bytes,
+                    as.usedPages);
                 return -1;
             }
-            as.mapRange(va, bo[i].mem.phys, bytes);
+            {
+                static unsigned d2boOk;
+                if (d2boOk < 8) {
+                    kprintf("d2bo ok bytes=%u va=%llx used=%u\n",
+                        (unsigned)bytes, (unsigned long long)va, as.usedPages);
+                    d2boOk++;
+                }
+            }
+            as.mapRangePages(va, bo[i].mem, bytes);
             as.tab.desc->performOperation(kIOMemoryIncoherentIOStore, 0, as.tab.len);
             bo[i].pages = (uint32_t)((bytes + 0xfff) >> 12);
             bo[i].va = va;
             bo[i].used = true;
+            bo[i].owner = owner;
+            return i;
+        }
+        return -1;
+    }
+
+    // A BO whose pages are the caller's already (a Metal no-copy IOSurface import):
+// prepare pins them for the client's lifetime and the page tables map them so
+// the GPU renders into the very memory the client and its peers see.
+    int boImportHost(size_t bytes, IOMemoryDescriptor *desc, void *owner = nullptr)
+    {
+        return boImportHost(bytes, desc, kIODirectionInOut, owner);
+    }
+
+    int boImportHost(size_t bytes, IOMemoryDescriptor *desc, IOOptionBits dir,
+                     void *owner = nullptr)
+    {
+        for (int i = 0; i < kMaxBo; i++) {
+            if (bo[i].used) {
+                continue;
+            }
+            if (!ensureAs()) {
+                return -1;
+            }
+            bo[i].mem.desc = desc;
+            bo[i].mem.cpu = nullptr;
+            bo[i].mem.phys = 0;
+            bo[i].mem.len = bytes;
+            bo[i].mem.imported = true;
+            bo[i].mem.dir = dir;
+            IOByteCount segLen = 0;
+            if (!desc || desc->getPhysicalSegment(0, &segLen,
+                                                  kIOMemoryMapperNone) == 0 ||
+                segLen == 0) {
+                bo[i].mem = GpuMem{};
+                return -1;
+            }
+            const uint64_t va = as.allocVa(bytes);
+            if (!va) {
+                bo[i].mem = GpuMem{};
+                kprintf("d2ih va fail bytes=%u\n", (unsigned)bytes);
+                return -1;
+            }
+            as.mapRangePages(va, bo[i].mem, bytes);
+            as.tab.desc->performOperation(kIOMemoryIncoherentIOStore, 0, as.tab.len);
+            bo[i].pages = (uint32_t)((bytes + 0xfff) >> 12);
+            bo[i].va = va;
+            bo[i].used = true;
+            bo[i].owner = owner;
             return i;
         }
         return -1;
@@ -455,7 +751,7 @@ struct MaliDevice {
             va + bo[h].mem.len > as.baseVa + MaliAs::kWindows * MaliAs::kWindowBytes) {
             return false;
         }
-        as.mapRange(va, bo[h].mem.phys, bo[h].mem.len);
+        as.mapRangePages(va, bo[h].mem, bo[h].mem.len);
         bo[h].va = va;
         return true;
     }
@@ -465,10 +761,31 @@ struct MaliDevice {
         if (h < 0 || h >= kMaxBo || !bo[h].used) {
             return;
         }
-        // The descriptor stays retained by the allocator; the slot is simply
-        // no longer addressable from the device API.
+        if (bo[h].mem.desc) {
+            if (bo[h].mem.imported) {
+                bo[h].mem.desc->complete(bo[h].mem.dir);
+            }
+            bo[h].mem.desc->release();
+        }
+        as.freeVa(bo[h].va, bo[h].pages);
+        bo[h].mem = GpuMem{};
         bo[h].va = 0;
+        bo[h].pages = 0;
+        bo[h].owner = nullptr;
         bo[h].used = false;
+    }
+
+    // A user client that exits without freeing its BOs (the Metal plug-in and
+    // the ICD both open, use and drop their connection on process exit) must
+    // return its addresses, otherwise backboardd's relaunch loop fills the
+    // shared BO table and VA space.
+    void releaseClient(void *owner)
+    {
+        for (int i = 0; i < kMaxBo; i++) {
+            if (bo[i].used && bo[i].owner == owner) {
+                boFree(i);
+            }
+        }
     }
 
     uint8_t *boCpu(int h)
@@ -483,7 +800,9 @@ struct MaliDevice {
 
     void storeAll()
     {
-        as.tab.desc->performOperation(kIOMemoryIncoherentIOStore, 0, as.tab.len);
+        // Page-table updates are stored when the L3 entry is written (the
+        // tables are ~1 GiB of VA now, so a whole-table store per submit would
+        // dominate small frames).
         for (int i = 0; i < kMaxBo; i++) {
             if (bo[i].used) {
                 bo[i].mem.desc->performOperation(kIOMemoryIncoherentIOStore, 0,
@@ -502,10 +821,96 @@ struct MaliDevice {
         }
     }
 
-    bool submit(uint64_t headVa, uint32_t *raw, uint32_t *jsst)
+    uint8_t *cpuForVa(uint64_t va)
     {
+        for (int i = 0; i < kMaxBo; i++) {
+            MaliBo &b = bo[i];
+            if (!b.used || !b.mem.cpu || va < b.va || va >= b.va + b.mem.len) {
+                continue;
+            }
+            return static_cast<uint8_t *>(b.mem.cpu) + (va - b.va);
+        }
+        return nullptr;
+    }
+
+    size_t cpuForVaRemain(uint64_t va)
+    {
+        for (int i = 0; i < kMaxBo; i++) {
+            MaliBo &b = bo[i];
+            if (!b.used || !b.mem.cpu || va < b.va || va >= b.va + b.mem.len) {
+                continue;
+            }
+            return (size_t)(b.va + b.mem.len - va);
+        }
+        return 0;
+    }
+
+    int jobType(uint64_t va)
+    {
+        uint8_t *p = cpuForVa(va);
+        if (!p) {
+            return -1;
+        }
+        return (int)((*reinterpret_cast<uint32_t *>(p + 16) >> 1) & 0x7f);
+    }
+
+    // Word 0 of a job header is the exception status: the hardware leaves 1
+    // there when the job completes. Chains link through the Next word (word 6).
+    uint32_t chainStatus(uint64_t va)
+    {
+        uint32_t status = 0;
+        for (int i = 0; i < 64 && va; i++) {
+            uint8_t *p = cpuForVa(va);
+            if (!p) {
+                return status;
+            }
+            status = *reinterpret_cast<uint32_t *>(p);
+            va = *reinterpret_cast<uint64_t *>(p + 0x18);
+        }
+        return status;
+    }
+
+    bool submit(uint64_t headVa, uint32_t reqFlags, uint32_t *raw,
+                uint32_t *jsst)
+    {
+        if (!ensureAs()) {
+            *raw = 0xffffffffu;
+            *jsst = 0;
+            return false;
+        }
         storeAll();
-        const bool done = submitAndWait(gpu, headVa, shader, 0x00083700u, raw, jsst);
+        // The slot is chosen by the submission's own FS requirement, exactly as
+        // kbase does: fragment chains belong to slot 0 (0x1840), vertex, tiler
+        // and compute chains to slot 1 (0x18c0). A chain on the wrong slot is
+        // rejected by the hardware (TILE_RANGE_FAULT), so this must not depend
+        // on reading the chain's first job.
+        const int slot = (reqFlags & 1u) ? 0 : 1;
+        int type = jobType(headVa);
+        if (type < 0) {
+            static unsigned d2jtMiss;
+            if (d2jtMiss < 8) {
+                d2jtMiss++;
+                kprintf("d2jt miss va=%llx req=%x\n",
+                        (unsigned long long)headVa, reqFlags);
+            }
+            type = slot == 0 ? 9 : 4;
+        }
+        // The vendor driver programs each job's slot CONFIG with the chain's
+        // first job type in bits 11:8 over a 0x5000 base (e.g. 0x5300 for a
+        // cache-flush-first fragment chain, 0x5B00 for a vertex chain that
+        // starts with a malloc-vertex job). A chain run under the wrong type
+        // is executed as that kind of job: compute under the old 0x3700 (type
+        // 7, tiler) was reported as TILE_RANGE_FAULT.
+        const uint32_t jscfg = 0x85000u | (((uint32_t)type & 0xfu) << 8);
+        const bool done = submitAndWait(gpu, headVa, shader, jscfg, raw, jsst,
+                                        slot);
+        static unsigned d2rLogged;
+        if (type != 9 && d2rLogged < 24) {
+            d2rLogged++;
+            kprintf("d2r slot=%d ty=%d cfg=%x raw=%x st1=%x ch=%x\n",
+                    slot, type, jscfg, *raw, r32(gpu, 0x18e4),
+                    chainStatus(headVa));
+        }
         flushAll();
         fence++;
         return done;
@@ -520,15 +925,40 @@ struct MaliCore {
 };
 static MaliCore *gMaliCore;
 
+// Every client (SpringBoard, backboardd, the poster extensions) shares this
+// core's BO table, VA bitmap and the GPU's job slots. The user-client calls run
+// on the callers' threads, so allocations, mappings and submissions must not
+// interleave: two submits programming one slot at once, or two allocations
+// taking the same free BO slot, corrupt the chain the GPU is fetching (seen as
+// TILE_RANGE / INSTR_INVALID_ENC faults). The lock is an atomic word rather
+// than an IOLock because the core can be brought up from the late boot probe,
+// where IOKit allocations deadlock.
+static volatile UInt32 gMaliCoreBusy;
+
+static inline void maliCoreLock()
+{
+    while (!OSCompareAndSwap(0, 1, &gMaliCoreBusy)) {
+        IOSleep(1);
+    }
+}
+
+static inline void maliCoreUnlock()
+{
+    OSCompareAndSwap(1, 0, &gMaliCoreBusy);
+}
+
+// The core's storage, in BSS: with a larger BO table MaliCore outgrows kalloc's
+// zones (a refused core stops the display late probe before it execs the
+// payload's init, and IOMalloc deadlocks in this context). A file-scope byte
+// array needs no C++ guard variable and is zero-initialised by the loader.
+alignas(16) static uint8_t gMaliCoreStorage[sizeof(MaliCore)];
+
 static MaliCore *maliCoreGet()
 {
     if (gMaliCore) {
         return gMaliCore;
     }
-    MaliCore *core = new MaliCore;
-    if (!core) {
-        return nullptr;
-    }
+    MaliCore *core = reinterpret_cast<MaliCore *>(gMaliCoreStorage);
     core->up = false;
     if (mapWindow(0x13000000, 0x4000, core->gpuWin)) {
         core->up = core->dev.init(core->gpuWin.base);
@@ -550,6 +980,11 @@ void gpuJobProbe(volatile uint32_t *g)
         return;
     }
 
+    // Bring-up diagnostics end here: the address space's page tables are
+    // allocated on the first client operation, and this probe thread must not
+    // touch IOKit allocations (they deadlock here).
+    return;
+
     MaliDevice dev;
     if (!dev.init(g)) {
         kprintf("d2m5 mp dev init fail\n");
@@ -570,7 +1005,7 @@ void gpuJobProbe(volatile uint32_t *g)
         r32(g, 0x160), r32(g, 0x140), r32(g, 0x150));
     kprintf("d2f0 mp dev bo=%d/%d a=%x b=%x tab=%08x\n",
         boA, boB, (uint32_t)dev.boGpu(boA), (uint32_t)dev.boGpu(boB),
-        (uint32_t)dev.as.tab.phys);
+        (uint32_t)dev.as.tabPhys(0));
     const unsigned kJobs = 16;
 
     kprintf("d2a0 mp matrix start\n");
@@ -599,7 +1034,7 @@ void gpuJobProbe(volatile uint32_t *g)
         kprintf("d2a6 e=%u begin wt=%u\n", e + 1, wtype);
 
         uint32_t raw = 0, jsst = 0;
-        bool done = dev.submit(chainVa, &raw, &jsst);
+        bool done = dev.submit(chainVa, 0, &raw, &jsst);
         for (unsigned i = 0; i < kJobs; i++) {
             const uint8_t *page = (i < 7) ? bufA + (size_t)(i + 1) * 0x1000
                                           : bufB + (size_t)(i - 7) * 0x1000;
@@ -836,6 +1271,8 @@ public:
         IOExternalMethodArguments *arguments);
     static IOReturn sBoAlloc(OSObject *target, void *reference,
         IOExternalMethodArguments *arguments);
+    static IOReturn sBoImport(OSObject *target, void *reference,
+        IOExternalMethodArguments *arguments);
     static IOReturn sBoMap(OSObject *target, void *reference,
         IOExternalMethodArguments *arguments);
     static IOReturn sBoFree(OSObject *target, void *reference,
@@ -953,6 +1390,11 @@ bool NativeMaliUserClient::start(IOService *provider)
 
 IOReturn NativeMaliUserClient::clientClose()
 {
+    if (core) {
+        maliCoreLock();
+        core->dev.releaseClient(this);
+        maliCoreUnlock();
+    }
     core = nullptr;
     if (task) {
         task_deallocate(task);
@@ -989,7 +1431,12 @@ IOReturn NativeMaliUserClient::clientMemoryForType(UInt32 type,
     if (h < 0 || h >= MaliDevice::kMaxBo || !core->dev.bo[h].used) {
         return kIOReturnBadArgument;
     }
-    IOBufferMemoryDescriptor *desc = core->dev.bo[h].mem.desc;
+    // A host import's pages are already mapped in the client's task; there is
+    // no kernel buffer to hand out.
+    if (core->dev.bo[h].mem.imported) {
+        return kIOReturnNotReady;
+    }
+    IOMemoryDescriptor *desc = core->dev.bo[h].mem.desc;
     if (!desc) {
         return kIOReturnNotReady;
     }
@@ -1030,8 +1477,11 @@ IOReturn NativeMaliUserClient::sBoAlloc(OSObject *target, void *,
         in->bytes > (256ULL << 20)) {
         return kIOReturnBadArgument;
     }
-    const int handle = client->core->dev.boAlloc(static_cast<size_t>(in->bytes));
+    maliCoreLock();
+    const int handle = client->core->dev.boAlloc(static_cast<size_t>(in->bytes),
+        client);
     if (handle < 0) {
+        maliCoreUnlock();
         return kIOReturnNoMemory;
     }
     const MaliBo &bo = client->core->dev.bo[handle];
@@ -1039,6 +1489,7 @@ IOReturn NativeMaliUserClient::sBoAlloc(OSObject *target, void *,
     out->va = bo.va;
     out->mmap_offset = bo.va;
     out->size = bo.mem.len;
+    maliCoreUnlock();
     return kIOReturnSuccess;
 }
 
@@ -1057,9 +1508,12 @@ IOReturn NativeMaliUserClient::sBoMap(OSObject *target, void *,
             (uint64_t)MaliAs::kWindows * MaliAs::kWindowBytes) {
         return kIOReturnBadArgument;
     }
+    maliCoreLock();
     if (!client->core->dev.boMap(static_cast<int>(in->handle - 1), in->iova)) {
+        maliCoreUnlock();
         return kIOReturnBadArgument;
     }
+    maliCoreUnlock();
     return kIOReturnSuccess;
 }
 
@@ -1072,7 +1526,77 @@ IOReturn NativeMaliUserClient::sBoFree(OSObject *target, void *,
     if (!client || !client->core || !in || !in->handle) {
         return kIOReturnBadArgument;
     }
+    maliCoreLock();
     client->core->dev.boFree(static_cast<int>(in->handle - 1));
+    maliCoreUnlock();
+    return kIOReturnSuccess;
+}
+
+IOReturn NativeMaliUserClient::sBoImport(OSObject *target, void *,
+    IOExternalMethodArguments *arguments)
+{
+    NativeMaliUserClient *client = maliClientOf(target);
+    const MaliAbiBoImportRequest *in =
+        reinterpret_cast<const MaliAbiBoImportRequest *>(arguments->structureInput);
+    MaliAbiHandle *out =
+        reinterpret_cast<MaliAbiHandle *>(arguments->structureOutput);
+    if (!client || !client->core || !client->core->up) {
+        return kIOReturnNotReady;
+    }
+    if (!in || !out || !in->addr || !in->bytes || !client->task ||
+        (in->addr & 0xfff) || (in->bytes & 0xfff) ||
+        in->bytes > (256ULL << 20)) {
+        return kIOReturnBadArgument;
+    }
+    IOMemoryDescriptor *desc = IOMemoryDescriptor::withAddressRange(
+        (mach_vm_address_t)in->addr, (mach_vm_size_t)in->bytes,
+        kIODirectionInOut, client->task);
+    if (!desc) {
+        kprintf("d2ih desc fail addr=%llx bytes=%llu\n",
+                (unsigned long long)in->addr, (unsigned long long)in->bytes);
+        return kIOReturnNoMemory;
+    }
+    // Read-only host buffers (blit sources, constant data) cannot be prepared
+// for writing; accept the direction the pages actually support.
+    IOOptionBits dir = kIODirectionInOut;
+    if (desc->prepare(dir) != kIOReturnSuccess) {
+        dir = kIODirectionIn;
+        if (desc->prepare(dir) != kIOReturnSuccess) {
+            dir = kIODirectionOut;
+            if (desc->prepare(dir) != kIOReturnSuccess) {
+                desc->release();
+                kprintf("d2ih prep fail addr=%llx bytes=%llu\n",
+                        (unsigned long long)in->addr,
+                        (unsigned long long)in->bytes);
+                return kIOReturnNoMemory;
+            }
+        }
+    }
+    maliCoreLock();
+    const int h = client->core->dev.boImportHost((size_t)in->bytes, desc, dir,
+                                                 client);
+    if (h < 0) {
+        maliCoreUnlock();
+        desc->complete(dir);
+        desc->release();
+        return kIOReturnNoMemory;
+    }
+    const MaliBo &bo = client->core->dev.bo[h];
+    out->handle = static_cast<uint64_t>(h + 1);
+    out->va = bo.va;
+    out->mmap_offset = bo.va;
+    out->size = bo.mem.len;
+    maliCoreUnlock();
+    {
+        static unsigned d2ihOk;
+        if (d2ihOk < 8) {
+            d2ihOk++;
+            kprintf("d2ih ok addr=%llx bytes=%llu va=%llx\n",
+                    (unsigned long long)in->addr,
+                    (unsigned long long)in->bytes,
+                    (unsigned long long)bo.va);
+        }
+    }
     return kIOReturnSuccess;
 }
 
@@ -1095,7 +1619,116 @@ IOReturn NativeMaliUserClient::sSubmit(OSObject *target, void *,
         return kIOReturnBadArgument;
     }
     uint32_t raw = 0, jsst = 0;
-    const bool done = client->core->dev.submit(in->head_va, &raw, &jsst);
+    maliCoreLock();
+    const bool done = client->core->dev.submit(in->head_va, in->flags, &raw,
+                                               &jsst);
+    maliCoreUnlock();
+    {
+        static unsigned d2subOk, d2subFail;
+        if (!done) {
+            if (d2subFail < 12) {
+                volatile uint32_t *g = client->core->gpuWin.base;
+                kprintf("d2sub fail pid=%d raw=%x jsst=%x st0=%x st1=%x ch=%x\n",
+                        proc_pid(current_proc()), raw, jsst, r32(g, 0x1864),
+                        r32(g, 0x18e4),
+                        client->core->dev.chainStatus(in->head_va));
+                kprintf("d2mmu st=%x fa=%x%08x asst=%x\n",
+                        r32(g, 0x241c), r32(g, 0x2424), r32(g, 0x2420),
+                        r32(g, 0x2428));
+                kprintf("d2gf st=%x fa=%x%08x int=%x gst=%x\n",
+                        r32(g, 0x3c), r32(g, 0x44), r32(g, 0x40),
+                        r32(g, 0x20), r32(g, 0x34));
+                static bool dumped;
+                if (!dumped) {
+                    dumped = true;
+                    kprintf("d2js %08x %08x %08x %08x %08x %08x %08x %08x\n",
+                            r32(g, 0x1800), r32(g, 0x1804), r32(g, 0x1808),
+                            r32(g, 0x180c), r32(g, 0x1810), r32(g, 0x1814),
+                            r32(g, 0x1818), r32(g, 0x181c));
+                    kprintf("d2js2 %08x %08x %08x %08x %08x %08x %08x %08x\n",
+                            r32(g, 0x1820), r32(g, 0x1824), r32(g, 0x1828),
+                            r32(g, 0x182c), r32(g, 0x1830), r32(g, 0x1834),
+                            r32(g, 0x1838), r32(g, 0x183c));
+                    kprintf("d2js3 %08x %08x %08x %08x %08x %08x %08x %08x\n",
+                            r32(g, 0x1840), r32(g, 0x1844), r32(g, 0x1848),
+                            r32(g, 0x184c), r32(g, 0x1850), r32(g, 0x1854),
+                            r32(g, 0x1858), r32(g, 0x185c));
+                    kprintf("d2js4 %08x %08x %08x %08x %08x %08x %08x %08x\n",
+                            r32(g, 0x1860), r32(g, 0x1864), r32(g, 0x1868),
+                            r32(g, 0x186c), r32(g, 0x1870), r32(g, 0x1874),
+                            r32(g, 0x1878), r32(g, 0x187c));
+                    kprintf("d2js5 %08x %08x %08x %08x %08x %08x %08x %08x\n",
+                            r32(g, 0x1880), r32(g, 0x1884), r32(g, 0x1888),
+                            r32(g, 0x188c), r32(g, 0x1890), r32(g, 0x1894),
+                            r32(g, 0x1898), r32(g, 0x189c));
+                    kprintf("d2js6 %08x %08x %08x %08x %08x %08x %08x %08x\n",
+                            r32(g, 0x18a0), r32(g, 0x18a4), r32(g, 0x18a8),
+                            r32(g, 0x18ac), r32(g, 0x18b0), r32(g, 0x18b4),
+                            r32(g, 0x18b8), r32(g, 0x18bc));
+                    kprintf("d2js7 %08x %08x %08x %08x %08x %08x %08x %08x\n",
+                            r32(g, 0x18c0), r32(g, 0x18c4), r32(g, 0x18c8),
+                            r32(g, 0x18cc), r32(g, 0x18d0), r32(g, 0x18d4),
+                            r32(g, 0x18d8), r32(g, 0x18dc));
+                    kprintf("d2js8 %08x %08x %08x %08x %08x %08x %08x %08x\n",
+                            r32(g, 0x18e0), r32(g, 0x18e4), r32(g, 0x18e8),
+                            r32(g, 0x18ec), r32(g, 0x18f0), r32(g, 0x18f4),
+                            r32(g, 0x18f8), r32(g, 0x18fc));
+                    kprintf("d2int raw=%x mask=%x stat=%x\n",
+                            r32(g, 0x1000), r32(g, 0x1008), r32(g, 0x100c));
+                }
+                // The faulting address and the chain that used it: each job's header, its
+                // first 0x100 bytes of payload, and the payload words that equal the fault.
+                static bool chainDumped;
+                if (!chainDumped) {
+                    chainDumped = true;
+                    const uint64_t fault = ((uint64_t)r32(g, 0x2424) << 32) |
+                                           (uint64_t)r32(g, 0x2420);
+                    kprintf("d2cfault pid=%d %llx head=%llx\n",
+                            proc_pid(current_proc()), (unsigned long long)fault,
+                            (unsigned long long)in->head_va);
+                    uint64_t va = in->head_va;
+                    for (int j = 0; j < 4 && va; j++) {
+                        uint8_t *p = client->core->dev.cpuForVa(va);
+                        if (!p) {
+                            kprintf("d2cj %d va=%llx not mapped\n", j,
+                                    (unsigned long long)va);
+                            break;
+                        }
+                        const uint32_t w4 = *reinterpret_cast<uint32_t *>(p + 16);
+                        const int ty = (int)((w4 >> 1) & 0x7f);
+                        const uint64_t next =
+                            *reinterpret_cast<uint64_t *>(p + 0x18);
+                        kprintf("d2cj %d va=%llx ty=%d st=%x next=%llx\n", j,
+                                (unsigned long long)va, ty,
+                                *reinterpret_cast<uint32_t *>(p),
+                                (unsigned long long)next);
+                        const size_t remain =
+                            client->core->dev.cpuForVaRemain(va);
+                        const int limit = (int)((ty == 11 ? 0x180u : 0x100u) < remain
+                                                    ? (ty == 11 ? 0x180u : 0x100u)
+                                                    : remain);
+                        for (int off = 0; off + 16 <= limit; off += 16) {
+                            const uint32_t *w =
+                                reinterpret_cast<const uint32_t *>(p + off);
+                            kprintf("d2cp %d %03x %08x %08x %08x %08x\n", j,
+                                    off, w[0], w[1], w[2], w[3]);
+                            for (int k = 0; k < 16; k += 8) {
+                                const uint64_t v =
+                                    *reinterpret_cast<const uint64_t *>(p + off + k);
+                                if (fault && v == fault)
+                                    kprintf("d2cfa %d off=%x\n", j, off + k);
+                            }
+                        }
+                        va = next;
+                    }
+                }
+                d2subFail++;
+            }
+        } else if (d2subOk < 4) {
+            kprintf("d2sub ok raw=%x jsst=%x\n", raw, jsst);
+            d2subOk++;
+        }
+    }
     out->fence = client->core->dev.fence;
     out->raw = raw;
     out->jsst = jsst;
@@ -1114,12 +1747,19 @@ IOReturn NativeMaliUserClient::sWaitFence(OSObject *target, void *,
         return kIOReturnNotReady;
     }
     uint32_t wait = in->timeout_ms ? in->timeout_ms : 1000;
-    while (in->fence > client->core->dev.fence && wait) {
+    for (;;) {
+        maliCoreLock();
+        const uint32_t fence = client->core->dev.fence;
+        maliCoreUnlock();
+        if (in->fence <= fence) {
+            return kIOReturnSuccess;
+        }
+        if (!wait) {
+            return kIOReturnTimeout;
+        }
         IOSleep(1);
         wait--;
     }
-    return (in->fence <= client->core->dev.fence) ? kIOReturnSuccess
-                                                     : kIOReturnTimeout;
 }
 
 // Panfrost GET_PARAM values. The feature registers follow the mainline
@@ -1172,10 +1812,18 @@ IOReturn NativeMaliUserClient::sQueryParam(OSObject *target, void *,
         case kMaliParamSystemTimestampFrequency: value = 0; break;
         case kMaliParamAllowedJmCtxPriorities: value = 0x7; break;
         case kMaliParamSelectedCoherency: value = 31; break;
-        default: return kIOReturnBadArgument;
+        default:
+            kprintf("d2qp id=%u unsupported\n", (unsigned)in->param);
+            return kIOReturnBadArgument;
         }
     }
     out->value = value;
+    static unsigned d2QpLogged;
+    if (d2QpLogged < 48) {
+        d2QpLogged++;
+        kprintf("d2qp id=%u v=%llx\n", (unsigned)in->param,
+            (unsigned long long)value);
+    }
     return kIOReturnSuccess;
 }
 
@@ -1255,13 +1903,14 @@ IOReturn NativeMaliUserClient::sGop(OSObject *target, void *,
 }
 
 static const IOExternalMethodDispatch kMaliMethods[] = {
-    { NativeMaliUserClient::sQuery, 0, sizeof(MaliAbiParams), 0, sizeof(MaliAbiParams) },
+    { NativeMaliUserClient::sQuery, 0, 0, 0, sizeof(MaliAbiParams) },
     { NativeMaliUserClient::sBoAlloc, 0, sizeof(MaliAbiBoAllocRequest), 0, sizeof(MaliAbiHandle) },
     { NativeMaliUserClient::sBoMap, 0, sizeof(MaliAbiBoMapRequest), 0, 0 },
     { NativeMaliUserClient::sBoFree, 0, sizeof(MaliAbiHandle), 0, 0 },
     { NativeMaliUserClient::sSubmit, 0, sizeof(MaliAbiSubmitRequest), 0, sizeof(MaliAbiSubmitReply) },
     { NativeMaliUserClient::sWaitFence, 0, sizeof(MaliAbiWaitRequest), 0, 0 },
     { NativeMaliUserClient::sQueryParam, 0, sizeof(MaliAbiQueryParamRequest), 0, sizeof(MaliAbiQueryParamReply) },
+    { NativeMaliUserClient::sBoImport, 0, sizeof(MaliAbiBoImportRequest), 0, sizeof(MaliAbiHandle) },
 };
 
 IOReturn NativeMaliUserClient::externalMethod(uint32_t selector,
@@ -1292,7 +1941,7 @@ IOReturn NativeMaliUserClient::externalMethod(uint32_t selector,
         d2Rc = IOUserClient::externalMethod(selector, arguments,
             const_cast<IOExternalMethodDispatch *>(&kMaliExtra[selector - 13]),
             this, nullptr);
-    } else if (selector < kMaliAbiMethodQuery || selector > kMaliAbiMethodQueryParam) {
+    } else if (selector < kMaliAbiMethodQuery || selector > kMaliAbiMethodBoImport) {
         d2Rc = kIOReturnUnsupported;
     } else {
         d2Rc = IOUserClient::externalMethod(selector, arguments,
@@ -1420,6 +2069,8 @@ extern "C" void native_mali_service_start(void)
             "/System/Library/Extensions/NativeMaliMetal.bundle/NativeMaliMetal",
             "/System/Library/Extensions/NativeMaliMetal.bundle/libvulkan_panfrost.dylib",
             "/private/var/ngpu/addons/NativeMaliMetal.bundle/libvulkan_panfrost.dylib",
+            "/System/Library/Extensions/NativeMaliMetal.bundle/libvulkan_panfrost_icd.dylib",
+            "/private/var/ngpu/addons/NativeMaliMetal.bundle/libvulkan_panfrost_icd.dylib",
         };
         for (unsigned i = 0; i < sizeof(paths) / sizeof(paths[0]); i++) {
             vnode_t vp = nullptr;

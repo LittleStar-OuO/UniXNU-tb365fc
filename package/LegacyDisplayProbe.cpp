@@ -12,6 +12,8 @@
 #include <libkern/c++/OSSerialize.h>
 #include <libkern/c++/OSData.h>
 #include <kern/task.h>
+#include <kern/thread.h>
+#include <libkern/libkern.h>
 #include <sys/proc.h>
 #include <pexpert/pexpert.h>
 #include <mach/kmod.h>
@@ -234,6 +236,66 @@ void native_legacy_copy_timing_observed(uint64_t ticks,uint64_t bytes) {
     native_legacy_copy_bytes_last=bytes;native_legacy_copy_bytes_sum=native_legacy_copy_bytes_sum+bytes;
     native_legacy_copy_n=native_legacy_copy_n+1;native_legacy_copy_last=ticks;native_legacy_copy_sum=native_legacy_copy_sum+ticks;
     if(ticks>native_legacy_copy_max)native_legacy_copy_max=ticks;
+}
+// The scanout's content, sampled every 30 s: whether the panel is being handed a picture at all
+// (nz = nonzero words of a stride sample, h = FNV-1a over it), for a board with no other console.
+// The GOP hand-off's mapping when it exists; the boot console's own framebuffer otherwise.
+static uint64_t native_legacy_console_base;   // physical, as PE_Video gives it
+static uint32_t native_legacy_console_stride,native_legacy_console_w,native_legacy_console_h;
+extern "C" kern_return_t kernel_thread_start(void (*)(void *, wait_result_t), void *, thread_t *);
+extern "C" vm_offset_t ml_io_map(vm_offset_t phys, vm_size_t size);
+static void scanoutSampleThread(void *, wait_result_t) {
+    static uint64_t consoleVa;
+    for(unsigned i=0;i<240;i++) {
+        IOSleep(30*1000);
+        uint64_t v=native_legacy_gop_virtual,bytes=native_legacy_gop_bytes;
+        uint32_t w=native_legacy_gop_width,h=native_legacy_gop_height;
+        if(!v || bytes<64) {
+            w=native_legacy_console_w;h=native_legacy_console_h;
+            bytes=(uint64_t)native_legacy_console_stride*native_legacy_console_h;
+            if(!consoleVa && native_legacy_console_base && bytes>=64)
+                consoleVa=(uint64_t)ml_io_map(native_legacy_console_base,(vm_size_t)bytes);
+            v=consoleVa;
+        }
+        if(!v || bytes<64) {kprintf("dscan none\n");continue;}
+        const volatile uint32_t *p=(const volatile uint32_t *)(uintptr_t)v;
+        const uint64_t words=bytes/4,step=words>32768?words/32768:1;
+        uint32_t nz=0,n=0;uint64_t hash=1469598103934665603ull;
+        uint32_t dark=0,bright=0;uint32_t firstPx=0,midPx=0;
+        for(uint64_t at=0;at<words;at+=step) {
+            const uint32_t x=p[at];
+            if(x)nz++;
+            n++;
+            hash=(hash^x)*1099511628211ull;
+            const uint32_t lum=((x>>16&0xff)*77+(x>>8&0xff)*150+(x&0xff)*29)>>8;
+            if(lum<40)dark++; else if(lum>180)bright++;
+        }
+        if(words)firstPx=p[0];
+        if(words>words/2)midPx=p[words/2];
+        kprintf("dscan v=%llx %ux%u nz=%u/%u h=%llx dark=%u bright=%u px0=%08x pxmid=%08x\n",(unsigned long long)v,
+                w,h,nz,n,(unsigned long long)hash,dark,bright,firstPx,midPx);
+        kprintf("dswap sub=%u acc=%u rej=%u rs=%u xfer=%u ts=%x copy=%llu fr=%u\n",
+                native_legacy_swap_validation_calls,native_legacy_swap_accepted_count,
+                native_legacy_swap_rejected_count,native_legacy_swap_validation_reason,
+                native_legacy_transfer_calls,(unsigned)native_legacy_transfer_status,
+                (unsigned long long)native_legacy_copy_n,native_legacy_frame_count);
+        if(native_legacy_swap_rejected_count)
+            kprintf("drej w=%llu h=%llu fmt=%llu planes=%llu stride=%llu alloc=%llu desc=%llu state=%x/%x/%x opt=%x/%x/%x\n",
+                    native_legacy_rej_surface[0],native_legacy_rej_surface[1],
+                    native_legacy_rej_surface[2],native_legacy_rej_surface[3],
+                    native_legacy_rej_surface[4],native_legacy_rej_surface[5],
+                    native_legacy_rej_surface[6],native_legacy_rej_state[0],
+                    native_legacy_rej_state[1],native_legacy_rej_state[2],
+                    native_legacy_rej_options[0],native_legacy_rej_options[1],
+                    native_legacy_rej_options[2]);
+    }
+}
+static void startScanoutSampler(void) {
+    static bool started;
+    if(started)return;
+    started=true;
+    thread_t thread;
+    if(kernel_thread_start(scanoutSampleThread,nullptr,&thread)==KERN_SUCCESS)thread_deallocate(thread);
 }
 __attribute__((noinline)) void native_legacy_transfer_observed(IOReturn status,const void *request,uint64_t bytes) {
     native_legacy_transfer_calls=native_legacy_transfer_calls+1;
@@ -464,10 +526,13 @@ void native_legacy_display_probe(void) {
     if(!handle){native_legacy_display_checkpoint();return;}
     native_legacy_display_static_init();native_gop_presenter_static_init();native_mali_static_init();native_legacy_meta_status=OSMetaClass::postModLoad(handle);
     if(native_legacy_meta_status){native_legacy_display_checkpoint();return;}
+    startScanoutSampler();
     PE_Video video={};native_legacy_stage=2;
     if(PE_current_console(&video) || !video.v_baseAddr || !video.v_width || !video.v_height || video.v_depth!=32
         || video.v_rotate || video.v_width>16384 || video.v_height>16384 || video.v_rowBytes<video.v_width*4
         || video.v_rowBytes>UINT64_MAX/video.v_height){native_legacy_display_checkpoint();return;}
+    native_legacy_console_base=video.v_baseAddr;native_legacy_console_stride=(uint32_t)video.v_rowBytes;
+    native_legacy_console_w=video.v_width;native_legacy_console_h=video.v_height;
     IOService *display=native_legacy_display_allocate();native_legacy_object=(uintptr_t)display;
     if(!display){native_legacy_display_checkpoint();return;}
     native_legacy_object_size=display->getMetaClass()->getClassSize();
