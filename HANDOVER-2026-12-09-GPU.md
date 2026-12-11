@@ -892,6 +892,10 @@ selftest: device: ShaderCache(ShaderCacheError { path: "/private/var/tmp/m2v-sel
 backboardd 的沙盒不允许 `/private/var/tmp`。**diag671** 把自检缓存改到
 `<pw_dir>/m2v-selftest`（插件建创建设备用同一可写路径），重跑自检。
 
+**671 结果：家目录本身也不可写**（`/var/mobile/m2v-selftest` 仍 Permission）。
+**diag672** 改为完全复用插件自己建设备用的
+`<pw_dir>/Library/Caches/com.apple.<progname>/m2v-selftest`（构造期先 mkdir 父目录），重跑自检。
+
 ## 0.3 历史推导过程（613→627，含被后续实验否证的中间结论；当前结论见 0.0–0.2）
 
 在 `renderCommandEncoderWithDescriptor` 里把显示面 pass 强制 `loadAction=Clear, clearColor=(0,1,0,1)`
