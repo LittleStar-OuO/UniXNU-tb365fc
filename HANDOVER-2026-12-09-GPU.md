@@ -684,16 +684,27 @@ ICD 已重建（17 targets），包 `diag660-vendor_boot.img`。
 本板 JM arch 9 直接落到 `default:` → `VK_ERROR_INCOMPATIBLE_DRIVER "not supported"` →
 物理设备创建失败 → `vkCreateDevice` → `no device`。
 
-**同时澄清 0.29 的红鲱鱼**：660 的 `get_drm_device_ids` 回退（上游 `stat()`）本身**没错**——
-shim 的 `native_stat`（`native_drm_darwin.c:1414`）对 `/dev/dri/*` 本就能让 `stat()` 成功；
-660 的 `no device` 纯粹来自缺 `case 9`，与 `stat`/`dev_t` 无关。第 2 块
-`panvk_kbase_sync_gpu_wait_targets` 依赖的 `kbase_cpu_sync` 基础设施在本树完全不存在
+**更正 0.29/0.30 关于 `stat` 的判断（diag661b + 656 日志共同证明）**：shim 的 `native_stat`
+（`native_drm_darwin.c:1414`）**并不能**让 ICD 的 `stat()` 成功——ICD 经 dlopen 加载后，其
+`stat` 绑定的是 libSystem 而非 shim 的同名符号。**656（成功轮）的 ICD 内部探针明确打印**
+`pv stat /dev/dri/renderD128 rc=-1 errno=2 rdev=0`：stat 一直失败，656 能建设备是因为那版
+`get_drm_device_ids` **容忍失败并把 rdev 留 0**。660/661 回退成上游严格版（失败即
+`VK_ERROR_INITIALIZATION_FAILED`）后，`vkCreateDevice` 返回 -3，即
+`device refused: Vulkan(VkResultCode(-3))`。0.29 所说"shim 已实现 stat 拦截、上游无需改"
+是**错的**；658 的错误也不在"用了合成值"，而在**用了非零合成值**（非零 rdev 坑掉所有客户端
+进程，656 用的 0 则 0 拒绝）。
+第 2 块 `panvk_kbase_sync_gpu_wait_targets` 依赖的 `kbase_cpu_sync` 基础设施在本树完全不存在
 （补丁针对更新版 mesa），不适用、不被引用，本树 v9 移植只需前两块。
 
-**修复**：补 `case 9:`（提交 `9f173a0`），重建 ICD（hash `123f95b5`），包 `diag661`。
+**修复**：① 补 `case 9:`（提交 `9f173a0`）；② `get_drm_device_ids` 改为 stat 失败时保留
+rdev=0、返回 `VK_SUCCESS`（提交 `0505c20`）。重建 ICD，包 `diag662`。
 
-**661 验收**：① backboardd 出现 `device object ready`/`device ready`、`status:` 行恢复 ⇒
-渲染服务器重新拿到设备（这是本轮最关键判据）；② `device refused` 归零；③ 桌面内容确由本 GPU
+**661 的两轮结果**：第一轮 `LoaderNotFound`（addon 未写，见下）；第二轮（写 addon 后）
+`shim self=4 / shim icd ok=4 / loadfail=0`——shim 与 ICD 加载成功，但 `vkCreateDevice`
+返回 `Vulkan(VkResultCode(-3))`，即上述 `get_drm_device_ids` 严格版问题。
+
+**662 验收**：① backboardd 出现 `device object ready`/`device ready`、`status:` 行恢复 ⇒
+渲染服务器重新拿到设备（最关键判据）；② `device refused` 归零；③ 桌面内容确由本 GPU
 栈渲染（`dscan` 帧哈希变化 + `dswap rej=0` + `status: G` 帧时基线）；④ 白块是否随渲染服务器
 恢复而消失。
 
