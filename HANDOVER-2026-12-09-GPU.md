@@ -730,6 +730,34 @@ rdev=0、返回 `VK_SUCCESS`（提交 `0505c20`）。重建 ICD，包 `diag662`�
 + 刷 vendor_boot_b + 启动），不能只 `fastboot flash`。660 能工作是因为它那轮的信任包与设备上
 已有的旧 addon 恰好匹配。
 
+## 0.31 ★★★ diag662：渲染服务器设备恢复（657 回归终结），黑输出成为下一层
+**diag662（case 9 + 容忍 stat 的新 ICD + 写 addon）验收结果**：
+```
+metal: no device (N ms)          = 0        ← 设备创建零失败
+device refused                   = 0
+device object ready 1753 ms / device ready  ← backboardd 拿到设备
+status: 行 = 687                            ← 遥测恢复（657–661 恒为 0）
+crashes = 0   md sub FAIL = 0
+shim self = 4   shim icd ok = 4             ← shim/ICD 正常加载
+```
+⇒ **657 以来的"渲染服务器无设备"回归彻底修复**。0.30 的修复判定得到真机验证。
+
+**同时暴露的下一层（与事故前 640s–650s 相同）**：合成器的 draw 输出**纯黑**——
+`wb #4 get id=9 fmt=42475241 1600x2560 nz=66065/66065 rgb=0 mid=ff000000`（全黑网格），
+`gop frame 1 … px0=00000000 nz=0/64`；`dswap sub=3 … xfer=0`（未传输到面板），面板停在
+**静态陈旧绿帧**（`dscan px0=ff00ff00`，帧哈希不变）。整个会话只有 4 次提交
+（K1–K4，t=133–267 s），此后无提交。
+⇒ 设备层恢复后，问题回到 0.15 的"draw 执行了但附件 0 不变"。本轮新增的排除：
+- 显示 pass 的管线 **`c0 mask=15`**（`pipe-rast raster=1 … c0 f80 mask=15`）——
+  **0.25 的双附件顺序假设在这条 pass 上不成立**（写的是 c0，不是 memoryless 的 c1）；
+- pass 链极简：仅 id=1/2/9 三个 1600x2560 framebuffer-surface pass，每 pass 2 draw，
+  着色器都是 `fixed_frag`（采样 1 张纹理 + 颜色常量）。
+
+**diag663**：开 `mali-dump=1,8`（逐 draw 转储：绑定纹理的取样内容 `dump tex`、绑定 buffer
+首字（CA 的矩阵/颜色常量）、`pass-out`），验证尚未测过的假设：顶点 uniform 退化导致
+零面积图元 / 片元输出未落附件 0 / 采样纹理黑。为腾出命令行 1000 字节，去掉了 3 个
+`offline-hid-auto-home` 触控注入参数（转储不需要）。
+
 ## 0.3 历史推导过程（613→627，含被后续实验否证的中间结论；当前结论见 0.0–0.2）
 
 在 `renderCommandEncoderWithDescriptor` 里把显示面 pass 强制 `loadAction=Clear, clearColor=(0,1,0,1)`
