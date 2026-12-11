@@ -951,6 +951,21 @@ Primitive/InstanceCount/Allocation/Tiler/Scissor/PrimitiveSize/Indices/Draw/Posi
 `first_tiler` 记账是否漏了该类型——这正好符合"清屏有、draw 无"。次要候选：fb.bo 追踪
 （`panvk_vX_cmd_buffer.c:254` 的 "TODO(v9): fb.bo_count/bos tracking not implemented"）。
 
+**★ 内核侧现成诊断（`d2r` 行，证明 v9 draw 作业无故障完成）**
+`NativeMali.cpp` 的 `submit()` 对非 fragment 链打印
+`d2r slot=… ty=… cfg=… raw=… st1=… ch=…`，其中 `raw` 是 JOB_INT(0x1000)：
+`raw=2` = slot 1 的 DONE 位（无 fault，fault 位是 bit17=0x20000），`ch` 是链状态字（1=完成）。
+最近各轮（664/669）CA 的 draw 链全部是：
+```
+d2r slot=1 ty=11 cfg=85b00 raw=2 st1=5 ch=1     ← MALLOC_VERTEX 完成、无 fault、链完成
+```
+673（重编 bridge 的 selftest）里有一条 `raw=20000 st1=5 ch=58` —— **fault**，对应那个坏掉的
+最小复现，进一步说明重编 bridge 不可信。
+⇒ 结合"作业结构/提交顺序/跨链依赖/掩码"都已核实正确：**v9 draw 作业完整、无故障地跑完了**。
+剩余唯一可能是**静默丢几何**：VS 产出退化/NaN 位置（被 tiler 静默剔除、不报 fault）→ tile 列表为空
+→ Fragment job 只做清屏；或 tiler 列表未被 Fragment job 消费。这类问题需上真机取 tiler 列表/VS 输出
+（或在有人看屏时用最小三角形复现），不能靠静态分析再推。
+
 **diag675（已构建，ICD `f1783daa`，待设备恢复后跑）**：两处日志：
 ① v9 路径的 `v9 rtmask mask=%x out=%llx cm=%x,%x,%x,%x rtc=%u`（作业掩码、着色器
 outputs_written、cal.color_map 前 4 项、rt_count）；
