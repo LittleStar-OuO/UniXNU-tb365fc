@@ -1042,6 +1042,19 @@ frag 提交之前**，`panvk_priv_bo_invalidate(dev->tiler_heap,0,64)` 后读 ti
 槽数、两个 SPD 的设备地址）。判据：`nopsiz=0` 或 varying 布局与 `secvary` 明显不符 ⇒ 位置/IDVS
 变体是错的（这正是参考注释里"vkcube-only hardcoded guess"所在），断点钉在顶点阶段。
 
+**677 结果：顶点阶段的数值自洽，且解释了 sec=0 不是 bug。**
+```
+v9 vs nopsiz=0 sec=0 wreg=32 sreg=32 gsize=0 slots=2 secvary=0 pos=869040 var=0
+```
+- `sec=0`/`gsize=0`/`var=0` 三者一致：Valhall 的**扩展 FIFO**（`VALHAL_EX_FIFO_VARYING_BITS`）
+  机制下，VS 写的 varying 若全部落在 position + FIFO 位内，编译器就不生成 secondary varying
+  着色器（`bifrost_compile.c:4599` 的判定），varying 由硬件 FIFO 承载——所以包步长 16（仅位置）
+  也是这类配置的正确值（参考实现 `pan_jm.c` 同样处理）。
+- 位置着色器 SPD 有效（`pos=869040`）、`nopsiz=0` 正常、寄存器数 32 正常。
+⇒ 顶点阶段**信息不是错的**，断点在更细的硬件执行层（IDVS/FIFO 的实际行为）。
+下一步：`PANVK_DEBUG=trace` 让解码器把**实际提交的 MALLOC_VERTEX 作业**完整打印出来
+（pandecode，含 tiler 描述符/primitive/shaders/attributes 的真实字段），与参考配置逐项对照。
+
 ## 0.3 历史推导过程（613→627，含被后续实验否证的中间结论；当前结论见 0.0–0.2）
 
 在 `renderCommandEncoderWithDescriptor` 里把显示面 pass 强制 `loadAction=Clear, clearColor=(0,1,0,1)`
