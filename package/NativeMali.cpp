@@ -719,10 +719,27 @@ struct MaliDevice {
                     IOByteCount sl16 = 0;
                     const uint64_t pa16 = bytes > 0x10000 ?
                         bo[i].mem.desc->getPhysicalSegment(0x10000, &sl16, kIOMemoryMapperNone) : 0;
-                    kprintf("d2boz bytes=%u va=%llx cpu0=%08x cpu16k=%08x pa=%llx pa16=%llx\n",
+                    // diag707: the PTE the GPU actually walks for VA 0x200000
+                    // (page 0) and 0x210000 (page 16). If these differ from the
+                    // pa/pa16 the CPU zeroed, the GPU maps different pages.
+                    uint64_t pte0 = 0, pte16 = 0;
+                    {
+                        const uint64_t v0 = va;
+                        const uint32_t w0 = (uint32_t)((v0 - baseVa) >> 21);
+                        const uint32_t f0 = (uint32_t)((v0 >> 12) & 0x1ff);
+                        pte0 = l3Table(w0)[f0];
+                        if (bytes > 0x10000) {
+                            const uint64_t v16 = va + 0x10000;
+                            const uint32_t w16 = (uint32_t)((v16 - baseVa) >> 21);
+                            const uint32_t f16 = (uint32_t)((v16 >> 12) & 0x1ff);
+                            pte16 = l3Table(w16)[f16];
+                        }
+                    }
+                    kprintf("d2boz bytes=%u va=%llx cpu0=%08x cpu16k=%08x pa=%llx pa16=%llx pte0=%llx pte16=%llx\n",
                         (unsigned)bytes, (unsigned long long)va, w[0],
                         bytes > 0x4000 ? w[0x4000 / 4] : 0,
-                        (unsigned long long)pa0, (unsigned long long)pa16);
+                        (unsigned long long)pa0, (unsigned long long)pa16,
+                        (unsigned long long)pte0, (unsigned long long)pte16);
                     d2boProbe++;
                 }
             }
