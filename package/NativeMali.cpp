@@ -672,6 +672,21 @@ struct MaliDevice {
             if (bo[i].mem.cpu) {
                 bzero(bo[i].mem.cpu, bytes);
                 bo[i].mem.desc->performOperation(kIOMemoryIncoherentIOFlush, 0, bytes);
+                // diag703: prove the zero actually landed in the memory the CPU
+                // mapping sees, and print the physical page the PTE will use, so
+                // a "GPU wrote nothing / CPU reads DRAM" split can be told apart
+                // from a "CPU and GPU see different pages" split.
+                static unsigned d2boProbe;
+                if (d2boProbe < 12) {
+                    const volatile uint32_t *w = (const volatile uint32_t *)bo[i].mem.cpu;
+                    IOByteCount sl = 0;
+                    const uint64_t pa0 = bo[i].mem.desc->getPhysicalSegment(0, &sl, kIOMemoryMapperNone);
+                    kprintf("d2boz bytes=%u va=%llx cpu[0]=%08x cpu[16k]=%08x pa=%llx\n",
+                        (unsigned)bytes, (unsigned long long)va, w[0],
+                        bytes > 0x4000 ? w[0x4000 / 4] : 0,
+                        (unsigned long long)pa0);
+                    d2boProbe++;
+                }
             }
             const uint64_t va = as.allocVa(bytes);
             if (!va) {
