@@ -664,8 +664,14 @@ struct MaliDevice {
             // job header's exception-status word and the tiler heap's tiling
             // field are only written when the GPU runs, so the allocation must
             // not carry a previous owner's words.
+            // diag702: the bzero leaves dirty zero lines in the CPU D-cache on
+            // this non-coherent bus; the GPU's later writes to the same lines
+            // (vertex arrays, tile lists) then lose to the CPU's stale writeback,
+            // and read-back sees uninitialized DRAM. Clean+invalidate to PoC right
+            // after zeroing, as the reference driver does for every new BO.
             if (bo[i].mem.cpu) {
                 bzero(bo[i].mem.cpu, bytes);
+                bo[i].mem.desc->performOperation(kIOMemoryIncoherentIOFlush, 0, bytes);
             }
             const uint64_t va = as.allocVa(bytes);
             if (!va) {
