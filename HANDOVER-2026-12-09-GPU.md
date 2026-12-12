@@ -1108,6 +1108,47 @@ MALLOC_VERTEX / FRAGMENT 作业**完整解码（tiler 描述符、primitive、FB
 即使编译报错，`&&` 链和 mk 脚本也会继续、用**旧 dylib 打包**。以后构建判据必须是
 **ICD hash 变化**（`sha256sum`）或 `ninja … | tail` 里出现 `Linking target`，并在打包前核对。
 
+## 0.34 ★★★ diag681→682：v9 实现与上游参考（zenithblue jm-v9 002 补丁）逐行对比——实现一致，转向 tiler heap 读回
+
+**参考来源**：GitHub `zenithblue-oss/panvk-kbase-android` 的 `patches/jm-v9/`（31 个补丁，
+Mesa 26.3 基线上的 v9 Valhall JM 后端；002 补丁即本树 v9 draw 实现的移植来源，连
+`panvk_skip_fs`/`PANVK_TESS_NOCULL` 诊断开关都相同）。逐行对比结论：
+
+- `v9_translate_prim` / `v9_emit_vs_attrib` / `v9_prepare_vs_driver_set_ex` /
+  `v9_prepare_blend_zsd` / `v9_emit_scissor` / `v9_emit_malloc_vertex_job` / `v9_cmd_draw`：
+  **字段级完全一致**（PRIMITIVE/INSTANCE_COUNT/ALLOCATION/TILER/SCISSOR/PRIMITIVE_SIZE/
+  INDICES/DRAW/POSITION/VARYING 及 `vertex_array.packet=true`），无移植丢失。
+- 002 的 `cmd_prepare_fragment_job` bbox clamp、`cmd_prepare_tiler_context` 的
+  `first_provoking_vertex`（PAN_ARCH≥9）本树均已具备；`panvk_macros.h` case 9、
+  `panvk_physical_device.c` case 9 均已修。
+- **本树与 002 的实质差异只在 UAPI 层**：002 是 kbase（job atoms、CS|T|V core_req、
+  CPU 侧 wait 依赖性），本树是 panfrost DRM（syncobj，内核 NativeMali.cpp 同步
+  submitAndWait）。d2r 已验证 vtc 链 `raw=2 st1=5 ch=1`（done、无 fault）⇒ 作业被消费。
+- 已知未移植、但**不是首帧黑屏原因**：007（重提交时重置 DRAW.vertex_array 的 GPU 回写
+  指针——只影响同一 batch 的第二次重放）、023（GROW_ON_GPF 的 top 只到 2MiB 步长——本树
+  是 4MiB 固定真内存 heap，不 grow）。
+- 其余 002 内容（compute/dispatch、event、precomp、frame_shaders）与 draw 无关。
+
+**⇒ 结论**：C 代码字段打包已无可疑。剩余的未知被压缩为两处：**tiler 是否往 heap 写了
+tile list**（VS/IDVS 执行）与 **fragment job 是否消费了 tile list**（FBD/tile 边界）。
+diag676 的 heap 探针因 `NO_MMAP`（addr.host=NULL）从未生效；shim 的 `mmap()` 走
+`IOConnectMapMemory64` 对真 BO 是有效映射（`sample_positions` 同路径已工作）。
+
+**diag682 改动（三处）**：
+1. `panvk_vX_device.c`：tiler heap 去掉 `PAN_KMOD_BO_FLAG_NO_MMAP`（保留
+   `ALLOC_ON_FAULT`）⇒ `pan_kmod_bo_mmap` 映射 4MiB 真 heap，探针可读。
+2. `jm/panvk_vX_gpu_queue.c`：vtc 提交后同步读回三块并打日志——
+   `v9 heap`（heap 本体前 32 字节：非零 = tiler 写了 tile list）、
+   `v9 heapdesc`（TILER_HEAP 描述符，GPU 回写 base/top/bottom）、
+   `v9 tctx`（TILER_CONTEXT 描述符：hierarchy_mask/fb 尺寸/heap 指针）。
+3. 插件清理（Step 0）：回退 diag669 的 `case 500: return 80;` 实验残留（恢复上游
+   narrowXR 行为）；删除 diag666 的 `pre` 探针块（每帧 400 次读 surface + dcache flush，
+   证据已归档）；`kSurfaceFlush=true` 保留（631 能出图的配置）。
+
+**判据**：`v9 heap` 全零 ⇒ VS 没产出有效图元（位置/IDVS 执行层，最深处）；
+非零 ⇒ tiler 有数据，断点在 fragment job 消费（FBD/tile 列表/提交依赖）。
+`v9 heapdesc` 的 top 回写与否同样指示 tiler 是否启动。
+
 ## 0.3 历史推导过程（613→627，含被后续实验否证的中间结论；当前结论见 0.0–0.2）
 
 在 `renderCommandEncoderWithDescriptor` 里把显示面 pass 强制 `loadAction=Clear, clearColor=(0,1,0,1)`
