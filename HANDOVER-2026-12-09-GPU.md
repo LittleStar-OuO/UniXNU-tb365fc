@@ -1186,6 +1186,27 @@ v9 rt fbd=... rt0=04000000 06888c99 00002801 00000000   ← 这些是格式字�
 - **diag684 探针**：heap 双区域扫描（底部 128 KiB + 顶部 256 KiB，统计 0xff00ff00 填充 / 0 / 有内容）；
   RT 打印扩展到 writeback base 与 clear color；打印 VS 的 dyn bufs 描述符（vertex pulling 的顶点缓冲）。
 
+**diag684 结果——决定性：tiler 从未写入 tile 数据，断点在 VS/IDVS。**
+```
+v9 hscan lo=0/32768 hi=65536/65536 z=0        ← 顶部 256 KiB 全是 0xff00ffff（另一种未初始化图案）
+v9 hzhi 3932160: ff00ffff（整段同一值）
+v9 rt ... wb=0000000001510000 row=0x310 surf=0x680 clr=ff000000 ...   ← RT 地址/步长/clear 全部正常
+v9 dyn n=0                                    ← VS 无动态缓冲（顶点数据走普通描述符集）
+```
+- `fb=855000` pass 的 clear 颜色 = `ff000000`（黑色 BGRA）——**屏幕黑的第一层原因就是 clear 自身是黑的**；
+  `wb` 地址（0x1510000 起的多块小 surface）与 FBD/RT 一致，**fragment 的写目标没有问题**。
+- **top 的移动（0x3fff00→0x3cab80）只是固件的 chunk 记账，不是数据写入**：整个 4 MiB heap
+  （含 top 下方区域）都是未初始化 DRAM 图案 ⇒ **没有一个三角形到达 tiler**（polygon list 全空）。
+- FBD tag 解析（pan_fb.c）：`FRAMEBUFFER_POINTER { zs_crc_extension_present, render_target_count }`。
+- v9 RENDER_TARGET（v9_pack.h）：[0-1] 格式/开关，[2-3] 保留，**[8-9] writeback_buffer.base**，
+  [10-11] row/surface stride，[12-15] clear colour —— diag683 打印的 [0-3] 不含地址。
+- **⇒ 下一步聚焦 VS**：diag685 打印 push uniforms（sysval 布局：blend[0-3]、push_uniforms[4-5]、
+  printf[6-7]、viewport scale[8-10]/offset[11-13]、first_vertex[14]/base_instance[15]）与
+  `vs->info.vs.idvs`、`outputs_written`、`fau.total_count`、`tls_size`。
+  已知：VS 写 POSITION（outputs_written bit0）、inputs_read 的 0x8000（location 15）是**编译前** NIR
+  位图（`nir_assign_io_var_locations` 会压到 location 0，与 av=1 一致，不是矛盾）。
+  顶点拉取的真实数据走普通描述符集（dyn bufs n=0 不是问题）。
+
 ## 0.3 历史推导过程（613→627，含被后续实验否证的中间结论；当前结论见 0.0–0.2）
 
 在 `renderCommandEncoderWithDescriptor` 里把显示面 pass 强制 `loadAction=Clear, clearColor=(0,1,0,1)`
