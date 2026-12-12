@@ -1271,6 +1271,14 @@ d2qp 确认：ShaderPresent=5（双核）、TilerFeatures=0x809（512B bins、8 
 下的 job dump 才能对照）；(b) 内核提交层尚缺的隐含初始化（kbase 源码不可得）；(c) 硬件/固件版本
 组合的特殊行为。设备已刷回干净状态（diag696：全部探针、配置恢复）。
 
+**JS_CONFIG 位定义的最终澄清（panfrost_regs.h，源自 ARM regmap）**：Linux panfrost 的布局是
+bits 8-9 START_FLUSH、bit10 START_MMU、bit11 JOB_CHAIN_FLAG、12-13 END_FLUSH、14 flush-reduction、
+15 DISABLE_DESCRIPTOR_WR_BK、16-19 THREAD_PRI。**diag693 的「START_MMU=bit15」实际设成了
+DISABLE_DESCRIPTOR_WR_BK——这正是链异常字=0 的原因**；真正的 START_MMU（bit10）在 vendor 布局里
+是 job-type 字段的高位，不能单独设置。而 vendor 真机抓到的 0x5300/0x5B00 证实 **iPadOS 固件的
+bits 8-11 就是「job 头 type」字段**（CACHE_FLUSH=3、MALLOC_VERTEX=0xB），我们的 jscfg 构造与
+vendor 一致。⇒ JS_CONFIG 层再无差异嫌疑。
+
 ## 0.3 历史推导过程（613→627，含被后续实验否证的中间结论；当前结论见 0.0–0.2）
 
 在 `renderCommandEncoderWithDescriptor` 里把显示面 pass 强制 `loadAction=Clear, clearColor=(0,1,0,1)`
