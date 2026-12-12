@@ -1399,6 +1399,21 @@ diag713  删掉 writeBytes 覆盖；magic 经 map() 映射写入：
   `map(kIOMapInhibitCache)` 显式建映射核对；并查第一个 heap 为何与其他进程不一致（handle 复用 /
   mmap 缓存）。
 
+**★★★ diag714 决定性结果：`ff00ff00` 是 GPU tiler 真实写入，不是 DRAM 图案！**
+```
+内核把整个 8MB BO 填满 0xDEADBEEF；GPU 作业后 ICD 扫描 heap 底部 128KB：
+  heap 0x200000（被 draw 用的）: hstat magic=0 ff=32768 zero=0 other=0   ← 整个 128KB 全被 GPU 改成 ff00ff00
+  heap b110000（没被 draw 用）:  hstat magic=32768 ff=0                  ← magic 完整保留，GPU 没碰
+同时抓到：d2sub fail pid=56 raw=20000 jsst=5 ch=10258   ← fragment 作业失败！
+```
+- **结论**：tiler 确实在写 heap（把 magic 全改成 ff00ff00），但写的是「整片 ff00ff00 填充」这种
+  异常内容，而非正常 tile list；且 fragment 作业随后失败（`ch=10258`）。`ff00ff00` 不是未初始化
+  DRAM，是 GPU 的（异常）输出——之前所有「映射 bug」的怀疑都被 diag713/714 排除。
+- **diag698 的 vtc 重试是元凶之一**：`d2sub fail` 紧跟一次重试；diag714 证明首次提交已运行 GPU，
+  重试既多余又导致 fault + 可能涂写 heap。**diag715 已移除该重试。**
+- **下一步**：移除重试后看 `d2sub fail` 是否消失、heap 是否仍是整片 ff00ff00；若仍整片填充，查
+  tiler 为何把所有 bin 写同一填充值（可能 hierarchy_mask / tile 尺寸 / FB 尺寸的 tiler 配置问题）。
+
 ## 0.3 历史推导过程（613→627，含被后续实验否证的中间结论；当前结论见 0.0–0.2）
 
 在 `renderCommandEncoderWithDescriptor` 里把显示面 pass 强制 `loadAction=Clear, clearColor=(0,1,0,1)`
