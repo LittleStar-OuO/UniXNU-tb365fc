@@ -1337,6 +1337,27 @@ diag701  v9 vabuf 210000: ff00ff00 ff00ff00 ...    ← 修好包含查找 + DC C
   invalidate 到 PoC）。这是本轮最有依据的根因修复——若成立，顶点数组、tile list 将真正落盘，
   画面应出现。
 
+**★★★ diag702–705：找到真正的根因——内核 BO 的 `getBytesNoCopy()` CPU 视图与用户态/GPU 的
+物理页是两份不同的内存。**
+```
+diag702  clean+invalidate 后 vabuf 仍 ff00ff00               ← 缓存假设证伪
+diag703  d2boz: 内核 bzero 整个 8MB 后 cpu0=00000000 cpu16k=00000000（内核 CPU 视图确实是零）
+         但 v9 vabuf 210000 仍是 ff00ff00（用户态读同一 heap 是 DRAM）
+diag704  d2boz 打印 pa0/pa16：物理页地址合理、非连续（scatter-gather），PTE 映射正确
+diag705  v9 heapcmp（同一 heap 起点 0x200000，双视图并排）：
+         host=ff00ff00 ff00ff00 | gpuva=200000 rc=0 ff00ff00 ff00ff00   ← CPU 映射与 GPU-VA 读取一致（都是 DRAM）
+         另一 heap b110000: host=00000000 | gpuva=00000000               ← 这个才是零
+```
+- **决定性矛盾**：内核 `d2boz` 用 `getBytesNoCopy()` 读自己 bzero 的内存 = 零；但用户态经
+  `clientMemoryForType`+`IOConnectMapMemory64` 映射同一 BO、以及 shim 经 GPU-VA 读，都是
+  `ff00ff00`（DRAM 图案）。**同一 BO 的 kernel CPU 视图与 user/GPU 物理页不是同一份内存。**
+- 这解释了此前的全部矛盾：heap 扫描永远全 DRAM、GPU 回写顶点数组指针但内容为空、tile 全空、
+  画面全黑——**GPU 和用户态一直在读一块从未被内核初始化过的物理内存，而内核的 bzero 写到了
+  另一份 kernel 私有视图。**
+- **diag706**：`boAlloc` 改用 `IOMemoryDescriptor::writeBytes()` 逐页清零（走 descriptor 的真实
+  页路径，而非 `getBytesNoCopy` 的 kernel 视图），再 clean+invalidate。这正是 MaliMetal 文档的
+  「zero-initialization hygiene」做法。**若此修复成立，顶点数组/tile list 将首次真正落盘。**
+
 ## 0.3 历史推导过程（613→627，含被后续实验否证的中间结论；当前结论见 0.0–0.2）
 
 在 `renderCommandEncoderWithDescriptor` 里把显示面 pass 强制 `loadAction=Clear, clearColor=(0,1,0,1)`
