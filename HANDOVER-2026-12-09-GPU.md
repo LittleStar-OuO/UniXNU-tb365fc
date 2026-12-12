@@ -1008,6 +1008,20 @@ cpu_signal failed in DebuggerXCallEnter   ×3                  ← 内核调试�
 `auto-bcb` 到 600s 能正常复位；③ 中期：把复位挪到一个**极简单独线程**（只 IOSleep + 时间判断 +
 写 BCB + systemReset，不做 kprintf/触控/Mali 调用）——需要内核重建，作为恢复可靠性的正解排入。
 
+**diag675 验收：① 复位确认恢复** —— 普通会话 08:05 启动、**08:16:26 自动回 fastboot**（≈600s），
+复位链路完好。**② v9 诊断把最后几个假设全部钉死**：
+```
+v9 rtmask mask=1 out=10 cm=0,1,2,3 rtc=1            ← 作业的渲染目标掩码=1，正确
+v9 close fb=1 first_tiler=1 needs_store=1 vtc_jobs=1 ← draw pass：fb 在、分块链在
+d2r slot=1 ty=11 cfg=85b00 raw=2 st1=5 ch=1          ← MALLOC_VERTEX 完成、无 fault
+pass-end id=2 draws=2                                 ← 显示 pass 确有 2 个 draw
+（另一组 `v9 close fb=0 vtc_jobs=1` 是 compute 批次 ty=4，与显示 pass 无关）
+```
+⇒ 掩码 / fb 描述符 / 分块链 / 提交顺序 / 作业完成——**全部已是正确值**。唯一剩余环节：
+**几何 → tiler 列表 → 片元**（VS 位置输出退化使 tiler 列表为空，或 tiler 列表未被片元 job 消费）。
+下一步探针：在 ICD 提交完成后读 tiler heap 的头部（tile list 指针）与/或 POSITION 变体的
+`spds.pos_triangles` 内容，区分这两者。
+
 ## 0.3 历史推导过程（613→627，含被后续实验否证的中间结论；当前结论见 0.0–0.2）
 
 在 `renderCommandEncoderWithDescriptor` 里把显示面 pass 强制 `loadAction=Clear, clearColor=(0,1,0,1)`
