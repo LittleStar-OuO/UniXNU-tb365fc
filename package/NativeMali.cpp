@@ -28,6 +28,7 @@
 #include <sys/proc.h>
 #include "OriginalAcceleratorABI.h"
 #include "NativeMaliABI.h"
+#include <arm/caches_internal.h>
 
 extern "C" void native_boot_log_flush(void) __attribute__((weak_import));
 extern "C" void proc_selfname(char *buf, int size);
@@ -672,6 +673,12 @@ struct MaliDevice {
             if (bo[i].mem.cpu) {
                 bzero(bo[i].mem.cpu, bytes);
                 bo[i].mem.desc->performOperation(kIOMemoryIncoherentIOFlush, 0, bytes);
+                // diag708: performOperation's flush does not reach PoC for this
+                // descriptor; the reference driver uses the EL1 cache ops
+                // directly. clean (write back) then invalidate the zeroed BO to
+                // PoC so the user/GPU mapping sees the zeros, not stale DRAM.
+                clean_dcache64((addr64_t)(uintptr_t)bo[i].mem.cpu, (unsigned)bytes, 0);
+                flush_dcache64((addr64_t)(uintptr_t)bo[i].mem.cpu, (unsigned)bytes, 0);
             }
             // diag706: diag705 proved the kernel's getBytesNoCopy() view and the
             // user/GPU view of this BO are different memory (the kernel zeroed
@@ -684,7 +691,10 @@ struct MaliDevice {
                     const size_t n = (bytes - off) < 0x1000 ? (bytes - off) : 0x1000;
                     bo[i].mem.desc->writeBytes(off, zeroPage, n);
                 }
-                bo[i].mem.desc->performOperation(kIOMemoryIncoherentIOFlush, 0, bytes);
+                if (bo[i].mem.cpu) {
+                    clean_dcache64((addr64_t)(uintptr_t)bo[i].mem.cpu, (unsigned)bytes, 0);
+                    flush_dcache64((addr64_t)(uintptr_t)bo[i].mem.cpu, (unsigned)bytes, 0);
+                }
             }
             const uint64_t va = as.allocVa(bytes);
             if (!va) {
@@ -725,14 +735,14 @@ struct MaliDevice {
                     uint64_t pte0 = 0, pte16 = 0;
                     {
                         const uint64_t v0 = va;
-                        const uint32_t w0 = (uint32_t)((v0 - baseVa) >> 21);
+                        const uint32_t w0 = (uint32_t)((v0 - as.baseVa) >> 21);
                         const uint32_t f0 = (uint32_t)((v0 >> 12) & 0x1ff);
-                        pte0 = l3Table(w0)[f0];
+                        pte0 = as.l3Table(w0)[f0];
                         if (bytes > 0x10000) {
                             const uint64_t v16 = va + 0x10000;
-                            const uint32_t w16 = (uint32_t)((v16 - baseVa) >> 21);
+                            const uint32_t w16 = (uint32_t)((v16 - as.baseVa) >> 21);
                             const uint32_t f16 = (uint32_t)((v16 >> 12) & 0x1ff);
-                            pte16 = l3Table(w16)[f16];
+                            pte16 = as.l3Table(w16)[f16];
                         }
                     }
                     kprintf("d2boz bytes=%u va=%llx cpu0=%08x cpu16k=%08x pa=%llx pa16=%llx pte0=%llx pte16=%llx\n",
