@@ -1253,6 +1253,24 @@ diag692  heap 顶部 8 KiB（polygon list 区）清零有效（z=2048），tiler
   top=base+2 MiB 的 chunk 尾部 [base+0x1c0000, base+0x200000)（数据应在此处）。若 8 MiB 仍空，
   下一层是「扩内核的 GPU VA 窗口以容纳 ≥32 MiB 的真内存 heap」。
 
+**diag694/695 结果：heap 大小与 hierarchy 均非根因；软件侧正交实验已穷尽。**
+```
+diag694  heap 8 MiB：chunk 尾部 [0x1c0000,0x200000) 仍是 DRAM 图案（tiler 连 polygon list header
+         都不写）、画面黑。heapdesc size=0x800000、bottom/top 仍被回写（0x210400/0x3fff00）。
+diag695  hierarchy_mask=0（v12+ 的「交给硬件」值）：tiler 连 heap 描述符都不再回写
+         （bottom=base、top=base+2M 原样）——比 0xff 更糟，回退。
+```
+d2qp 确认：ShaderPresent=5（双核）、TilerFeatures=0x809（512B bins、8 级）——tiler 存在且合理。
+`pan_select_tiler_hierarchy_mask` 对小 FB 返回 0xff 是算法正常输出，非 bug。
+
+**★★★ 卡点（2026-12-12 14:50）**：panvk 侧每一个软件可见的字段都已对照可工作的参考实现并
+实测排除；tiler 收到 MALLOC_VERTEX job 并报完成（st1=5、raw=2、异常字=1），mask=0xff 时回写
+描述符（polygon_list=0x3fff80、bottom/top），但**从不执行 VS、从不写 heap 任何位置**
+（8 MiB 全量扫描只有 DRAM 图案）。位置输出走 istream（硬件内部流），驱动侧无需填表；SPD/描述符/
+汇编均已验证合法。**剩余未知超出用户态可观测范围**：(a) GPU 固件对该 job 的调度条件（真机 kbase
+下的 job dump 才能对照）；(b) 内核提交层尚缺的隐含初始化（kbase 源码不可得）；(c) 硬件/固件版本
+组合的特殊行为。设备已刷回干净状态（diag696：全部探针、配置恢复）。
+
 ## 0.3 历史推导过程（613→627，含被后续实验否证的中间结论；当前结论见 0.0–0.2）
 
 在 `renderCommandEncoderWithDescriptor` 里把显示面 pass 强制 `loadAction=Clear, clearColor=(0,1,0,1)`
