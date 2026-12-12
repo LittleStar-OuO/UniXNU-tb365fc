@@ -1168,6 +1168,24 @@ gop frame nz=0/64；dswap xfer=0                      ← 显示路径仍未传�
 - **diag683 探针**：扫描 heap 前 128 KiB 统计非 0xff00ff00 字（定位真实 tile 数据）；打印 fragment job
   的 `bnd`（tile 窗口）与 `fb`（FBD 标签指针）；打印 FBD 首 RT 的地址（应是 surface 的 GPU VA）。
 
+**diag683 结果**：
+```
+v9 frag bnd 0,0 48,1 fb=855005 area=0,0 783,31   ← tile 窗口从 tiling_area 正确推导（一个 783x31 的小 pass）
+v9 frag bnd 0,0 0,0 fb=89d081 area=0,0 15,15     ← 16x16 的 glyph/图标 pass
+v9 hscan nz=0/32768                               ← heap 前 128 KiB 无一非填充字
+v9 rt fbd=... rt0=04000000 06888c99 00002801 00000000   ← 这些是格式字；地址在 [8-9]（writeback_buffer.base）
+```
+- **tile 窗口**：`bound = tiling_area_px >> MALI_TILE_SHIFT` 与 area 完全一致 ⇒ 不是 bound 退化。
+- **FBD tag** = `FRAMEBUFFER_POINTER { zs_crc_extension_present, render_target_count }`（pan_fb.c:792），
+  `fb=855005` ⇒ 5 个 RT，`89d081` ⇒ 1 个 RT —— 正常。
+- **v9 RENDER_TARGET 布局**（v9_pack.h）：[0] internal_format/flags、[1] writeback_format/block/msaa/swizzle、
+  **[8-9] writeback_buffer.base（渲染地址）**、[10-11] stride、[12-15] clear color。
+- **top 的语义**：读到的 top = chunk_end − 已用（0x600000 初值 → 0x3fff00 → 0x3fb680 → 0x3cab80，分别为
+  0x100/18 KiB/218 KiB），**tile list 从 chunk 顶向下写**，所以数据在 `[0x3cab80, 0x400000)`——前 128 KiB
+  的扫描区域看不到它。
+- **diag684 探针**：heap 双区域扫描（底部 128 KiB + 顶部 256 KiB，统计 0xff00ff00 填充 / 0 / 有内容）；
+  RT 打印扩展到 writeback base 与 clear color；打印 VS 的 dyn bufs 描述符（vertex pulling 的顶点缓冲）。
+
 ## 0.3 历史推导过程（613→627，含被后续实验否证的中间结论；当前结论见 0.0–0.2）
 
 在 `renderCommandEncoderWithDescriptor` 里把显示面 pass 强制 `loadAction=Clear, clearColor=(0,1,0,1)`
