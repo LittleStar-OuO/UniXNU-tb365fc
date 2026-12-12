@@ -1303,6 +1303,22 @@ vendor 一致。⇒ JS_CONFIG 层再无差异嫌疑。
 - 其它已验证要点：提交前 flush BO（我们 storeAll() 已做）、新 BO 清零并 clean+invalidate 到 PoC、
   JS0=fragment/JS1=vertex+tiler（我们一致）、作业头/链式 Next 指针打包（我们一致）。
 
+**★★★ diag699 结果：修正了「VS 从未运行」的旧结论——GPU 确实为部分 draw 运行了 VS！**
+```
+d2r slot=1 ty=11 cfg=81b00 raw=2 st1=5 ch=1        ← flush reduction 已关闭，链仍正常完成
+v9 va packet=1 w2=00000001 ×8                       ← pointer=0（这 8 次未处理）
+v9 va packet=1 w2=00210001 ×2                       ← pointer=0x210000（GPU 回写了顶点数组！）
+v9 va packet=1 w2=00211001 ×4                       ← pointer=0x211000（同上）
+```
+DRAW.vertex_array 编码为 `packet(bit0) | pointer>>6`（v9_pack.h）：`w2=0x00210001` ⇒ pointer=0x210000
+（tiler heap 内 base+0x10000），`w4=0x10` 是 stride。**14 次提交中 6 次 GPU 分配了顶点数组、写了
+pointer/stride——即 VS 至少对这些 draw 执行过。** 这推翻了 diag697 的「GPU 从未到达 VS」判断
+（当时只看首条 `w2=00000001` 的日志被 head 截断误导）。
+- 但 heap 扫描仍全是 DRAM 图案、surface 仍全黑——矛盾指向：**tile 数据不在被扫窗口**，或
+  **GPU 写入的顶点数组内容为空/退化**（VS 运行了但产出退化三角形）。
+- **diag700**：用 shim 的全新映射（`native_mali_read_gpu_va`，绕开 CPU 缓存）读 GPU 回写的顶点数组
+  内容（pointer=0x210000/0x211000 处）——直接看 VS 输出的顶点 packet 是否含有效位置。
+
 ## 0.3 历史推导过程（613→627，含被后续实验否证的中间结论；当前结论见 0.0–0.2）
 
 在 `renderCommandEncoderWithDescriptor` 里把显示面 pass 强制 `loadAction=Clear, clearColor=(0,1,0,1)`
