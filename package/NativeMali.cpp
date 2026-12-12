@@ -215,6 +215,7 @@ bool gpuPowerOn(volatile uint32_t *g, uint32_t l2, uint32_t shader, uint32_t til
 
 struct GpuMem {
     OSPtr<IOMemoryDescriptor> desc;
+    OSSharedPtr<IOMemoryMap> cpuMap; // diag712: the real-page (uncached) mapping
     uint8_t *cpu;
     uint64_t phys;
     size_t len;
@@ -264,6 +265,16 @@ bool allocGpuMemPages(GpuMem &m, size_t len)
         return false;
     }
     m.cpu = reinterpret_cast<uint8_t *>(buf->getBytesNoCopy());
+    // diag712: diag711's magic pattern proved getBytesNoCopy() is a kernel-only
+    // view that never reaches the pages the user/GPU map. Map the descriptor
+    // itself (uncached) to get the real pages, as mapWindow() does for MMIO.
+    m.cpuMap = OSSharedPtr<IOMemoryMap>(
+        buf->map(kIOMapAnywhere | kIOMapInhibitCache), OSNoRetain);
+    if (m.cpuMap) {
+        uint8_t *real = reinterpret_cast<uint8_t *>(m.cpuMap->getVirtualAddress());
+        if (real)
+            m.cpu = real;
+    }
     m.len = len;
     m.phys = 0;
     m.imported = false;
@@ -696,6 +707,15 @@ struct MaliDevice {
                 // PoC so the user/GPU mapping sees the zeros, not stale DRAM.
                 clean_dcache64((addr64_t)(uintptr_t)bo[i].mem.cpu, (unsigned)bytes, 0);
                 flush_dcache64((addr64_t)(uintptr_t)bo[i].mem.cpu, (unsigned)bytes, 0);
+                // diag711: write a magic pattern over the first words through the
+                // kernel CPU view, so the user-side read tells a mapping-split
+                // (reads ff00ff00, never sees 0xDEADBEEF) from a working mapping
+                // (reads the magic).
+                volatile uint32_t *mw = (volatile uint32_t *)bo[i].mem.cpu;
+                for (unsigned k = 0; k < 8 && k * 4 < bytes; k++)
+                    mw[k] = 0xDEADBEEFu;
+                clean_dcache64((addr64_t)(uintptr_t)bo[i].mem.cpu, 32, 0);
+                flush_dcache64((addr64_t)(uintptr_t)bo[i].mem.cpu, 32, 0);
             }
             // diag706: diag705 proved the kernel's getBytesNoCopy() view and the
             // user/GPU view of this BO are different memory (the kernel zeroed
