@@ -1099,6 +1099,11 @@ MALLOC_VERTEX / FRAGMENT 作业**完整解码（tiler 描述符、primitive、FB
 与 `pan_jm.c` 参考配置逐项对照。注意 trace 的输出较大（日志环有限），且它会让提交走
 `drmSyncobjWait` 慢路径。
 
+**680 结果：trace 从未生效——`PANVK_DEBUG` 被插件覆盖。**
+- 插件在设备打开处强制 `setenv("PANVK_DEBUG","startup",1)`（为避开非一致缓存导致的
+  sync-bit abort），**覆盖**了 `startDumpFromBootArgs` 先设置的 `trace`，所以解码器没有输出。
+- **diag681**：插件改为把已有的 `PANVK_DEBUG` 与 `startup` **合并**（`prev,startup`），trace 真正生效。
+
 **构建纪律（再次踩到，写死）**：`ninja … | grep -i "error\|Linking"` 的 **grep 退出码恒为 0**，
 即使编译报错，`&&` 链和 mk 脚本也会继续、用**旧 dylib 打包**。以后构建判据必须是
 **ICD hash 变化**（`sha256sum`）或 `ninja … | tail` 里出现 `Linking target`，并在打包前核对。
