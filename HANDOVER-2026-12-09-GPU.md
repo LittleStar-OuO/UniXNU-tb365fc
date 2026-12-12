@@ -988,6 +988,26 @@ outputs_written、cal.color_map 前 4 项、rt_count）；
 （`mali-selftest=1`）；它可能挂 GPU。最小复现的调试应放在有人看屏的窗口，或用 `mali-skip-draws` 之类
 不提交真实几何的路径。
 
+**★ 674 事故的现场复盘（用户手动重启后回读 t≈110→18522 的持久化日志）**
+关键纠正：**内核没有 panic、也没挂死**——会话活了 **5.1 小时**（`uptime_s=18522`，t=18516 仍有触控
+事件，`TSP p dn/upf`）。真正失效的是**复位线程本身停了**：
+```
+（末条心跳）TSP ev t=110 up=114 … uc=124/27
+d2sub fail pid=147 raw=20000 jsst=80000005 st0=5 st1=5 ch=58   ← GPU 提交故障（slot1 fault 位 0x20000）
+d2cfault pid=147 0 head=1bf4580
+cpu_signal failed in DebuggerXCallEnter   ×3                  ← 内核调试器入口（其他 CPU 同步失败）
+（此后 TSP ev 心跳再无出现；触控线程照常到 t=18516）
+```
+因果链：pid 147（一个走插件 GPU 栈的客户端）的 draw 在 t≈110 **GPU 故障** → 内核调试器陷阱 →
+`lateLoop`（兼做触控/心跳/复位的那个线程）停摆 → 永远走不到 t=600 的 `systemReset()` →
+5.1 小时不重启。用户看到的"一排压扁苹果 logo"是冻结/错位的开机画面（显示侧）。
+⇒ **失效原因钉死**：**复位逻辑寄生在一个还会做 kprintf/触控/心跳的线程里，任何让该线程停摆的
+内核事件（这里是 GPU 故障 + 调试器陷阱）都会连带废掉自动复位**。
+⇒ **处置**：① 立即移除 `mali-selftest` 的 bundle-加载自检（本文件 0.33 已记录，插件已改，
+自检仅留给有人看屏时的 usertest/gpu_test）；② diag675 用**普通会话**（只带 `sheng-fb-gpu=1`）验证
+`auto-bcb` 到 600s 能正常复位；③ 中期：把复位挪到一个**极简单独线程**（只 IOSleep + 时间判断 +
+写 BCB + systemReset，不做 kprintf/触控/Mali 调用）——需要内核重建，作为恢复可靠性的正解排入。
+
 ## 0.3 历史推导过程（613→627，含被后续实验否证的中间结论；当前结论见 0.0–0.2）
 
 在 `renderCommandEncoderWithDescriptor` 里把显示面 pass 强制 `loadAction=Clear, clearColor=(0,1,0,1)`
