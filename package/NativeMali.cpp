@@ -901,7 +901,13 @@ struct MaliDevice {
         // starts with a malloc-vertex job). A chain run under the wrong type
         // is executed as that kind of job: compute under the old 0x3700 (type
         // 7, tiler) was reported as TILE_RANGE_FAULT.
-        const uint32_t jscfg = 0x85000u | (((uint32_t)type & 0xfu) << 8);
+        // diag693: the vertex/tiler chain also carries JS_CONFIG_START_MMU
+        // (bit 15, what panfrost sets under HW_ISSUE_10649): the tiler's
+        // malloc-vertex stage fetches through addresses the fragment job never
+        // touches, and with plain 0x85000 it bins nothing. Fragment chains
+        // keep the proven value.
+        const uint32_t jscfg = 0x85000u | (((uint32_t)type & 0xfu) << 8) |
+                               ((reqFlags & 1u) ? 0u : 0x8000u);
         const bool done = submitAndWait(gpu, headVa, shader, jscfg, raw, jsst,
                                         slot);
         static unsigned d2rLogged;
