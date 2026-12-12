@@ -1063,6 +1063,23 @@ v9 vs nopsiz=0 sec=0 wreg=32 sreg=32 gsize=0 slots=2 secvary=0 pos=869040 var=0
 `bindings_valid`、前两个绑定缓冲的地址/大小）。判据：`b0=0` 或 `bv=0` ⇒ 顶点数据没绑定，
 VS 读垃圾 → 无图元（断点在绑定/描述符链）；地址非零 ⇒ 断点在更下游的硬件读取。
 
+**678 结果：顶点缓冲已绑定，但规模可疑。**
+```
+v9 vb n=1 av=1 bv=1 b0=89d000/96 b1=0/0
+```
+- `bv=1`、地址 `0x89d000` 非零 ⇒ 顶点缓冲**确实绑定**；
+- 但 `av=1`（只有 1 个属性）而 CA 的 Metal 描述符有 4 个（Float4@0/Float2@16/Float2@24/Half4@32）；
+- 缓冲仅 **96 字节 = 6 顶点 × 16**，而 Metal 的 stride 是 48（6 顶点需 288 字节）。
+  ⇒ Vulkan 层的顶点输入（stride/属性）与 Metal 描述符可能不一致——若 stride 被译成 16，
+    VS 按错误步长取位置（把 texcoord 当位置），几何退化、tiler 收不到图元。
+**diag679（ICD `060c8067`，待跑）**：打印 `v9 vi stride0/a0_fmt/a0_off/a0_bind/a1_fmt/a1_off`
+（管线顶点输入的步长与头两个属性的格式/偏移/绑定）。判据：`stride0=16`（或 `a0_bind` 指向错缓冲）
+⇒ 运行时/管线把 Metal 顶点描述符译错，修顶点输入映射即可；`stride0=48` ⇒ 转向硬件属性读取。
+
+**构建纪律（再次踩到，写死）**：`ninja … | grep -i "error\|Linking"` 的 **grep 退出码恒为 0**，
+即使编译报错，`&&` 链和 mk 脚本也会继续、用**旧 dylib 打包**。以后构建判据必须是
+**ICD hash 变化**（`sha256sum`）或 `ninja … | tail` 里出现 `Linking target`，并在打包前核对。
+
 ## 0.3 历史推导过程（613→627，含被后续实验否证的中间结论；当前结论见 0.0–0.2）
 
 在 `renderCommandEncoderWithDescriptor` 里把显示面 pass 强制 `loadAction=Clear, clearColor=(0,1,0,1)`
