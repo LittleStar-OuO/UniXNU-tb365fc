@@ -672,21 +672,19 @@ struct MaliDevice {
             if (bo[i].mem.cpu) {
                 bzero(bo[i].mem.cpu, bytes);
                 bo[i].mem.desc->performOperation(kIOMemoryIncoherentIOFlush, 0, bytes);
-                // diag703: prove the zero actually landed in the memory the CPU
-                // mapping sees, and print the physical page the PTE will use, so
-                // a "GPU wrote nothing / CPU reads DRAM" split can be told apart
-                // from a "CPU and GPU see different pages" split.
-                static unsigned d2boProbe;
-                if (d2boProbe < 12) {
-                    const volatile uint32_t *w = (const volatile uint32_t *)bo[i].mem.cpu;
-                    IOByteCount sl = 0;
-                    const uint64_t pa0 = bo[i].mem.desc->getPhysicalSegment(0, &sl, kIOMemoryMapperNone);
-                    kprintf("d2boz bytes=%u va=%llx cpu[0]=%08x cpu[16k]=%08x pa=%llx\n",
-                        (unsigned)bytes, (unsigned long long)va, w[0],
-                        bytes > 0x4000 ? w[0x4000 / 4] : 0,
-                        (unsigned long long)pa0);
-                    d2boProbe++;
+            }
+            // diag706: diag705 proved the kernel's getBytesNoCopy() view and the
+            // user/GPU view of this BO are different memory (the kernel zeroed
+            // its view; the GPU/user read ff00ff00). Zero through writeBytes()
+            // instead, which goes through the descriptor's own path to the real
+            // pages, the way the reference driver zeroes new BOs.
+            if (bytes && bo[i].mem.desc) {
+                static uint8_t zeroPage[0x1000];
+                for (size_t off = 0; off < bytes; off += 0x1000) {
+                    const size_t n = (bytes - off) < 0x1000 ? (bytes - off) : 0x1000;
+                    bo[i].mem.desc->writeBytes(off, zeroPage, n);
                 }
+                bo[i].mem.desc->performOperation(kIOMemoryIncoherentIOFlush, 0, bytes);
             }
             const uint64_t va = as.allocVa(bytes);
             if (!va) {
@@ -702,6 +700,30 @@ struct MaliDevice {
                     kprintf("d2bo ok bytes=%u va=%llx used=%u\n",
                         (unsigned)bytes, (unsigned long long)va, as.usedPages);
                     d2boOk++;
+                }
+            }
+            {
+                // diag703: prove the zero landed in the memory the CPU mapping
+                // sees, and print the physical page the PTE will use, so a
+                // "GPU wrote nothing / CPU reads DRAM" split can be told apart
+                // from a "CPU and GPU see different pages" split.
+                static unsigned d2boProbe;
+                if (d2boProbe < 12 && bo[i].mem.cpu) {
+                    const volatile uint32_t *w = (const volatile uint32_t *)bo[i].mem.cpu;
+                    IOByteCount sl = 0;
+                    const uint64_t pa0 = bo[i].mem.desc->getPhysicalSegment(0, &sl, kIOMemoryMapperNone);
+                    // diag704: the page 0x210000 maps is PTE page 16 of the heap;
+                    // print the physical page getPhysicalSegment returns there,
+                    // beside the page the CPU zeroed (page 0), to expose a
+                    // non-contiguous BO whose per-page PA lookup is wrong.
+                    IOByteCount sl16 = 0;
+                    const uint64_t pa16 = bytes > 0x10000 ?
+                        bo[i].mem.desc->getPhysicalSegment(0x10000, &sl16, kIOMemoryMapperNone) : 0;
+                    kprintf("d2boz bytes=%u va=%llx cpu0=%08x cpu16k=%08x pa=%llx pa16=%llx\n",
+                        (unsigned)bytes, (unsigned long long)va, w[0],
+                        bytes > 0x4000 ? w[0x4000 / 4] : 0,
+                        (unsigned long long)pa0, (unsigned long long)pa16);
+                    d2boProbe++;
                 }
             }
             as.mapRangePages(va, bo[i].mem, bytes);
