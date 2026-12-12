@@ -731,6 +731,36 @@ struct MaliDevice {
             // diag713: removed - its writeBytes() overwrote the magic written
             // above through the map() mapping, and it too never reached the
             // user/GPU pages. The map() mapping (diag712) is the one to trust.
+            {
+                // diag722: the kernel's map/CPU view and the client/GPU view of
+                // this BO are different pages (diag719: kernel reads 0, client
+                // reads ff). The GPU page table is built from getPhysicalSegment,
+                // so zero those physical pages directly through ml_io_map - the
+                // one address the GPU definitely uses.
+                extern vm_offset_t ml_io_map(vm_offset_t phys, vm_size_t size);
+                uint64_t cleared = 0;
+                for (size_t off = 0; off < bytes; off += 0x1000) {
+                    IOByteCount sl = 0;
+                    const uint64_t pa =
+                        bo[i].mem.desc->getPhysicalSegment(off, &sl, kIOMemoryMapperNone);
+                    if (!pa)
+                        continue;
+                    vm_offset_t map = ml_io_map((vm_offset_t)pa, 0x1000);
+                    if (map) {
+                        volatile uint8_t *p = (volatile uint8_t *)map;
+                        for (unsigned k = 0; k < 0x1000; k++)
+                            p[k] = 0;
+                        cleared++;
+                    }
+                }
+                static unsigned d2phys;
+                if (d2phys < 16) {
+                    kprintf("d2phys va=%llx pages=%u cleared=%llu\n",
+                            (unsigned long long)va, (unsigned)(bytes >> 12),
+                            (unsigned long long)cleared);
+                    d2phys++;
+                }
+            }
             const uint64_t va = as.allocVa(bytes);
             if (!va) {
                 bo[i].mem.desc->release();
@@ -858,6 +888,22 @@ struct MaliDevice {
         }
         as.mapRangePages(va, bo[h].mem, bo[h].mem.len);
         bo[h].va = va;
+        {
+            // diag721: boMap remaps a BO to a caller-chosen VA. If the same BO
+            // is mapped twice (or the VA reused across clients) the GPU page
+            // table ends up pointing where the CPU zero did not write.
+            static unsigned d2bm;
+            if (d2bm < 20) {
+                IOByteCount sl = 0;
+                const uint64_t pa =
+                    bo[h].mem.desc ? bo[h].mem.desc->getPhysicalSegment(0, &sl,
+                        kIOMemoryMapperNone) : 0;
+                kprintf("d2bm h=%d va=%llx pa=%llx len=%u\n", h,
+                        (unsigned long long)va, (unsigned long long)pa,
+                        (unsigned)bo[h].mem.len);
+                d2bm++;
+            }
+        }
         return true;
     }
 
