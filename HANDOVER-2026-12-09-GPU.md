@@ -1076,6 +1076,19 @@ v9 vb n=1 av=1 bv=1 b0=89d000/96 b1=0/0
 （管线顶点输入的步长与头两个属性的格式/偏移/绑定）。判据：`stride0=16`（或 `a0_bind` 指向错缓冲）
 ⇒ 运行时/管线把 Metal 顶点描述符译错，修顶点输入映射即可；`stride0=48` ⇒ 转向硬件属性读取。
 
+**679 结果：stride 16 / UINT4 / 单属性是"顶点拉取"的哑元，不是翻译错误。**
+```
+v9 vi stride0=16 rate0=0 a0_fmt=107 a0_off=0 a0_bind=0 a1_fmt=0 a1_off=0
+```
+- `a0_fmt=107` = `VK_FORMAT_R32G32B32A32_UINT`（16 字节），**单属性、stride 16**：运行时的
+  Vulkan 顶点输入只挂一个 UINT4 哑元，真正的 Metal 顶点描述符（Float4@0/Float2@16/Float2@24/
+  Half4@32、stride 48）编译进着色器，由**着色器自己经描述符抓顶点**（vertex pulling）。
+- 所以"96 字节/stride16/1 属性"并不等于翻译错误；633 的 dump 里真正的顶点数据是
+  `vertex buffer 262144+320`（Metal 侧 256 KB 池）。
+⇒ **最后的对账点**：运行时把 Metal 顶点缓冲塞进 v9 的 dyn bufs（动态缓冲描述符）时，
+地址/大小/绑定槽是否与着色器里顶点拉取期望的槽位一致。下一探针：打印 v9 驱动集的 dyn bufs
+（`cmd_fill_dyn_bufs` 后的 BUFFER 描述符的 address/size）与 `vs_desc_info->dyn_bufs` 的槽位表。
+
 **构建纪律（再次踩到，写死）**：`ninja … | grep -i "error\|Linking"` 的 **grep 退出码恒为 0**，
 即使编译报错，`&&` 链和 mk 脚本也会继续、用**旧 dylib 打包**。以后构建判据必须是
 **ICD hash 变化**（`sha256sum`）或 `ninja … | tail` 里出现 `Linking target`，并在打包前核对。
