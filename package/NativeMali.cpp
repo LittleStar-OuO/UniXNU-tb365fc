@@ -700,18 +700,13 @@ struct MaliDevice {
             // after zeroing, as the reference driver does for every new BO.
             if (bo[i].mem.cpu) {
                 bzero(bo[i].mem.cpu, bytes);
-                // diag714: fill the WHOLE BO with a magic pattern (not just the
-                // first words). The ICD then scans the heap after the draw: if
-                // most words are still 0xDEADBEEF the GPU barely touched it; if
-                // they turned into ff00ff00 the GPU wrote the heap (tiler), so
-                // ff00ff00 is real tiler output, not uninitialized DRAM.
-                {
-                    volatile uint32_t *mw = (volatile uint32_t *)bo[i].mem.cpu;
-                    const size_t nwords = bytes / 4;
-                    for (size_t k = 0; k < nwords; k++)
-                        mw[k] = 0xDEADBEEFu;
-                }
                 bo[i].mem.desc->performOperation(kIOMemoryIncoherentIOFlush, 0, bytes);
+                // diag708: performOperation's flush does not reach PoC for this
+                // descriptor; the reference driver uses the EL1 cache ops
+                // directly. clean (write back) then invalidate the zeroed BO to
+                // PoC so the user/GPU mapping sees the zeros.
+                // (diag714's whole-BO magic fill is removed: it scribbled the
+                // vertex arrays panvk fills, so it must not stay.)
                 clean_dcache64((addr64_t)(uintptr_t)bo[i].mem.cpu, (unsigned)bytes, 0);
                 flush_dcache64((addr64_t)(uintptr_t)bo[i].mem.cpu, (unsigned)bytes, 0);
             }
