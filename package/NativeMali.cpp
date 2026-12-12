@@ -901,13 +901,15 @@ struct MaliDevice {
         // starts with a malloc-vertex job). A chain run under the wrong type
         // is executed as that kind of job: compute under the old 0x3700 (type
         // 7, tiler) was reported as TILE_RANGE_FAULT.
-        // diag693: the vertex/tiler chain also carries JS_CONFIG_START_MMU
-        // (bit 15, what panfrost sets under HW_ISSUE_10649): the tiler's
-        // malloc-vertex stage fetches through addresses the fragment job never
-        // touches, and with plain 0x85000 it bins nothing. Fragment chains
-        // keep the proven value.
-        const uint32_t jscfg = 0x85000u | (((uint32_t)type & 0xfu) << 8) |
-                               ((reqFlags & 1u) ? 0u : 0x8000u);
+        // diag693 tried JS_CONFIG_START_MMU (bit 15) on the vtc chain: the
+        // chain then completed with an exception word of 0 (diag682-692: 1)
+        // and still binned nothing, so the proven value stays.
+        // diag699: 0x85000 = THREAD_PRI(8) | 0x5000, and 0x5000 = END_FLUSH_CLEAN | ENABLE_FLUSH_REDUCTION
+        // (bit 14). The reference iOS driver (Mali-G52, hardware-verified) always writes
+        // JS_FLUSH_ID_NEXT whenever that bit is set; we never wrote one, so the GPU can skip the
+        // start/end cache clean+invalidate and the vertex stage reads stale (zero) vertex data:
+        // degenerate triangles, nothing binned. Clear bit 14 so every job flushes fully.
+        const uint32_t jscfg = 0x81000u | (((uint32_t)type & 0xfu) << 8);
         const bool done = submitAndWait(gpu, headVa, shader, jscfg, raw, jsst,
                                         slot);
         static unsigned d2rLogged;

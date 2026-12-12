@@ -1289,6 +1289,20 @@ DISABLE_DESCRIPTOR_WR_BK——这正是链异常字=0 的原因**；真正的 ST
 bits 8-11 就是「job 头 type」字段**（CACHE_FLUSH=3、MALLOC_VERTEX=0xB），我们的 jscfg 构造与
 vendor 一致。⇒ JS_CONFIG 层再无差异嫌疑。
 
+**★★★ 关键参照项目（2026-12-12 调研）：`Dracen-W/MaliMetal` + `Dracen-W/Mali-G52`**——与我们是
+同一套栈（Metal→metal2vulkan→PanVK→自研 XNU 内核驱动 NativeMali→Mali），**已在 iOS 16.7.16 真机
+跑通完整 UI 渲染**（SpringBoard/backboardd/QuartzCore）。区别仅 GPU：它是 Bifrost v7（PanVK v7），
+我们是 Valhall v9，但内核提交层与踩坑高度可比。其 `docs/IOS16_BRINGUP_PITFALLS.md` 与
+`docs/ARCHITECTURE_AND_BRINGUP.md` 的要点：
+- **Mali-G52 的 `NativeMaliJobSlot::configValue` 与我们内核的 jscfg 逐位对照**：它设
+  `JS_CONFIG_THREAD_PRI(8) | START_FLUSH_CLEAN_INVALIDATE | END_FLUSH_CLEAN_INVALIDATE |
+  ENABLE_FLUSH_REDUCTION`，**并且每次提交都写 `JS_FLUSH_ID_NEXT`**；它不设 START_MMU（v7 无
+  HW_ISSUE_10649）。我们内核的 0x85000 含 ENABLE_FLUSH_REDUCTION（bit14）却**从未写 flush id**。
+- **diag699（依据此差异）**：jscfg 0x85000 → **0x81000**（仅清 bit14），让每个 job 做完整
+  start/end cache clean+invalidate，排除「flush reduction 未配套 flush id 导致 VS 读到旧顶点数据」。
+- 其它已验证要点：提交前 flush BO（我们 storeAll() 已做）、新 BO 清零并 clean+invalidate 到 PoC、
+  JS0=fragment/JS1=vertex+tiler（我们一致）、作业头/链式 Next 指针打包（我们一致）。
+
 ## 0.3 历史推导过程（613→627，含被后续实验否证的中间结论；当前结论见 0.0–0.2）
 
 在 `renderCommandEncoderWithDescriptor` 里把显示面 pass 强制 `loadAction=Clear, clearColor=(0,1,0,1)`
