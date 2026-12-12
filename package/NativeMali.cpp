@@ -265,29 +265,10 @@ bool allocGpuMemPages(GpuMem &m, size_t len)
         return false;
     }
     m.cpu = reinterpret_cast<uint8_t *>(buf->getBytesNoCopy());
-    // diag712: diag711's magic pattern proved getBytesNoCopy() is a kernel-only
-    // view that never reaches the pages the user/GPU map. Map the descriptor
-    // itself (uncached) to get the real pages, as mapWindow() does for MMIO.
-    m.cpuMap = OSSharedPtr<IOMemoryMap>(
-        buf->map(kIOMapAnywhere | kIOMapInhibitCache), OSNoRetain);
-    bool mapOk = false;
-    if (m.cpuMap) {
-        uint8_t *real = reinterpret_cast<uint8_t *>(m.cpuMap->getVirtualAddress());
-        if (real) {
-            m.cpu = real;
-            mapOk = true;
-        }
-    }
-    {
-        // diag717: did the real-page map() succeed for this BO? If not, m.cpu
-        // stays the getBytesNoCopy shadow and the kernel zeroes the wrong pages.
-        static unsigned d2map;
-        if (d2map < 16) {
-            kprintf("d2map len=%u mapOk=%d cpu=%llx\n", (unsigned)len, mapOk ? 1 : 0,
-                    (unsigned long long)(uintptr_t)m.cpu);
-            d2map++;
-        }
-    }
+    // diag724: reverted diag712's buf->map() here. It never fixed the view split
+    // (diag720-723 still read ff00ff00 on the client side) and diag721-723 hung
+    // before the auto-bcb reset - a per-BO kernel IOMemoryMap on every
+    // allocation is not the fix and is the last change before the hang.
     m.len = len;
     m.phys = 0;
     m.imported = false;
@@ -1542,12 +1523,12 @@ IOReturn NativeMaliUserClient::clientMemoryForType(UInt32 type,
     IOOptionBits *options, IOMemoryDescriptor **memory)
 {
     if (options) {
-        // diag720: the reference NativeMali driver maps BOs with
-        // kIOMapWriteCombineCache so the client's view is the GPU's pages (no
-        // private cached shadow). A zero option let the client map a cached,
-        // divergent view - the kernel-zeroed pages and the client's ff00ff00
-        // never met. Match the reference.
-        *options = kIOMapAnywhere | kIOMapWriteCombineCache;
+        // diag724: reverted diag720's kIOMapWriteCombineCache. It did not fix
+        // the view split and diag721-723 (which carried it) then hung before
+        // the auto-bcb reset; the plain default (0) was the last state that
+        // reset reliably (diag713). Revisit only with a verified shared-mapping
+        // descriptor, not an option bit.
+        *options = 0;
     }
     if (!memory) {
         return kIOReturnBadArgument;
@@ -1580,27 +1561,9 @@ IOReturn NativeMaliUserClient::clientMemoryForType(UInt32 type,
     if (!desc) {
         return kIOReturnNotReady;
     }
-    {
-        // diag719: at the exact moment the client asks for the BO's memory,
-        // read its first words through the kernel real-page map. If they are
-        // zero (as bzero left them) but the client's IOConnectMapMemory64 shows
-        // ff00ff00, the mapping path itself hands the client different pages.
-        static unsigned d2cm;
-        if (d2cm < 20) {
-            IOMemoryMap *m = desc->map(kIOMapAnywhere | kIOMapInhibitCache);
-            if (m) {
-                const volatile uint32_t *w =
-                    (const volatile uint32_t *)m->getVirtualAddress();
-                if (w) {
-                    flush_dcache64((addr64_t)(uintptr_t)w, 16, 0);
-                    kprintf("d2cm h=%d type=%u %08x %08x %08x %08x\n",
-                            h, (unsigned)type, w[0], w[1], w[2], w[3]);
-                }
-                m->release();
-            }
-            d2cm++;
-        }
-    }
+    // diag724: removed diag719's d2cm probe - its desc->map() built a kernel
+    // mapping on every clientMemoryForType, the same per-BO mapping storm that
+    // hung diag721-723.
     desc->retain();
     *memory = desc;
     return kIOReturnSuccess;
