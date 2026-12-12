@@ -1149,6 +1149,25 @@ diag676 的 heap 探针因 `NO_MMAP`（addr.host=NULL）从未生效；shim 的 
 非零 ⇒ tiler 有数据，断点在 fragment job 消费（FBD/tile 列表/提交依赖）。
 `v9 heapdesc` 的 top 回写与否同样指示 tiler 是否启动。
 
+**diag682 结果（探针首次生效）**：
+```
+v9 heap ff00ff00 ×8                                  ← heap 开头 32 字节 = 未初始化 DRAM 残留
+v9 heapdesc 00000329 00400000 00200000 00000000 00210400 00000000 003fff00 00000000
+             [0]type|buf [1]size=4M [2-3]base=0x200000 [4-5]bottom      [6-7]top
+  后续快照：bottom 0x210400→0x212400（+8KB，tile list 在分配）；top 0x3fff00/0x3fb680/0x3cab80（在动）
+d2r slot=1 ty=11 cfg=85b00 raw=2 st1=5 ch=1  ×13   ← MALLOC_VERTEX 链全部 done、无 fault
+d2r slot=1 ty=4  cfg=85400 raw=2 st1=5 ch=1  ×11   ← COMPUTE 链（m2v 的合并作业）
+d2sub ok raw=1 jsst=5  ×N                            ← FRAGMENT 链（type 9 走 d2sub 路径）
+wb #4 id=10 nz=66065/66065 mid=ff000000              ← surface 全是黑色 BGRA（alpha 计入 nz）
+gop frame nz=0/64；dswap xfer=0                      ← 显示路径仍未传输
+```
+- **tiler 活着**：bottom/top 由 GPU 回写且持续变化（每次 draw 分配 tile list）。
+- **但 heap 开头 32 字节是 0xff00ff00 未初始化图案**——tile list 数据不在此处（polygon list 空 entry 或
+  数据在 bottom 附近）。shim 的 mmap 是 non-cacheable，读数可信（priv_bo_invalidate 的 no-op 无碍）。
+- 注意 v9 的 fragment job type = **9**（内核 d2jt fallback `slot==0 ? 9 : 4` 证实），MALLOC_VERTEX = 11。
+- **diag683 探针**：扫描 heap 前 128 KiB 统计非 0xff00ff00 字（定位真实 tile 数据）；打印 fragment job
+  的 `bnd`（tile 窗口）与 `fb`（FBD 标签指针）；打印 FBD 首 RT 的地址（应是 surface 的 GPU VA）。
+
 ## 0.3 历史推导过程（613→627，含被后续实验否证的中间结论；当前结论见 0.0–0.2）
 
 在 `renderCommandEncoderWithDescriptor` 里把显示面 pass 强制 `loadAction=Clear, clearColor=(0,1,0,1)`
