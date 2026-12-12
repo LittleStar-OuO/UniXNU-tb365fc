@@ -1022,6 +1022,12 @@ pass-end id=2 draws=2                                 ← 显示 pass 确有 2 �
 下一步探针：在 ICD 提交完成后读 tiler heap 的头部（tile list 指针）与/或 POSITION 变体的
 `spds.pos_triangles` 内容，区分这两者。
 
+**diag676 探针（ICD `7b912e6c`）**：`jm/panvk_vX_gpu_queue.c` 在 **vtc 链同步提交完成之后、
+frag 提交之前**，`panvk_priv_bo_invalidate(dev->tiler_heap,0,64)` 后读 tiler heap 的前 8 个字
+（`v9 heap …`）。内核提交是同步的（`submitAndWait`），此刻 tiler 已跑完、tile 列表已写入堆：
+- 有 draw 的批次后 `v9 heap` 非零 ⇒ 几何确实进了 tiler，断点在片元 job 的消费/FBD；
+- 全零 ⇒ VS 没产出有效图元（位置退化），断点在顶点/POSITION 变体。
+
 ## 0.3 历史推导过程（613→627，含被后续实验否证的中间结论；当前结论见 0.0–0.2）
 
 在 `renderCommandEncoderWithDescriptor` 里把显示面 pass 强制 `loadAction=Clear, clearColor=(0,1,0,1)`
