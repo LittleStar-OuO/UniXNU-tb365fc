@@ -1240,6 +1240,19 @@ diag692  heap 顶部 8 KiB（polygon list 区）清零有效（z=2048），tiler
   vtc 链的 JS_CONFIG 加 START_MMU（bit 15，panfrost 在 HW_ISSUE_10649 下设置的值）；
   frag 链保持原值，fault 不会波及已验证的 clear 路径。
 
+**diag693 结果：START_MMU 有害，已回退。** `d2r cfg=8db00` 生效、st1=5（done），但链头异常字
+`ch=0`（正常时硬件写 1）且 binning 仍空、画面仍黑。内核已恢复 0x85000 并重建（kernel.macho
+14:18，sha 74746fb2）。
+
+**参考项目调试史（FristOneRR-Panvk-Source，47 commits）带来的新线索：**
+- 他们的 tiler heap 是 **128–512 MiB grow-on-fault**，并在日志里见过 **0x60 OUT_OF_MEMORY**
+  （低于 128 MiB 时）——我们的固定 4 MiB 可能太小，让 tiler 在 bin 之前就失败。
+- 其它修复（首个 vtc 链被 warmup 分支丢弃、atom 表满丢 job、tiler heap 串行化）都对应
+  kbase 用户态实现，panfrost uapi 的我们无此问题。
+- **diag694**：tiler heap 4 MiB → **8 MiB**（shim 真内存 BO 的窗口上限）；heap 扫描窗口改到
+  top=base+2 MiB 的 chunk 尾部 [base+0x1c0000, base+0x200000)（数据应在此处）。若 8 MiB 仍空，
+  下一层是「扩内核的 GPU VA 窗口以容纳 ≥32 MiB 的真内存 heap」。
+
 ## 0.3 历史推导过程（613→627，含被后续实验否证的中间结论；当前结论见 0.0–0.2）
 
 在 `renderCommandEncoderWithDescriptor` 里把显示面 pass 强制 `loadAction=Clear, clearColor=(0,1,0,1)`
