@@ -700,39 +700,29 @@ struct MaliDevice {
             // after zeroing, as the reference driver does for every new BO.
             if (bo[i].mem.cpu) {
                 bzero(bo[i].mem.cpu, bytes);
+                // diag714: fill the WHOLE BO with a magic pattern (not just the
+                // first words). The ICD then scans the heap after the draw: if
+                // most words are still 0xDEADBEEF the GPU barely touched it; if
+                // they turned into ff00ff00 the GPU wrote the heap (tiler), so
+                // ff00ff00 is real tiler output, not uninitialized DRAM.
+                {
+                    volatile uint32_t *mw = (volatile uint32_t *)bo[i].mem.cpu;
+                    const size_t nwords = bytes / 4;
+                    for (size_t k = 0; k < nwords; k++)
+                        mw[k] = 0xDEADBEEFu;
+                }
                 bo[i].mem.desc->performOperation(kIOMemoryIncoherentIOFlush, 0, bytes);
-                // diag708: performOperation's flush does not reach PoC for this
-                // descriptor; the reference driver uses the EL1 cache ops
-                // directly. clean (write back) then invalidate the zeroed BO to
-                // PoC so the user/GPU mapping sees the zeros, not stale DRAM.
                 clean_dcache64((addr64_t)(uintptr_t)bo[i].mem.cpu, (unsigned)bytes, 0);
                 flush_dcache64((addr64_t)(uintptr_t)bo[i].mem.cpu, (unsigned)bytes, 0);
-                // diag711: write a magic pattern over the first words through the
-                // kernel CPU view, so the user-side read tells a mapping-split
-                // (reads ff00ff00, never sees 0xDEADBEEF) from a working mapping
-                // (reads the magic).
-                volatile uint32_t *mw = (volatile uint32_t *)bo[i].mem.cpu;
-                for (unsigned k = 0; k < 8 && k * 4 < bytes; k++)
-                    mw[k] = 0xDEADBEEFu;
-                clean_dcache64((addr64_t)(uintptr_t)bo[i].mem.cpu, 32, 0);
-                flush_dcache64((addr64_t)(uintptr_t)bo[i].mem.cpu, 32, 0);
             }
             // diag706: diag705 proved the kernel's getBytesNoCopy() view and the
             // user/GPU view of this BO are different memory (the kernel zeroed
             // its view; the GPU/user read ff00ff00). Zero through writeBytes()
             // instead, which goes through the descriptor's own path to the real
             // pages, the way the reference driver zeroes new BOs.
-            if (bytes && bo[i].mem.desc) {
-                static uint8_t zeroPage[0x1000];
-                for (size_t off = 0; off < bytes; off += 0x1000) {
-                    const size_t n = (bytes - off) < 0x1000 ? (bytes - off) : 0x1000;
-                    bo[i].mem.desc->writeBytes(off, zeroPage, n);
-                }
-                if (bo[i].mem.cpu) {
-                    clean_dcache64((addr64_t)(uintptr_t)bo[i].mem.cpu, (unsigned)bytes, 0);
-                    flush_dcache64((addr64_t)(uintptr_t)bo[i].mem.cpu, (unsigned)bytes, 0);
-                }
-            }
+            // diag713: removed - its writeBytes() overwrote the magic written
+            // above through the map() mapping, and it too never reached the
+            // user/GPU pages. The map() mapping (diag712) is the one to trust.
             const uint64_t va = as.allocVa(bytes);
             if (!va) {
                 bo[i].mem.desc->release();
