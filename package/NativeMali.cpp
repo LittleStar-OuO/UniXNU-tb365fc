@@ -1523,7 +1523,12 @@ IOReturn NativeMaliUserClient::clientMemoryForType(UInt32 type,
     IOOptionBits *options, IOMemoryDescriptor **memory)
 {
     if (options) {
-        *options = 0;
+        // diag720: the reference NativeMali driver maps BOs with
+        // kIOMapWriteCombineCache so the client's view is the GPU's pages (no
+        // private cached shadow). A zero option let the client map a cached,
+        // divergent view - the kernel-zeroed pages and the client's ff00ff00
+        // never met. Match the reference.
+        *options = kIOMapAnywhere | kIOMapWriteCombineCache;
     }
     if (!memory) {
         return kIOReturnBadArgument;
@@ -1561,7 +1566,6 @@ IOReturn NativeMaliUserClient::clientMemoryForType(UInt32 type,
         // read its first words through the kernel real-page map. If they are
         // zero (as bzero left them) but the client's IOConnectMapMemory64 shows
         // ff00ff00, the mapping path itself hands the client different pages.
-        extern void native_mali_log(const char *fmt, ...);
         static unsigned d2cm;
         if (d2cm < 20) {
             IOMemoryMap *m = desc->map(kIOMapAnywhere | kIOMapInhibitCache);
@@ -1570,8 +1574,8 @@ IOReturn NativeMaliUserClient::clientMemoryForType(UInt32 type,
                     (const volatile uint32_t *)m->getVirtualAddress();
                 if (w) {
                     flush_dcache64((addr64_t)(uintptr_t)w, 16, 0);
-                    native_mali_log("d2cm h=%d type=%u %08x %08x %08x %08x",
-                                    h, (unsigned)type, w[0], w[1], w[2], w[3]);
+                    kprintf("d2cm h=%d type=%u %08x %08x %08x %08x\n",
+                            h, (unsigned)type, w[0], w[1], w[2], w[3]);
                 }
                 m->release();
             }
