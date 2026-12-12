@@ -1431,6 +1431,23 @@ diag717  d2map：tiler_heap 8MB 的 map(kIOMapInhibitCache) 成功（mapOk=1）�
   draw 后变 ff」→ 则 ff 是 GPU tiler 真实输出（回到 tiler 配置问题，而非映射）；若 draw 前已是 ff
   → 映射问题。
 
+**diag718–723：映射分离最终确认，物理直写尝试导致设备卡死（已回退）。**
+```
+diag718  d2hp pre/post 均为零（内核 map 视图），但 heapcmp 用户态 ff → 映射分离坐实
+diag719  d2cm（clientMemoryForType 时刻）也全零 → 内核 map 与 IOConnectMapMemory64 不同页
+diag720  *options=kIOMapWriteCombineCache → 仍 ff（无效）
+diag721  boMap 从未调用（d2bm 无输出）→ 排除 VA 复用
+diag722  改用 ml_io_map 逐页（2048 次/8MiB BO）物理直写零 → 设备启动后离线 30+ 分钟、auto-bcb
+         未触发（BO 分配路径在 lateLoop 复位线程之前卡死）
+diag723  已回退 diag722（删除逐页 ml_io_map），恢复 diag721 行为；内核构建中
+```
+- **教训（写死）**：**绝不在 BO 分配路径里做逐页 `ml_io_map`（8MiB = 2048 次）**——它会卡死 XNU
+  且跑不到 auto-bcb 复位，违反「别把复位搞没」。任何大 BO 的物理操作必须先验证映射数上限。
+- **映射分离的结论未变**：内核 `getBytesNoCopy`/`map()` 与用户态 `IOConnectMapMemory64` 是不同
+  物理页；但「逐页物理直写」是错误的方向（会卡死）。若继续，应查 `IOBufferMemoryDescriptor` 的
+  正确共享映射构造（参考实现的 `NativeMaliXnuBuffers::descriptor()` 自定义 descriptor），而非
+  逐页 ml_io_map。
+
 ## 0.3 历史推导过程（613→627，含被后续实验否证的中间结论；当前结论见 0.0–0.2）
 
 在 `renderCommandEncoderWithDescriptor` 里把显示面 pass 强制 `loadAction=Clear, clearColor=(0,1,0,1)`
