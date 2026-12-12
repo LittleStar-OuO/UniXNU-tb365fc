@@ -1055,6 +1055,14 @@ v9 vs nopsiz=0 sec=0 wreg=32 sreg=32 gsize=0 slots=2 secvary=0 pos=869040 var=0
 下一步：`PANVK_DEBUG=trace` 让解码器把**实际提交的 MALLOC_VERTEX 作业**完整打印出来
 （pandecode，含 tiler 描述符/primitive/shaders/attributes 的真实字段），与参考配置逐项对照。
 
+**678 的静态补充**：v9 分支**并非缺属性路径**——`v9_emit_vs_attrib` + `v9_prepare_vs_driver_set_ex`
+会为每个有效属性下发 ATTRIBUTE 描述符，并为每个顶点缓冲下发 `BUFFER` 描述符
+（`cfg.address = vb->address; cfg.size = vb->size`）。所以关键收窄为：**顶点缓冲地址本身是否为 0/未绑定**。
+**diag678（ICD 待跑）**：在 `v9_prepare_vs_driver_set_ex` 里打印
+`v9 vb n=%u av=%x bv=%x b0=%llx/%llu b1=%llx/%llu`（顶点缓冲数、`attributes_valid`、
+`bindings_valid`、前两个绑定缓冲的地址/大小）。判据：`b0=0` 或 `bv=0` ⇒ 顶点数据没绑定，
+VS 读垃圾 → 无图元（断点在绑定/描述符链）；地址非零 ⇒ 断点在更下游的硬件读取。
+
 ## 0.3 历史推导过程（613→627，含被后续实验否证的中间结论；当前结论见 0.0–0.2）
 
 在 `renderCommandEncoderWithDescriptor` 里把显示面 pass 强制 `loadAction=Clear, clearColor=(0,1,0,1)`
