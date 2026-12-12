@@ -1207,6 +1207,20 @@ v9 dyn n=0                                    ← VS 无动态缓冲（顶点数
   位图（`nir_assign_io_var_locations` 会压到 location 0，与 av=1 一致，不是矛盾）。
   顶点拉取的真实数据走普通描述符集（dyn bufs n=0 不是问题）。
 
+**diag685–687：VS 输入侧全部排除，最终锁定「tiler 是否执行了 position shader」。**
+```
+diag685  v9 push idvs=1 out=400001 fau=5 tls=0: 41000000 41000000 3f800000 ...   ← FAU 5 个 u64，float 常量合理
+         后续 draw 的常量按 256→128→64→32 递减（mip 链），非零且随 pass 变化
+diag686  v9 b0v 00000000 3f800000 00000000 ...                                  ← 顶点 0 = (0, 1.0)，真实 quad 坐标
+         （后续 b0v 读取失败是 shim 读取接口对未映射 sub-BO 的限制，前两次成功足够）
+diag687  v9 cull cf=0 cb=0 ccw=1 zmin=0 zmax=1                                  ← 剔除本来就关（强制无剔除实验无效）
+         v9 scissor 0,0 511,15 vp=512x16 ...                                     ← scissor 为有效矩形
+         hscan 仍全填充、surface 仍全黑                                           ← 与排除项吻合
+```
+⇒ VS 的配置（idvs/SPD/FAU）、输入（顶点数据/push 常量）、光栅状态（cull/scissor/z）全部正常，
+但 tiler 里没有一个三角形。**diag688**：读 position shader 的 SPD（stage 编码在 word0 bits 4-7、
+binary 地址在 words 2-3）与代码头 16 字节——确认 tiler 侧到底有没有可执行的 VS 代码。
+
 ## 0.3 历史推导过程（613→627，含被后续实验否证的中间结论；当前结论见 0.0–0.2）
 
 在 `renderCommandEncoderWithDescriptor` 里把显示面 pass 强制 `loadAction=Clear, clearColor=(0,1,0,1)`
