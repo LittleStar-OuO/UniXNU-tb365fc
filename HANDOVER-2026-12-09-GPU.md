@@ -1028,6 +1028,20 @@ frag 提交之前**，`panvk_priv_bo_invalidate(dev->tiler_heap,0,64)` 后读 ti
 - 有 draw 的批次后 `v9 heap` 非零 ⇒ 几何确实进了 tiler，断点在片元 job 的消费/FBD；
 - 全零 ⇒ VS 没产出有效图元（位置退化），断点在顶点/POSITION 变体。
 
+**676 结果：探针没打出来，但顺带排除了"tiler heap 无后备"这个假设。**
+- `v9 heap` 缺失的原因：tiler heap 以 `NO_MMAP|ALLOC_ON_FAULT` 分配，`priv_bo.addr.host` 为 NULL，
+  探针条件不成立。但 shim 早已处理：`PANFROST_BO_HEAP` 且 ≤8 MiB 走 `mali_bo_alloc_direct`（真实内存）；
+  日志确认 **`md heap real 4194304 va=200000`**：本板 4 MiB 的 tiler heap 是**真实后备、有 PTEs**。
+- 也就是说 shim 注释里"lazy backing is the next kernel ABI step"对 4 MiB 堆**已经兑现**，
+  "tiler 写不进 tile 列表"不成立。
+- 676 同时复核：`v9 rtmask mask=1`、`v9 close fb=1 first_tiler=1`、`draws=2` 全部正常。
+
+**diag677（ICD `a3d2ecc3`，待跑）**：在 `v9_emit_malloc_vertex_job` 打印顶点阶段自身的数值
+`v9 vs nopsiz=%u sec=%d wreg=%u sreg=%u gsize=%u slots=%u secvary=%u pos=%llx var=%llx`
+（POSITION 变体在二进制里的偏移 `no_psiz_offset`、IDVS 拆分开关、寄存器数、varying 布局字节数/
+槽数、两个 SPD 的设备地址）。判据：`nopsiz=0` 或 varying 布局与 `secvary` 明显不符 ⇒ 位置/IDVS
+变体是错的（这正是参考注释里"vkcube-only hardcoded guess"所在），断点钉在顶点阶段。
+
 ## 0.3 历史推导过程（613→627，含被后续实验否证的中间结论；当前结论见 0.0–0.2）
 
 在 `renderCommandEncoderWithDescriptor` 里把显示面 pass 强制 `loadAction=Clear, clearColor=(0,1,0,1)`
