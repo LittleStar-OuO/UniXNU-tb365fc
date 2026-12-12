@@ -1414,6 +1414,23 @@ diag713  删掉 writeBytes 覆盖；magic 经 map() 映射写入：
 - **下一步**：移除重试后看 `d2sub fail` 是否消失、heap 是否仍是整片 ff00ff00；若仍整片填充，查
   tiler 为何把所有 bin 写同一填充值（可能 hierarchy_mask / tile 尺寸 / FB 尺寸的 tiler 配置问题）。
 
+**diag715–717 结果：fragment 失败消失（重试是元凶），但 tiler 仍把整个 heap 写 ff00ff00。**
+```
+diag715  移除 diag698 重试 → d2sub fail 消失（0 次），但 hstat magic=0 ff=32768（整片 ff）
+diag716  恢复干净 bzero（去 magic 污染）；va packet=1 w2=00210001 w4=00000010（GPU 回写顶点数组
+         指针 0x210000、stride 16），但 vabuf 0x210000 读回仍 ff00ff00
+diag717  d2map：tiler_heap 8MB 的 map(kIOMapInhibitCache) 成功（mapOk=1），bzero 到该 map 读零
+         （cpu0=0），但用户/GPU 读 heap 仍是 ff=32768
+```
+- **矛盾未解**：内核 `map()` 成功、bzero 写到它、内核读零；用户态 `IOConnectMapMemory64` 读 ff。
+  `kIOMemoryKernelUserShared` 的 kernel map 与 user map 仍分离——**diag713 第二个进程的 heap 却一致
+  （deadbeef 被用户读到）**。差异只在「第一个 heap（backboardd）vs 后续」。
+- **最可能**：第一个 heap 的 VA（0x200000）在 `panvk_priv_bo_create` 后被 shim 的 `boMap`/重映射
+  覆盖，或 `clientMemoryForType` 对第一个 client 的 handle 解析到别的 BO。
+- **下一步（diag718）**：内核在 bzero 后、首个 draw 前后各读一次 map 映射，确认「draw 前是零、
+  draw 后变 ff」→ 则 ff 是 GPU tiler 真实输出（回到 tiler 配置问题，而非映射）；若 draw 前已是 ff
+  → 映射问题。
+
 ## 0.3 历史推导过程（613→627，含被后续实验否证的中间结论；当前结论见 0.0–0.2）
 
 在 `renderCommandEncoderWithDescriptor` 里把显示面 pass 强制 `loadAction=Clear, clearColor=(0,1,0,1)`

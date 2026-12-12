@@ -270,10 +270,23 @@ bool allocGpuMemPages(GpuMem &m, size_t len)
     // itself (uncached) to get the real pages, as mapWindow() does for MMIO.
     m.cpuMap = OSSharedPtr<IOMemoryMap>(
         buf->map(kIOMapAnywhere | kIOMapInhibitCache), OSNoRetain);
+    bool mapOk = false;
     if (m.cpuMap) {
         uint8_t *real = reinterpret_cast<uint8_t *>(m.cpuMap->getVirtualAddress());
-        if (real)
+        if (real) {
             m.cpu = real;
+            mapOk = true;
+        }
+    }
+    {
+        // diag717: did the real-page map() succeed for this BO? If not, m.cpu
+        // stays the getBytesNoCopy shadow and the kernel zeroes the wrong pages.
+        static unsigned d2map;
+        if (d2map < 16) {
+            kprintf("d2map len=%u mapOk=%d cpu=%llx\n", (unsigned)len, mapOk ? 1 : 0,
+                    (unsigned long long)(uintptr_t)m.cpu);
+            d2map++;
+        }
     }
     m.len = len;
     m.phys = 0;
