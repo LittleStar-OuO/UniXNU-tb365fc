@@ -1319,6 +1319,24 @@ pointer/stride——即 VS 至少对这些 draw 执行过。** 这推翻了 diag
 - **diag700**：用 shim 的全新映射（`native_mali_read_gpu_va`，绕开 CPU 缓存）读 GPU 回写的顶点数组
   内容（pointer=0x210000/0x211000 处）——直接看 VS 输出的顶点 packet 是否含有效位置。
 
+**diag700/701 结果 + 根因：GPU 写了顶点数组指针，但数组内容从未落盘——非一致总线的脏行覆盖。**
+```
+diag700  v9 vabuf unreadable va=210000/211000      ← 旧读取函数只匹配 BO 基址（tiler heap 内偏移读不到）
+diag701  v9 vabuf 210000: ff00ff00 ff00ff00 ...    ← 修好包含查找 + DC CIVAC 后：仍是未初始化 DRAM！
+```
+- `0x210000` = tiler heap base(0x200000)+0x10000：**MALLOC_VERTEX 从 tiler heap 分配顶点数组**
+  （底部向上），tile list 从顶部向下——这解释了 bottom 的持续增长。
+- **GPU 回写了 pointer（说明它确实处理了 job、分配了顶点数组），但该内存一个字节都没被写**：
+  读回是未初始化 DRAM。而 fragment 的 clear 能落进 host-import 的 surface——差异在于
+  **BoAlloc 的 BO 与 host-import 的 BO 物理页来源不同**。
+- **根因（对照 MaliMetal/Mali-G52 文档「非一致总线」章节）**：`boAlloc` 里 `bzero` 后
+  **没有 clean+invalidate 到 PoC**。CPU 的 bzero 在 D-cache 留下脏零行；GPU 写入同一物理内存后，
+  CPU 的脏行在后续写回时**覆盖了 GPU 的写入**，所以读回是零/DRAM 图案。参考驱动对每个新 BO
+  都做 clean+invalidate。
+- **diag702**：`boAlloc` 的 bzero 后加 `performOperation(kIOMemoryIncoherentIOFlush)`（clean+
+  invalidate 到 PoC）。这是本轮最有依据的根因修复——若成立，顶点数组、tile list 将真正落盘，
+  画面应出现。
+
 ## 0.3 历史推导过程（613→627，含被后续实验否证的中间结论；当前结论见 0.0–0.2）
 
 在 `renderCommandEncoderWithDescriptor` 里把显示面 pass 强制 `loadAction=Clear, clearColor=(0,1,0,1)`
