@@ -1271,6 +1271,16 @@ d2qp 确认：ShaderPresent=5（双核）、TilerFeatures=0x809（512B bins、8 
 下的 job dump 才能对照）；(b) 内核提交层尚缺的隐含初始化（kbase 源码不可得）；(c) 硬件/固件版本
 组合的特殊行为。设备已刷回干净状态（diag696：全部探针、配置恢复）。
 
+**diag697 结果——决定性：GPU 从未到达 VS。** `v9 va packet=1 w2=00000001 w3=00000000 w4=00000000`
+（DRAW.vertex_array 的 packet 位始终为 1、pointer/stride 始终为 0）。007 补丁证实首次提交 CPU 只设
+Packet，**GPU 负责分配顶点数组并回写 pointer**——packet 未消耗说明 GPU **从未分配顶点数组、VS
+从未启动**。tiler 核心确实工作（回写 polygon_list/top/bottom、分配 heap 空间），但停在「顶点数组
+分配」之前。内核电源审查：`gpuPowerOn` 开启了 L2/shader/tiler 核心，电源非根因。
+
+**diag698**：实现 002 的冷启动重试（首次 vtc 链提交后再提交一次，注释明确「cold GPU power domain
+vs job-slot watchdog」会导致首个 vtc 链「假 done」）。判据：`v9 va afterretry` 的 packet 是否被消耗、
+pointer 是否非零——若仍为 1 则冷启动非根因。
+
 **JS_CONFIG 位定义的最终澄清（panfrost_regs.h，源自 ARM regmap）**：Linux panfrost 的布局是
 bits 8-9 START_FLUSH、bit10 START_MMU、bit11 JOB_CHAIN_FLAG、12-13 END_FLUSH、14 flush-reduction、
 15 DISABLE_DESCRIPTOR_WR_BK、16-19 THREAD_PRI。**diag693 的「START_MMU=bit15」实际设成了
