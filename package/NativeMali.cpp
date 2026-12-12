@@ -1556,6 +1556,28 @@ IOReturn NativeMaliUserClient::clientMemoryForType(UInt32 type,
     if (!desc) {
         return kIOReturnNotReady;
     }
+    {
+        // diag719: at the exact moment the client asks for the BO's memory,
+        // read its first words through the kernel real-page map. If they are
+        // zero (as bzero left them) but the client's IOConnectMapMemory64 shows
+        // ff00ff00, the mapping path itself hands the client different pages.
+        extern void native_mali_log(const char *fmt, ...);
+        static unsigned d2cm;
+        if (d2cm < 20) {
+            IOMemoryMap *m = desc->map(kIOMapAnywhere | kIOMapInhibitCache);
+            if (m) {
+                const volatile uint32_t *w =
+                    (const volatile uint32_t *)m->getVirtualAddress();
+                if (w) {
+                    flush_dcache64((addr64_t)(uintptr_t)w, 16, 0);
+                    native_mali_log("d2cm h=%d type=%u %08x %08x %08x %08x",
+                                    h, (unsigned)type, w[0], w[1], w[2], w[3]);
+                }
+                m->release();
+            }
+            d2cm++;
+        }
+    }
     desc->retain();
     *memory = desc;
     return kIOReturnSuccess;
