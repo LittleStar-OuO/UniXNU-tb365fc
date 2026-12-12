@@ -1735,10 +1735,37 @@ IOReturn NativeMaliUserClient::sSubmit(OSObject *target, void *,
         return kIOReturnBadArgument;
     }
     uint32_t raw = 0, jsst = 0;
-    maliCoreLock();
-    const bool done = client->core->dev.submit(in->head_va, in->flags, &raw,
-                                               &jsst);
-    maliCoreUnlock();
+    // diag718: read the 8 MiB tiler heap BO (va 0x200000) through its real-page
+    // map before and after the submit. Pre-submit ff = mapping problem;
+    // pre-submit zero then post-submit ff = the GPU (tiler) wrote it.
+    bool done = false;
+    {
+        static unsigned d2hp;
+        for (int pass = 0; pass < 2; pass++) {
+            if (pass == 1) {
+                maliCoreLock();
+                done = client->core->dev.submit(in->head_va, in->flags, &raw,
+                                                &jsst);
+                maliCoreUnlock();
+            }
+            if (d2hp < 20) {
+                for (int b = 0; b < MaliDevice::kMaxBo; b++) {
+                    if (!client->core->dev.bo[b].used ||
+                        client->core->dev.bo[b].va != 0x200000)
+                        continue;
+                    const volatile uint32_t *hw =
+                        (const volatile uint32_t *)client->core->dev.bo[b].mem.cpu;
+                    if (hw) {
+                        flush_dcache64((addr64_t)(uintptr_t)hw, 16, 0);
+                        kprintf("d2hp %s heap %08x %08x %08x %08x\n",
+                                pass ? "post" : "pre", hw[0], hw[1], hw[2], hw[3]);
+                    }
+                    break;
+                }
+                d2hp++;
+            }
+        }
+    }
     {
         static unsigned d2subOk, d2subFail;
         if (!done) {
