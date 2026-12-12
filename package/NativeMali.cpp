@@ -28,7 +28,11 @@
 #include <sys/proc.h>
 #include "OriginalAcceleratorABI.h"
 #include "NativeMaliABI.h"
+// C linkage: these are plain C symbols in caches_asm.o; without extern "C" the
+// C++ build mangles them and the kernel link fails with an undefined symbol.
+extern "C" {
 #include <arm/caches_internal.h>
+}
 
 extern "C" void native_boot_log_flush(void) __attribute__((weak_import));
 extern "C" void proc_selfname(char *buf, int size);
@@ -247,6 +251,18 @@ bool allocGpuMemPages(GpuMem &m, size_t len)
     if (!m.desc) {
         return false;
     }
+    // diag709: getPhysicalSegment() is only valid after the descriptor is
+    // prepared. Without this, the per-page PAs written into the GPU page table
+    // can be wrong, so the GPU maps different physical memory than the kernel
+    // zeroes - the diag705 "kernel view 0, user/GPU view ff00ff00" split.
+    // The host-import path already calls prepare() (that is why its surfaces
+    // work); this path did not.
+    if (buf->prepare(kIODirectionInOut) != kIOReturnSuccess) {
+        buf->release();
+        m.desc = nullptr;
+        m.len = 0;
+        return false;
+    }
     m.cpu = reinterpret_cast<uint8_t *>(buf->getBytesNoCopy());
     m.len = len;
     m.phys = 0;
@@ -255,6 +271,7 @@ bool allocGpuMemPages(GpuMem &m, size_t len)
     if (m.cpu == nullptr ||
         m.desc->getPhysicalSegment(0, &segLen, kIOMemoryMapperNone) == 0 ||
         segLen == 0) {
+        m.desc->complete(kIODirectionInOut);
         m.desc->release();
         m.desc = nullptr;
         m.cpu = nullptr;
@@ -834,6 +851,9 @@ struct MaliDevice {
         if (bo[h].mem.desc) {
             if (bo[h].mem.imported) {
                 bo[h].mem.desc->complete(bo[h].mem.dir);
+            } else {
+                // diag709: allocGpuMemPages now prepares its descriptor.
+                bo[h].mem.desc->complete(kIODirectionInOut);
             }
             bo[h].mem.desc->release();
         }
