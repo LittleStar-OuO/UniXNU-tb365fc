@@ -1358,6 +1358,26 @@ diag705  v9 heapcmp（同一 heap 起点 0x200000，双视图并排）：
   页路径，而非 `getBytesNoCopy` 的 kernel 视图），再 clean+invalidate。这正是 MaliMetal 文档的
   「zero-initialization hygiene」做法。**若此修复成立，顶点数组/tile list 将首次真正落盘。**
 
+**diag706–710：逐层排除「清零方式/显式 cache/prepare」，最终精确定位到「kernel 视图 vs
+user 视图的映射不一致」。**
+```
+diag706  writeBytes 清零      → heap 0x200000 仍 ff00ff00（无效）
+diag707  PTE 探针（位置在 mapRangePages 前，读到上次残留）
+diag708  EL1 clean_dcache64/flush_dcache64 显式刷 PoC → 仍 ff00ff00（无效）
+diag709  allocGpuMemPages 补 desc->prepare() → 仍 ff00ff00（但 PTE 探针证明 prepare 后 pte&~0xfff==pa）
+diag710  v9 heapcmp 打印 hostptr=0x105f11000（panvk 对 heap 的 mmap 地址）
+         第二次客户端初始化：d2boz pa=0x1917d3000 pte0=0x20068c2c1（PTE 指向**上一客户端**的物理页，
+         因 d2boz 打印在 mapRangePages 之前，是残留；真实 PTE 随后被覆盖）
+```
+- **精确定位**：内核 `boAlloc` 用 `getBytesNoCopy()` 清零（内核 `kIOMemoryKernelUserShared` 的
+  **kernel 私有映射**），而用户态经 `clientMemoryForType`+`IOConnectMapMemory64` 映射的是
+  **user 视图**；在非一致总线上这两者是**不同的物理页**（kernel 有 shadow 副本）。所以内核把零
+  写进 shadow，GPU/用户态读真实页的 DRAM（ff00ff00）。这与 host-import 的 surface 能工作不矛盾：
+  host-import 直接映射调用者的 IOSurface 页，没有 kernel shadow。
+- **下一步（diag711）**：内核清零改为经 `IOMemoryDescriptor::createMappingInTask(kernel_task, ...)`
+  映射到与用户态相同的页（或直接对 `getPhysicalSegment` 的 pa 用物理地址写零），绕开
+  `getBytesNoCopy` 的 kernel shadow。
+
 ## 0.3 历史推导过程（613→627，含被后续实验否证的中间结论；当前结论见 0.0–0.2）
 
 在 `renderCommandEncoderWithDescriptor` 里把显示面 pass 强制 `loadAction=Clear, clearColor=(0,1,0,1)`
