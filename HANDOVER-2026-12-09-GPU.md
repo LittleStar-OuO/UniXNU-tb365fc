@@ -1378,6 +1378,27 @@ diag710  v9 heapcmp 打印 hostptr=0x105f11000（panvk 对 heap 的 mmap 地址�
   映射到与用户态相同的页（或直接对 `getPhysicalSegment` 的 pa 用物理地址写零），绕开
   `getBytesNoCopy` 的 kernel shadow。
 
+**★★★ diag711–713：根因确认——`getBytesNoCopy()` 是 kernel shadow；`map(kIOMapInhibitCache)`
+才是与 GPU/用户态共享的真实页。**
+```
+diag711  内核经 getBytesNoCopy 写 0xDEADBEEF → 用户/GPU 读 ff00ff00（写不到真实页）
+diag712  改用 desc->map(kIOMapInhibitCache) 映射 + magic，但残留的 writeBytes 循环把 magic 覆盖了
+diag713  删掉 writeBytes 覆盖；magic 经 map() 映射写入：
+         d2boz cpu0=deadbeef（内核 map 视图有 magic）
+         heapcmp va=12610000: host=deadbeef gpuva=deadbeef  ← 真实页映射成功！
+         heapcmp va=200000:   host=ff00ff00（第一个进程的 heap 仍不一致）
+```
+- **根因确认**：`getBytesNoCopy()` 给的是内核私有 shadow，与 `IOConnectMapMemory64` 的
+  user 映射、以及 GPU 页表的物理页都不同；`desc->map(kIOMapAnywhere|kIOMapInhibitCache)`
+  拿到的是**真实物理页的 uncached 映射**（与 `mapWindow()` 映射 MMIO 同一机制），三者一致。
+- **残留问题**：第一个进程的 heap（va=0x200000，`dev->tiler_heap`）用户态仍读 ff00ff00，而后续进程
+  的 heap（va=0x12610000）三者一致（deadbeef）。说明「map 真实页」方向正确，但**第一个 heap 的
+  `IOConnectMapMemory64` 映射仍指向别处**——需查 `clientMemoryForType` 对该 client 的 handle/type
+  解析，或 shim `mmap` 的 `bo->map` 缓存复用了错误指针。
+- **下一步（diag714）**：在 `clientMemoryForType` 里对返回的 `mem.desc` 也用
+  `map(kIOMapInhibitCache)` 显式建映射核对；并查第一个 heap 为何与其他进程不一致（handle 复用 /
+  mmap 缓存）。
+
 ## 0.3 历史推导过程（613→627，含被后续实验否证的中间结论；当前结论见 0.0–0.2）
 
 在 `renderCommandEncoderWithDescriptor` 里把显示面 pass 强制 `loadAction=Clear, clearColor=(0,1,0,1)`
