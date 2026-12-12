@@ -3831,7 +3831,19 @@ static void lateLoop(void *, wait_result_t) {
     for (unsigned i = 0; ; i++) {
         IOSleep(10000);
         unsigned t = (i + 1) * 10;
-        if ((gBcb[0] || gAutoMode >= 0) && t >= (gBcbDelay ? gBcbDelay : 120)) {
+        // diag724: the reset deadline uses the real wall clock, not the tick
+        // count. If a kernel stall (the diag722 ml_io_map storm) makes IOSleep
+        // overshoot, (i+1)*10 lags real time and the reset would fire late;
+        // the wall clock lets a delayed tick fire it immediately. Every other
+        // t == X test below stays on the tick count so the boot stages keep
+        // their exact ticks.
+        uint64_t nowTicks = 0, nowNs = 0;
+        clock_get_uptime(&nowTicks);
+        absolutetime_to_nanoseconds(nowTicks, &nowNs);
+        unsigned wallT = (unsigned)((nowNs - t0ns) / 1000000000ULL);
+        if ((gBcb[0] || gAutoMode >= 0) &&
+            (t >= (gBcbDelay ? gBcbDelay : 120) ||
+             wallT >= (gBcbDelay ? gBcbDelay : 120))) {
             if (!gBcbDone) {
                 gBcbDone = true;
                 if (gBcb[0]) {
