@@ -1221,6 +1221,25 @@ diag687  v9 cull cf=0 cb=0 ccw=1 zmin=0 zmax=1                                  
 但 tiler 里没有一个三角形。**diag688**：读 position shader 的 SPD（stage 编码在 word0 bits 4-7、
 binary 地址在 words 2-3）与代码头 16 字节——确认 tiler 侧到底有没有可执行的 VS 代码。
 
+**diag688–692：VS 侧完成排除；卡点收缩到「MALLOC_VERTEX 的固件执行」。**
+```
+diag688  v9 spd 869040: w0=80000138 (type=8|stage=3=VERTEX|ra=2) bin=865180
+         v9 bin: 30003d7c 08668008 0000437d 00a8c300              ← 有效 Mali ISA 头
+diag689  v9 dset0 n=2: desc0 type=2(TEXTURE), desc1=0x869080 类 VA   ← 描述符集已填充
+diag690  v9 asm: LD_ATTR_IMM.v4 @r0:r1:r2:r3, r60,r61 → IADD r3,r61 → 3×FMA（u0/u1/u2 常量）
+         → LEA_BUF_IMM table:0xD → 5× STORE.i32.istream（位置 x/y/z/w=1.0 与 1 个 varying）
+         ← 合法的 malloc_idvs position shader：输入→变换→istream 输出
+diag691  023 的 top 修正（base+2MiB）无效；固件仍把 top 改成 chunk_end-0x100
+diag692  heap 顶部 8 KiB（polygon list 区）清零有效（z=2048），tiler 仍不覆盖任何 entry
+         tctx: polygon_list=0x3fff80 由 tiler 回写、hierarchy_mask=0xff、heap 指针有效
+```
+- **上游对照（zenithblue 001）**：kbase 的 atom 提交就是「jc + core_req」交给内核，无额外
+  tiler 初始化；我们的 jscfg = 0x85000|type<<8（vendor 逆推，frag 已验证）与上游语义等价。
+- **结论**：从描述符、shader 代码、输入到光栅状态，panvk 侧已无任何可疑字段；tiler 处理
+  job（回写 polygon_list/top）但从不执行 malloc-vertex 的 VS 也不写 tile。**diag693**：只给
+  vtc 链的 JS_CONFIG 加 START_MMU（bit 15，panfrost 在 HW_ISSUE_10649 下设置的值）；
+  frag 链保持原值，fault 不会波及已验证的 clear 路径。
+
 ## 0.3 历史推导过程（613→627，含被后续实验否证的中间结论；当前结论见 0.0–0.2）
 
 在 `renderCommandEncoderWithDescriptor` 里把显示面 pass 强制 `loadAction=Clear, clearColor=(0,1,0,1)`
