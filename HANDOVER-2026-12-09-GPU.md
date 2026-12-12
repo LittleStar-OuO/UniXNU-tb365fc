@@ -1089,6 +1089,16 @@ v9 vi stride0=16 rate0=0 a0_fmt=107 a0_off=0 a0_bind=0 a1_fmt=0 a1_off=0
 地址/大小/绑定槽是否与着色器里顶点拉取期望的槽位一致。下一探针：打印 v9 驱动集的 dyn bufs
 （`cmd_fill_dyn_bufs` 后的 BUFFER 描述符的 address/size）与 `vs_desc_info->dyn_bufs` 的槽位表。
 
+**顶点拉取已确认是运行时设计，不是 bug**：`metal2vulkan` 里有
+`pulled_vertex_buffers`/`PulledAttribute`/`vertex_fetch_projection_for`（`pipeline/compile.rs`），
+Vulkan 顶点输入的 UINT4/stride16 哑元是它的"顶点拉取"方案的一部分——顶点数据由着色器经
+描述符读取。`cmd_prepare_shader_res_table` 的结构也已核对正确（entry 0 = 驱动集——含属性描述符/
+哑采样器/dyn bufs/顶点缓冲；entry 1..N = 运行时的描述符集）。静态层面已无可疑项。
+**diag680（`mali-panvk-debug=trace`，待跑）**：让 PanVK 的 pandecode 把**实际提交的
+MALLOC_VERTEX / FRAGMENT 作业**完整解码（tiler 描述符、primitive、FBD、shaders 的真实字段），
+与 `pan_jm.c` 参考配置逐项对照。注意 trace 的输出较大（日志环有限），且它会让提交走
+`drmSyncobjWait` 慢路径。
+
 **构建纪律（再次踩到，写死）**：`ninja … | grep -i "error\|Linking"` 的 **grep 退出码恒为 0**，
 即使编译报错，`&&` 链和 mk 脚本也会继续、用**旧 dylib 打包**。以后构建判据必须是
 **ICD hash 变化**（`sha256sum`）或 `ninja … | tail` 里出现 `Linking target`，并在打包前核对。
