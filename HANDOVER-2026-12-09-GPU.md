@@ -1678,6 +1678,26 @@ diag725（WriteCombineCache + inTaskWithPhysicalMask）: cd tiler rc=0（侥幸�
 - **diag733 修复**：`clientMemoryForType` 的 scanout 分支去掉 `|| type == 1`，只认 `0x40000000`。
   ⇒ type=1 现在明确是 BO handle 1，heap mmap 落到真实 BO。这是**第一个同时针对 OOM 和黑屏的修复**。
 
+**★★★★★ diag733 结果：修复完全成功——设备创建恢复 + GPU 真正渲染出顶点数据（历史性突破）。**
+```
+device ready = 6   OutOfMemory = 0   cd tiler rc=0 ×3   mmap fail = 0     ← 之前: 0 / 9 / rc=-1 / 4
+d2cm type=1 h=0 len=1048576 pa0=1ffb2d000 sl=4096 opt=0   ← type=1 正确解析为 BO handle 0 (tiler heap)!
+d2cm type=3 h=2 ... type=8 h=7 ...                        ← 所有 6 个 BO 都正确映射到真实物理页
+d2r slot=1 ty=11 cfg=5b00 raw=2 st1=5 ch=1 ×24           ← MALLOC_VERTEX 全部完成无 fault
+d2sub ok ×4                                              ← fragment 完成
+v9 hstat magic=0 ff=0 zero=32730 other=38 of 32768       ← heap 真实数据（之前 ff=32768 垃圾!）
+v9 hother 4: 40800000 (4.0)  12: 3f800000 (1.0)          ← 顶点坐标
+v9 vabuf 210000: 00000000 3f800000 00000000 3f800000 ... ← VS 真实输出的顶点 packet（之前 ff00ff00!）
+```
+- **对比 diag725**（type=1 冲突未修）：`v9 hstat ff=32768`、`v9 vabuf ff00ff00`——heap 映射到显示表面，
+  全是垃圾。diag733 后 heap 是真实内存，**VS 真正执行、tiler 产出有效顶点数组**。
+- **⇒ 证实 type=1 冲突是「设备 OOM」+「渲染黑屏」的同一个根因。修复后两者都解除。**
+- **剩余（显示/合成层，独立问题）**：`dswap sub=28890 rej=28890 rs=4 xfer=0`（合成提交全被
+  `validateSwap` 以 reason=4 拒绝）、`dscan` 仍是陈旧绿帧 `ff00ff00`。这是**送显/合成**层问题
+  （583 轮已定位 `validateSwap reason=4`），与 GPU 渲染无关——GPU 侧现已真正出图。
+- **下一步**：① 把 tiler heap 从 1 MiB 调回 8 MiB（type=1 已修，真实 mmap 不再受 handle 冲突影响，
+  8 MiB 应能映射，给 tiler 足够空间）；② 攻显示层 `validateSwap reason=4`（让渲染结果真正上屏）。
+
 - **原厂 tiler heap 是 GROW_ON_GPF（按需增长）**：`mali_kbase_mt6835.ko` 字符串含
   `BASE_MEM_GROW_ON_GPF`、`KBASE_JD_TILER_HEAP_CHUNK_ALLOC`、`GPU allocation attempted with
   BASE_MEM_GROW_ON_GPF but extension == 0`，符号 `mali_mmu_page_fault_grow`/`kbase_mem_grow_gpu_mapping`。
