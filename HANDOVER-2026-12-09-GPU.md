@@ -1911,6 +1911,19 @@ device ready = 6                 ← 设备全创建
   对显式 plane 行距放宽，但只是小资产。
 - **复位正常**：diag739 于 18:49:06 启动、18:59:59 自动回 fastboot（~11 min，auto-bcb-delay=600），未破坏。
 
+**★★★ diag740：按 mapple `VMLayer.m` 禁用 CA 的 generic uber 管线（`CA_DISABLE_GENERIC_SHADERS` + `CA_DISABLE_DETACHED`）。**
+- **依据**：mapple `driver/metal/VMLayer.m`（TeraScale 同问题）发现 CA 的**generic `fixed_frag_*` uber**（运行时 switch 所有采样/
+  颜色 opcode，巨大、编译极慢）是问题源；其 `CA_DISABLE_GENERIC_SHADERS` debug option（经 `CAGetDebugOptionEnvVariableName`/
+  `CASetDebugOption` 找到索引置位）强制 CA 只用**小的 specialized pipeline**。另有 `CA_DISABLE_DETACHED`：静态内容作为独立 plane
+  交给显示（我们的 GOP 扫描输出不做 plane 合成，会变黑）。这与 diag739 定位的 `fixed_frag_lph_cph`（全开 fc_*）黑输出完全吻合。
+- **实现**（malimetal 提交 `703f281`，`NativeMaliMetalPlugin.mm`）：`disableCAGenericShaders()` 遍历 debug option 索引（0..0x200）
+  置 `CA_DISABLE_GENERIC_SHADERS`/`CA_DISABLE_DETACHED`；`bundleLoaded` 里先 setenv 两个环境变量（CA init 时读），
+  再用 `earlyCADebugThread` 轮询 `CASetDebugOption` 出现后调用（QuartzCore 可能晚于构造器映射）。纯用户态插件改动，内核/复位不动。
+- **预期观察点**：日志 `metal: CA generic shaders disabled=1 detached disabled=1`；`fixed_frag_lph_cph` 消失或减少；
+  id=9 合成输出非黑（`wb # get ... rgb>0`）；`dscan bright>0`；gop 帧 >1。
+- **已备材料**：`ipsw/qc-air-slice.mtlb`（1.2MB，从 `QuartzCore-default.metallib` 提取的 QC uber-shader AIR slice）——
+  若禁 generic 后 CA 仍需要 specialized 变体，可走 handover 第 5 节 #1 的预特化路径。
+
 ## 0.3 历史推导过程（613→627，含被后续实验否证的中间结论；当前结论见 0.0–0.2）
 
 在 `renderCommandEncoderWithDescriptor` 里把显示面 pass 强制 `loadAction=Clear, clearColor=(0,1,0,1)`
