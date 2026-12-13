@@ -1642,6 +1642,18 @@ diag725（WriteCombineCache + inTaskWithPhysicalMask）: cd tiler rc=0（侥幸�
 - **diag731 修复**：boAlloc 刷法回退到 diag724 的 VA 版 `clean_dcache64/flush_dcache64`（不循环
   `getPhysicalSegment`），删除 `flushGpuMemPhysical`；保留 KernelUserShared 分配、flush-id、`*options=0`。
   ICD 仍 1 MiB（隔离变量），设备能起来后再把 heap 调回 8 MiB。
+- **★★★ diag731 结果：仍失败（cd tiler rc=-1 ×5，4 次 mmap 失败，device ready=0）。**
+  ⇒ **`flushGpuMemPhysical` 也不是根因**（上面的三方对比理论被证伪）。
+  **决定性代码核对**：`git diff e5b12bb(diag724) 51e5390(diag731) -- package/NativeMali.cpp` 的
+  **创建路径只有注释差异**——bzero / `clean_dcache64+flush_dcache64`(VA) / `withOptions(KernelUserShared)`
+  / `prepare` / `clientMemoryForType`(返回 desc+retain) **逐行相同**。而 diag724 成功、diag731 失败。
+  ⇒ **设备创建代码与 diag724 完全一致却失败 ⇒ 是设备运行状态（wired 内存 / IOKit 映射池）在多轮重启后
+  退化，非代码回归。** diag724/725 是较早、状态较干净时的成功。
+- **diag732：探针 `d2cm type/h/len/pa0/sl/opt`**（clientMemoryForType 返回前打印 descriptor 的
+  length 与 physical segment 0）——判定 map 失败时 descriptor 是否有效：len/pa0 正常但 map ENOMEM
+  ⇒ IOKit/mach 映射资源问题（需清状态/全断电或改 shim 映射方式）；len/pa0 异常 ⇒ descriptor 损坏。
+- **环境假说的验证手段（待做）**：完整断电（非重启）后再刷 diag724 同款，或重启后先跑一次 diag724 观察
+  是否恢复——若断电/冷启后 diag731 也能起来，坐实状态退化。
 - **原厂 tiler heap 是 GROW_ON_GPF（按需增长）**：`mali_kbase_mt6835.ko` 字符串含
   `BASE_MEM_GROW_ON_GPF`、`KBASE_JD_TILER_HEAP_CHUNK_ALLOC`、`GPU allocation attempted with
   BASE_MEM_GROW_ON_GPF but extension == 0`，符号 `mali_mmu_page_fault_grow`/`kbase_mem_grow_gpu_mapping`。
