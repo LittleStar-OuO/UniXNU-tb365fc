@@ -1924,6 +1924,21 @@ device ready = 6                 ← 设备全创建
 - **已备材料**：`ipsw/qc-air-slice.mtlb`（1.2MB，从 `QuartzCore-default.metallib` 提取的 QC uber-shader AIR slice）——
   若禁 generic 后 CA 仍需要 specialized 变体，可走 handover 第 5 节 #1 的预特化路径。
 
+**★★ diag740 结果：generic-shader 禁用生效，但【更糟】——反证此路不通，已回退。**
+- `metal: CA generic shaders disabled=1 detached disabled=1` 在所有进程出现（backboardd/SpringBoard/WidgetRenderer/CollectionsPoster/PhotosPosterProvider），
+  证明 debug-option API 有效。
+- **但 `fixed_frag_lph_cph` 的特化被改坏**：diag739 是 `fc_image_function0=1 fc_image_function1=9 fc_image_count=2`
+  （正确的采样选择），diag740 变成 `fc_image_function0=0 fc_image_function1=0 fc_image_count=0`——**采样函数被关掉**，
+  于是 id=10 合成输出更彻底的黑。⇒ **禁 generic 让 CA 走了一条退化/占位的合成路径，反证此路不通**（至少不能这样用）。
+- 且 `surf-tex-made id=9 buf=0 handle=0`（id=9 的 IOSurface 纹理 buffer 属性为空，但 `samp tex nz=403` 证明纹理本身有内容，
+  buffer 字段只是没回填，非根因）。
+- **⇒ 真正的 bug 仍是：在正确特化（diag739 的 image_function=1/9）下，metal2vulkan 对 `fixed_frag_lph_cph`
+  采样+颜色 opcode 的 SPIR-V 翻译产出黑**。禁 generic 只是换了个坏法。已 `git revert 703f281`（malimetal `af6e0bb`），
+  恢复 diag739 行为。
+- **下一步聚焦**：深入 metal2vulkan 对 CA `fixed_frag_lph_cph` 的翻译——`fc_image_function0=1`（采样）`fc_image_function1=9`
+  （某种颜色/滤镜函数）对应 SPIR-V 里哪段；对比 `qc-air-slice.mtlb` 的原始 AIR 语义。这是出画面的最后一道关卡。
+- **复位正常**：diag740 于 19:16:30 启动、19:27:22 自动回 fastboot（~11 min），未破坏。
+
 ## 0.3 历史推导过程（613→627，含被后续实验否证的中间结论；当前结论见 0.0–0.2）
 
 在 `renderCommandEncoderWithDescriptor` 里把显示面 pass 强制 `loadAction=Clear, clearColor=(0,1,0,1)`
