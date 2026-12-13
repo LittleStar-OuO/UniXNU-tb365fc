@@ -2034,6 +2034,19 @@ device ready = 6                 ← 设备全创建
   在 PanVK compute 路径加更重的 `vkCmdPipelineBarrier`（STORAGE_WRITE→SHADER_READ）验证。这需要重建 Rust bridge（A）或再改 ICD（B）。
 - **复位/安全**：diag745 于 22:55:45 启动、23:06:41 自动回 fastboot；只改 ICD 日志，不碰复位；Android a 槽完好。
 
+**★★★★ diag745 收尾（host CPU 解释器测试）：YCbCr 转换【逻辑 100% 正确】——17 个测试全过（对比 Apple 实测），黑屏是 Mali v9 GPU 执行/缓存一致性 bug。**
+- 在 host 上跑 `cargo test -p metal2vulkan --lib ycbcr_convert`（临时补 `PaddedReadsPolicy::AliasWrites` 让快照测试编译，跑完已还原）：
+  **17 passed**，含 `random_surfaces_convert_as_the_model_does`、`subsampled_random_surfaces_convert_as_the_model_does`、
+  `every_luma_code_converts_as_the_model_does`、`the_kernel_reads_a_surface_as_metal_does` 等——全部对比 Apple Metal 实测值。
+  ⇒ **转换 kernel 的数学/字节读取/色域矩阵在 CPU 解释器上完全正确。**
+- **⇒ 铁证结论**：转换逻辑对 + 全尺寸 427×427 dispatch 执行 + 全屏障记录（`Barrier::everything()`）**但 GPU 产出黑**
+  ⇒ **黑屏是 PanVK v9 的 GPU 执行/缓存一致性问题**：convert 的 compute storage-image 写入，或 transfer→compute /
+  compute→fragment 的 L2/纹理缓存 flush 在 Mali v9 上未真正生效（`CmdPipelineBarrier2` 注释称「靠 batch 边界 flush 缓存」，
+  若 convert 与 composite 落在同一 batch 或 submit 未 flush 纹理缓存，则 fragment 采样到旧/零值）。
+- **⇒ 下一步聚焦 PanVK v9 缓存**：在 `panvk_vX_cmd_buffer.c` 的 batch close/submit 或 compute job 后，加显式 L2 clean+invalidate
+  （参考 kbase 的 CACHE_FLUSH job / flush_id），确保 convert 的 storage image 写入对 fragment 纹理采样可见。这是纯 ICD 改动。
+  或（备选）在插件对静态壁纸做一次 CPU YCbCr→BGRA 解码缓存，绕过转换——但那是绕行，不是修根因。
+
 ## 0.3 历史推导过程（613→627，含被后续实验否证的中间结论；当前结论见 0.0–0.2）
 
 在 `renderCommandEncoderWithDescriptor` 里把显示面 pass 强制 `loadAction=Clear, clearColor=(0,1,0,1)`
