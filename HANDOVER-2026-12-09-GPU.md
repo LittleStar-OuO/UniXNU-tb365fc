@@ -1717,7 +1717,22 @@ v9 vabuf 210000: 00000000 3f800000 00000000 3f800000 ... ← VS 真实输出的�
   ⇒ **GPU 渲染管线现已完全正常**（设备创建 6/6、8 MiB 真实 heap、VS 执行、tiler 产出递增 tile 数据）。
   **唯一剩余 = 显示层** `dswap rej rs=4`（stride=1600 vs 6400，原始驱动拒绝），与 GPU 渲染无关。
 - **当前稳定状态**：内核 `diag733`/`diag734`（type=1 修复）+ ICD 8 MiB heap。**复位正常、设备稳定**。
-  下一步专注显示层：让插件报告正确行宽（6400）的显示表面，使原始 `validateSwap` 通过，渲染结果真正上屏。
+- **显示层深入分析（diag734）**：
+  - `gop: no GPU hand-off in the display driver (0xe00002d8=Unsupported)` —— 即使 diag725 带
+    `sheng-fb-gpu=1` 也是 Unsupported，**GOP GPU 直送显路径在本内核不可用**，走 CPU 拷贝。
+    （另：diag732-734 的 mk 脚本误引用不存在的 `args73X.txt`，`sheng-fb-gpu=1`/`mali-panvk-debug=trace`
+    实际未插入——已补 `args734.txt`；但不影响本结论，因为 handoff 本就 Unsupported。）
+  - `drej ... fmt=641877825('&BGA') stride=1600 alloc=16449536(=6400×2560+64KiB)` —— CA 提交的显示表面
+    **把像素宽 1600 当行宽**，原始 `validateSwap` 因 `stride<width×4` 拒绝。这个表面是 **CA 自己的
+    IOMobileFramebuffer 显示面**，不是我们插件创建/控制的。
+  - **插件现状**：`presentDrawable`/`surfaceWriteBackDrawable` **已实现**（把 GPU 纹理写回 drawable 的
+    surface 再 present），但 **`nextDrawable`/`CAMetalLayer` 未实现**（插件不创建 drawable）。
+    所以 CA 的显示合成走的是**原始 IOMobileFramebuffer 路径**，其 `&BGA` 表面行宽错误 → 被拒。
+  - **⇒ 显示层是 CA↔原始显示驱动的行宽问题，独立于我们的 GPU 渲染栈，且插件无法直接控制 CA 的显示面。**
+    后续可选方向：① 实现 CAMetalLayer/drawable 让 CA 走我们的合成；② 在原始驱动的表面创建处修正行宽
+    （需 hook IOMobileFramebuffer 的 surface 创建）；③ 用 GOP 直送显（本内核 Unsupported）。
+  - **重要**：这不影响「GPU 渲染管线已验证打通」这一结论——diag733/734 已实证 GPU 设备创建、heap 映射、
+    VS 执行、tiler 产出真实几何全部正常。
 
 - **原厂 tiler heap 是 GROW_ON_GPF（按需增长）**：`mali_kbase_mt6835.ko` 字符串含
   `BASE_MEM_GROW_ON_GPF`、`KBASE_JD_TILER_HEAP_CHUNK_ALLOC`、`GPU allocation attempted with
