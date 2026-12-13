@@ -2122,6 +2122,19 @@ device ready = 6                 ← 设备全创建
   **这是唯一剩余可行路径**，工作量中等偏大但方向确定、有同硬件参考背书。
 - **本地存档**：按用户要求，diag748-750 重大进展只本地 git 提交（metal2vulkan-ref `261f34585`/`18418f5b4`、board `173549d`/`4c6af23`），**未推 GitHub**。
 
+**★★ diag751（linear-tiled storage 试验）：linear storage image 也 fault，已回退。三种 storage image 变体全不可行。**
+- `M2V_LINEAR_STORAGE=1` 让 storage image 用 LINEAR tiling → 仍 `d2sub fail raw=10000 ch=5b`、`bright=0`、wallpaper 黑。已 `git revert 064cac0da`。
+- **⇒ storage image 写入三变体全部不可行**：optimal+Rgba16f（写 2.4% 黑）、optimal+Rgba32f（fault）、linear+任何（fault）。
+  **唯一出路确定 = storage buffer（参考仓验证可行）。**
+- **fault 观察（需注意）**：`d2sub fail raw=10000 ch=5b/48` 在 diag743 起间断出现（0-3 次），diag733/741/742/744 为 0；
+  它对应 vertex/tiler 链（`ty=11 cfg=…`, `vabuf 43fa0000 44750000` = 顶点坐标），**不是 convert compute**，且间断 ⇒ 可能是某个特定 draw 的次生 fault，
+  非 wallpaper 核心。**不纠结它**，聚焦 storage-buffer 改造（这才是确定可行的正解）。
+
+**⇒ 下一步（唯一确定可行）：YCbCr convert 输出 storage image → storage buffer 的结构性改造。**
+- `ycbcr_convert.rs`：`IMAGE_BINDING` 从 2D storage image 改为 storage buffer（`b.resource` → words_buffer，按 x + y*width 索引写 RGBA）；
+- `ycbcr_image.rs`：converted 存储从 `Storage::Image` 改为 buffer-backed，composite 采样用 **texel buffer**（`VkBufferView` + 线性 sampled image over buffer）；
+- 重建 bridge（已验证可重建）。工作量大但方向确定、有同硬件背书。
+
 ## 0.3 历史推导过程（613→627，含被后续实验否证的中间结论；当前结论见 0.0-0.2）
 
 在 `renderCommandEncoderWithDescriptor` 里把显示面 pass 强制 `loadAction=Clear, clearColor=(0,1,0,1)`
