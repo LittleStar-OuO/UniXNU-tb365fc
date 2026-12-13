@@ -1978,6 +1978,19 @@ device ready = 6                 ← 设备全创建
 - **判定矩阵（diag742）**：若 `d2ih=0`（导入关）且 `dscan bright>0`（壁纸出）⇒ host 导入破坏 YUV（修方向/cache）；
   若 `d2ih=0` 仍黑 ⇒ 转换模块本身在 Mali v9 上错（修 metal2vulkan ycbcr_convert）；若 `d2ih>0` ⇒ marker 仍未生效（换机制）。
 
+**★★★★ diag742 结果：A/B 仍无效（marker 三处都写不进，`d2ih=4`），但日志暴露了真正的直接错误——4 个图像创建失败。**
+- **决定性证据**：`[panvk_image.c:497] VK_ERROR_INITIALIZATION_FAILED` **×4**，紧接 msg 33 解释：**600×600 BGRA、行宽 2400 字节**
+  的 no-copy 表面，「driver refuses a DRM_FORMAT_MOD_LINEAR image for host allocations with rows 2400 bytes」。即 PanVK 的
+  `pan_mod_linear_init_slice_layout` 要求显式行宽 **64 字节对齐**（2400 不是，2432 才是），4 个 600×600 表面因此创建失败。
+- **这 4 个 600×600 正是壁纸的中间层**（`image-client-storage`），它们黑 ⇒ 最终合成黑。所以黑屏的**直接根因是行宽 64 对齐过严**，
+  不是 YCbCr 转换、也不是 host 导入 cache（那些是次要/未证实）。
+- **修复**（mesa-git `0b47c65`，`src/panfrost/lib/pan_mod.c`）：显式（caller）行宽只要求**块大小对齐**（BGRA=4，2400 满足），
+  不再要求 64 字节。GPU 采样线性纹理本就支持任意块对齐行距；64 字节是 DRM-modifier/WSI 约束，不是硬件约束。
+  ICD 重编 `ee237d64`。纯用户态，内核/复位不动。
+- **diag743** 验证：`panvk_image.c:497` 是否消失、`dscan bright` 是否 >4121（壁纸出）、600×600 shadow 是否减少。
+- **marker 机制**：ngpu-init(PID1) 三处路径都写不进（/private/var/ngpu 只读挂载，/var/tmp /tmp 可能 tmpfs 未挂载或 sandbox 隔）。
+  但**不再需要 A/B**——直接错误已定位，行宽修复是正解。
+
 ## 0.3 历史推导过程（613→627，含被后续实验否证的中间结论；当前结论见 0.0–0.2）
 
 在 `renderCommandEncoderWithDescriptor` 里把显示面 pass 强制 `loadAction=Clear, clearColor=(0,1,0,1)`
