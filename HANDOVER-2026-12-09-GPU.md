@@ -1962,6 +1962,22 @@ device ready = 6                 ← 设备全创建
 - **host 端已备**：`metal2vulkan` CLI 能读 `qc-air-slice.mtlb`（含全部 56 函数含 `fixed_frag_lph_cph`），`vk12-floor` profile 可编译；
   卡在函数常量索引映射。`ipsw/qc-air-slice.mtlb` 是完整 QC uber-shader AIR，可用于 host 复现。
 
+**★★★ diag741/742：壁纸是「两平面 YCbCr 420f」surface，经 metal2vulkan 的 YCbCr 转换模块；黑屏锁定在转换/采样链。**
+- **决定性解码**：`samp tex 3416x3416 fmt=500` 的 `fmt=500` 是 metal2vulkan 的 **YCbCr 420 两平面**枚举（非 BGR10_XR 早前误判）；
+  `wb copy id=9 fmt=34323066` = fourCC `'420f'`（kCVPixelFormatType_420YpCbCr8BiPlanarFullRange）= **YUV 420 双平面**。
+  `samp tex` 的 `nz=403/8429`(5%) 是探针按 R32 字误读 YUV 内存的**假象**；真实内容在 `wb copy nz=52822/8429`(80%)，surface 有内容。
+- **转换链**：`crates/metal2vulkan/src/bind/ycbcr_convert.rs` 的 `YCbCrConvertModule`——一个**独立 compute**，读两平面字节
+  （`BYTES_BINDING`，把 surface 字节当 storage buffer）→ 写 RGB storage image（Rgba16f/R32ui）→ 合成 pass 采样该 RGB。
+  所以黑屏不是合成 shader 采样错，而是**转换模块把 YUV 读成 0/黑**（或未运行）。
+- **关键嫌疑（cache 方向）**：内核 `storeAll()` 对**每个** used BO 调 `performOperation(kIOMemoryIncoherentIOStore)`，
+  但 host 导入的 BO 若以 `kIODirectionIn` prepare（`sBoImport` 先试 InOut，失败退 In/Out），`IncoherentIOStore` 可能对
+  只读范围是 no-op ⇒ **CPU 解出的 YUV 数据没 clean 到 GPU，转换 compute 读到 0 → 黑**。
+- **diag741 A/B 失败**：`NATIVE_METAL_NO_HOST_IMPORT` marker 经 ngpu-init(PID1) 建在 `/private/var/ngpu/debug/`，
+  但 PID1 时 `/private/var/ngpu` 可能是**只读 addon union 挂载**，mkdir/creat 失败 ⇒ `d2ih ok=4`（host 导入仍开）。
+  **diag742** 改为同时试 `/private/var/ngpu/debug/`、`/var/tmp/`、`/tmp/` 三处并打印到 console，验证哪条可写。
+- **判定矩阵（diag742）**：若 `d2ih=0`（导入关）且 `dscan bright>0`（壁纸出）⇒ host 导入破坏 YUV（修方向/cache）；
+  若 `d2ih=0` 仍黑 ⇒ 转换模块本身在 Mali v9 上错（修 metal2vulkan ycbcr_convert）；若 `d2ih>0` ⇒ marker 仍未生效（换机制）。
+
 ## 0.3 历史推导过程（613→627，含被后续实验否证的中间结论；当前结论见 0.0–0.2）
 
 在 `renderCommandEncoderWithDescriptor` 里把显示面 pass 强制 `loadAction=Clear, clearColor=(0,1,0,1)`

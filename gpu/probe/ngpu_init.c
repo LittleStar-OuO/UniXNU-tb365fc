@@ -25,12 +25,27 @@ int main(void) {
     // diag741 diagnostic A/B: create the marker that makes the Metal plug-in skip host import (copy surfaces
     // instead), so a boot can tell whether host import broke the two-plane YCbCr wallpaper that rendered at
     // diag658 with copies. Runs before launchd, so it exists before backboardd loads the plug-in. Harmless
-    // otherwise (the plug-in only reads it).
-    (void)mkdir("/private/var/ngpu", 0755);
-    (void)mkdir("/private/var/ngpu/debug", 0755);
+    // otherwise (the plug-in only reads it). /private/var/ngpu may be a read-only addon union mount, so try
+    // several writable locations and log which one took.
     {
-        const int fd = open("/private/var/ngpu/debug/no-host-import", O_CREAT | O_WRONLY, 0644);
-        if (fd >= 0) close(fd);
+        const char *paths[] = {
+            "/private/var/ngpu/debug/no-host-import",
+            "/var/tmp/ngpu-no-host-import",
+            "/tmp/ngpu-no-host-import",
+        };
+        char line[160];
+        for (unsigned i = 0; i < sizeof paths / sizeof paths[0]; i++) {
+            char dir[128];
+            snprintf(dir, sizeof dir, "%s", paths[i]);
+            char *slash = strrchr(dir, '/');
+            if (slash) { *slash = 0; (void)mkdir(dir, 0755); }
+            const int fd = open(paths[i], O_CREAT | O_WRONLY, 0644);
+            const int err = errno;
+            if (fd >= 0) close(fd);
+            const int n = snprintf(line, sizeof line, "ngpu-init: marker %s -> %s (errno=%d)\n",
+                                   paths[i], fd >= 0 ? "OK" : "FAIL", fd >= 0 ? 0 : err);
+            if (n > 0) toConsole(line);
+        }
     }
     pid_t pid = fork();
     if (pid == 0) {
