@@ -1531,6 +1531,9 @@ v9 hstat（0x200000）ff=32768；v9 hstat（b110000）zero=32768
 - **diag726 改动**：`jscfg` 恢复厂商精确值 `0x5000|type<<8`；`submitAndWait` 在写 CONFIG 后、COMMAND=1
   前写 `JS_FLUSH_ID_NEXT`（slot base + 0x30，递增 id）。判据：`v9 va packet` 的 pointer 是否非零且
   `v9 vabuf` 出现 VS 真实顶点 packet；heap 是否出现结构化 tile 数据（非整片 ff00ff00）；surface 是否非黑。
+- **flush id 的精确契约（参考 NativeMaliGpuCore::latestFlushId）**：上游读 `GPU_LATEST_FLUSH_ID`
+  （reg `0x38`）快照作为 flush id，而非盲增。diag726 先用递增计数——关键是「与上次不同」（reduction
+  只在 id 变化时生效），足以区分 diag697（bit14 但无 id）。若 diag726 有变化，下一步改成读 reg 0x38。
 - **若 diag726 仍黑**：v9 的 flush-id 握手非根因，转最小三角形复现（有人看屏时）直接判定片元/采样层。
 
 - **提交层已逐项核对参考（无差异）**：job-slot 提交序列——我们的 `submitAndWait` 写
