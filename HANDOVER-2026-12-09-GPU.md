@@ -1490,6 +1490,34 @@ diag723  已回退 diag722（删除逐页 ml_io_map），恢复 diag721 行为�
   则映射已修、断点回到 tiler 消费/VS 执行层。
 - **diag725 内核已构建**：`kernel.macho` sha256 `6ed9250a…`（archive=0、kernel=0）。**复位链路不变**
   （`auto-bcb-delay=600` 保留）。已刷 b 槽，09:51:23 启动。
+
+**★★★ diag725 结果：映射/shadow 理论被彻底推翻（决定性否定）。**
+```
+v9 heapcmp host=ff00ff00 ff00ff00 | gpuva=200000 rc=0 ff00ff00 ff00ff00   ← 在用 heap（第一个）
+v9 heapcmp host=00000000 00000000 | gpuva=b110000 rc=0 00000000 00000000  ← 未用 heap：用户态读零！
+d2boz va=200000 cpu0=00000000 ...（内核视图零，全部 BO 均如此）
+v9 hstat（0x200000）ff=32768；v9 hstat（b110000）zero=32768
+```
+- **关键推论**：**未用的 heap `b110000` 用户态读零**——若 `getBytesNoCopy()` 是私有 kernel
+  shadow，内核 bzero 就写不到用户/GPU 的真实页，未用 heap 的用户视图应是 DRAM 垃圾而非零。
+  它是零 ⇒ **内核 bzero 确实到达了真实物理页，kernel/user/GPU 共享同一批页，不存在 shadow 分裂**。
+  结合 diag714（整 BO 填 DEADBEEF 后，未用 heap 的用户读仍是 magic）⇒ 分裂理论自相矛盾、已被证伪。
+- **`ff00ff00` 是用在的 heap 上 GPU 的真实（异常）输出**，不是内存问题。diag711 所谓「分裂」是
+  只在被 GPU 覆盖的那块 heap 写了 8 个字造成的假象。
+- **diag725 的分配改动（参考式 inTaskWithPhysicalMask）本身正确但无关**：症状与 diag724 逐位相同
+  （heapcmp/hstat/vabuf 全一样）。保留该改动（它与硬件验证参考一致、无害），但**它不是根因**。
+- **真正断点在渲染输出**（回到 diag668/672 的结论）：壁纸纹理 id=7（'420f' 3416×3416）**有内容**
+  （`wb copy nz=52822 rgb=52807`），而显示面 id=8（BGRA8 1600×2560）被写满却**不透明黑**
+  （`wb get nz=66065 rgb=0 mid=ff000000`）。⇒ draw 执行、写了黑，不是没写。
+- **管线写掩码分布（diag725 pipe-rast 统计）**：绝大多数管线 `c0 mask=15 / c1 mask=0`（正常，
+  写表面）；只有 3+2 条 `c0 mask=0 / c1 mask=15`（写 memoryless 第二附件）。所以掩码方向整体正常，
+  不是「全部写到 c1」。
+- **下一步方向**：断点=draw 的片元输出为黑。已知源纹理有内容、掩码/光栅/顶点/格式均已排除（diag655-672）。
+  最可能的剩余：**v9 的 fragment 阶段实际未消费 tiler 列表**（MALLOC_VERTEX 只跑了 binning/清屏，
+  tile 列表空），或**片元着色器采样返回 0**（diag668 曾见采样 XR/BGRA 都采成 0，但 selftest 又显示
+  顶点色 quad 也画不出——需最小复现）。建议在有人看屏时用已知三角形的最小复现（usertest/gpu_test）
+  直接判定片元/采样哪一层坏，而不是继续在 CA 黑屏上盲调。
+
 - **提交层已逐项核对参考（无差异）**：job-slot 提交序列——我们的 `submitAndWait` 写
   `base+0x00/0x04`（HEAD_NEXT）、`base+0x10`（AFFINITY_NEXT，值=SHADER_PRESENT_LO）、
   `base+0x18`（CONFIG_NEXT）、`base+0x20`（COMMAND=1），与参考 `writeSequence`
