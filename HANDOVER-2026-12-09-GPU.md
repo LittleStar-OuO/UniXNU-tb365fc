@@ -1518,12 +1518,28 @@ v9 hstat（0x200000）ff=32768；v9 hstat（b110000）zero=32768
   顶点色 quad 也画不出——需最小复现）。建议在有人看屏时用已知三角形的最小复现（usertest/gpu_test）
   直接判定片元/采样哪一层坏，而不是继续在 CA 黑屏上盲调。
 
+**diag726：厂商真机 jscfg（bit14 开）+ 写 JS_FLUSH_ID_NEXT——从未测过的组合。**
+- **权威 v9 参考已取到**：`zenithblue-oss/panvk-kbase-android` 的 `patches/jm-v9/`（002 是本树 v9 draw
+  的来源），且其 `Tested GPU: Mali-G57 MC2, gpu_id 0x90930010` —— **与本板完全同款**。逐段比对 002 的
+  `v9_emit_malloc_vertex_job`：PRIMITIVE/ALLOCATION/TILER/DRAW/POSITION/VARYING 的打包与本树**逐字一致**，
+  所以 userspace 的 MALLOC_VERTEX 字段无遗漏。差异只可能在**内核提交层**（kbase 侧，参考不在 userspace 里）。
+- **jscfg 的位分析**：厂商真机 MALLOC_VERTEX 抓到 `0x5B00` = bit12(END_FLUSH_CLEAN) +
+  **bit14(ENABLE_FLUSH_REDUCTION)** + type(0xB)<<8。参考驱动（v7 硬件验证）**开 bit14 时必写
+  `JS_FLUSH_ID_NEXT`（值需变化，reduction 才生效）**。
+- **历史矛盾**：diag697 开 bit14（0x85000）但**不写 flush id** → VS 不跑；diag699 干脆清 bit14
+  （0x81000）。**「bit14 开 + 写 flush id」（厂商真机原配置）从未测过。**
+- **diag726 改动**：`jscfg` 恢复厂商精确值 `0x5000|type<<8`；`submitAndWait` 在写 CONFIG 后、COMMAND=1
+  前写 `JS_FLUSH_ID_NEXT`（slot base + 0x30，递增 id）。判据：`v9 va packet` 的 pointer 是否非零且
+  `v9 vabuf` 出现 VS 真实顶点 packet；heap 是否出现结构化 tile 数据（非整片 ff00ff00）；surface 是否非黑。
+- **若 diag726 仍黑**：v9 的 flush-id 握手非根因，转最小三角形复现（有人看屏时）直接判定片元/采样层。
+
 - **提交层已逐项核对参考（无差异）**：job-slot 提交序列——我们的 `submitAndWait` 写
   `base+0x00/0x04`（HEAD_NEXT）、`base+0x10`（AFFINITY_NEXT，值=SHADER_PRESENT_LO）、
   `base+0x18`（CONFIG_NEXT）、`base+0x20`（COMMAND=1），与参考 `writeSequence`
   （JS_HEAD_NEXT/JS_AFFINITY_NEXT=shaderPresent_/JS_CONFIG_NEXT/JS_COMMAND_NEXT=START）**顺序与
   偏移完全一致**（slot 0=0x1840、slot 1=0x18c0，stride 0x80）。唯一差异是 jscfg bits 8-11：v7 是
   flush 标志、v9 是 job-type 字段（vendor 真机 0x5B00/0x5300 已验证），属架构差异非 bug。
+  （diag726 补上了此前缺的 JS_FLUSH_ID_NEXT 写：base+0x30。）
 
 ## 0.3 历史推导过程（613→627，含被后续实验否证的中间结论；当前结论见 0.0–0.2）
 
