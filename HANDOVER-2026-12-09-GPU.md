@@ -1613,6 +1613,15 @@ diag725（WriteCombineCache + inTaskWithPhysicalMask）: cd tiler rc=0（侥幸�
   与 kernel 代码无关（diag724 侥幸成功、diag726-728 连续失败是环境漂移）。
 - **教训（写死）**：本板 **8 MiB 一次性 mmap 不稳定**；不要依赖它。diag726/727/728 的"上屏"都是
   假阳性（无设备）。
+- **★★ diag729：4 MiB heap 也 mmap ENOMEM（`mmap size=4194304 failed`）**。⇒ **不是 heap 大小问题**。
+  连 4 MiB 都 `Cannot allocate memory`。跨轮：724/725 成功、726/727/728/729 全失败，ICD/shim/boot args 均同。
+- **正在做的决定性隔离（diag724 重刷）**：把**已知良好的 diag724 镜像**（kernel e5b12bb，无 flushGpuMemPhysical、
+  无 flush-id）重新刷入，配当前 addon（同 ICD `1f9e17c0`）：
+  - 若 diag724 重刷**能建设备** ⇒ 回归在 **diag725-728 的 kernel 改动**（boAlloc 的 `flushGpuMemPhysical`
+    PA 刷 / submitAndWait 的 flush-id），尽管创建路径看似等价；
+  - 若 diag724 重刷**也失败** ⇒ 纯环境（设备开机内存状态漂移），与代码无关。
+  结果出来后据此定位。**boAlloc 创建路径的唯一实质差异**：diag724 用 `clean_dcache64(VA)+flush_dcache64(VA)`，
+  diag725+ 用 `flushGpuMemPhysical`（PA，循环 `getPhysicalSegment`）——若回归成立，diag730 回退此处。
 - **原厂 tiler heap 是 GROW_ON_GPF（按需增长）**：`mali_kbase_mt6835.ko` 字符串含
   `BASE_MEM_GROW_ON_GPF`、`KBASE_JD_TILER_HEAP_CHUNK_ALLOC`、`GPU allocation attempted with
   BASE_MEM_GROW_ON_GPF but extension == 0`，符号 `mali_mmu_page_fault_grow`/`kbase_mem_grow_gpu_mapping`。
