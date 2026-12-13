@@ -1855,6 +1855,25 @@ device ready = 6                 ← 设备全创建
   （K1–K5，t=130–266s，约 1 帧/130s），commit 仍 ~2s。**因为 diag737 只带 buffer 修复**：
   CA 要把内容**画进**一块 host 导入的显示纹理，还需要 image 侧的 host 导入（`e3faea4`）→ **diag738**。
 
+**★★★ diag738（buffer+image 双修复）：host 导入完全生效，但黑屏/停摆的下一层根因浮现——不是性能，是「无 vsync 驱动渲染循环」。**
+- **host 导入**：`no-copy refused: 0`（55→0），8 个表面真实导入，`gop copy+wait 44ms`（2.7s→44ms）。
+- **image 导入（关键新证据）**：只剩 **1 个 600×600 表面**因 **行距对齐**被 shadow——runtime 要 `rows 2400 bytes`，
+  但 PanVK 的 linear image 把行对齐到 `2432 bytes`（64B 对齐），`DRM_FORMAT_MOD_LINEAR` 显式 2400 行被
+  `ERROR_INITIALIZATION_FAILED` 拒。**其余表面（含 1600×2560 row=6400=64 对齐的显示面）现在应可原地渲染。**
+  这是 diag739 可继续改 PanVK 让显式 plane 行距不被强制的点，但**不是主因**（只有一个 600×600 小资产）。
+- **主因（推翻「性能」结论）**：GPU 提交已降到 44ms，但 backboardd **仍在 3–4 个极简帧后停摆**
+  （K1–K4，`rp1 dr2 kpx4000` = 1 pass/2 draw/4000 px，是启动清屏而非真实合成），commit 仍 ~1.7s 但
+  `raw=2`（作业瞬时完成）。**主导栈（101/120 采样）：backboardd 主线程停在
+  `libsystem_kernel(mach_msg wait) → CoreFoundation+50a6c/500dc/4f7d0 → backboardd` = `CFRunLoopRun` 空闲等待**，
+  不是死锁，是**渲染循环没有被 tick 驱动**。
+- **对症根因**：显示驱动 `NativeLegacyDisplay.cpp:95` 明确写道——原厂由平台子类在面板 vblank 调
+  `native_legacy_vsync_notify`（type 5 的合成器 vsync 消息），**「the subclass is not part of this port:
+  without it the render server never saw a vsync」**。而 `sheng-vsync=<Hz>`（`startVsync` 的门控）
+  **默认关**、diag737/738 都**没传**，日志里 `vsync` 计数=0。⇒ **diag739 = diag738 + `sheng-vsync=60`**（纯 boot-arg，
+  零代码、不碰复位），验证 backboardd 是否开始按 vsync 持续合成。
+- **注意**（int-210 记录）：即使无 vsync 客户端，渲染服务器本应有 1/60s 心跳；但当前它在 3 帧后 `CFRunLoopRun` 空闲，
+  说明心跳/display-link 确实没驱动合成——`sheng-vsync=60` 正是补这条消息路径的最小实验。
+
 ## 0.3 历史推导过程（613→627，含被后续实验否证的中间结论；当前结论见 0.0–0.2）
 
 在 `renderCommandEncoderWithDescriptor` 里把显示面 pass 强制 `loadAction=Clear, clearColor=(0,1,0,1)`
