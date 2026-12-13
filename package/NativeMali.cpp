@@ -272,23 +272,19 @@ void flushGpuMemPhysical(GpuMem &m, size_t len)
 
 bool allocGpuMemPages(GpuMem &m, size_t len)
 {
-    // diag725: allocate the BO the way the hardware-verified reference does
-    // (NativeMaliXnuBuffers::allocBounded): wired pages in kernel_task with
-    // kIOMemoryMapperNone and NO kIOMemoryKernelUserShared. getBytesNoCopy()
-    // then maps the same physical pages the GPU page table and the client's
-    // IOConnectMapMemory64 use, so a kernel bzero lands where the GPU reads -
-    // there is no private kernel shadow (the diag705/711 "view split"). Fall
-    // back to the shared allocation if the wired request fails, so BO allocation
-    // can never fail outright.
-    IOBufferMemoryDescriptor *buf = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
-        kernel_task,
-        (IOOptionBits)kIODirectionInOut | (IOOptionBits)kIOMemoryMapperNone,
-        len, 0xFFFFFFFFFF000ULL);
-    if (!buf) {
-        buf = IOBufferMemoryDescriptor::withOptions(
-            (IOOptionBits)kIOMemoryKernelUserShared | (IOOptionBits)kIODirectionInOut,
-            len, 0x1000);
-    }
+    // diag727: reverted diag725's reference-style inTaskWithPhysicalMask
+    // allocation. diag725 already disproved the shadow theory (the unused heap
+    // read zero through the user map, so kernel/user/GPU share pages), so the
+    // allocation was never the root cause - and the wired 40-bit-mask request
+    // is not always satisfiable: diag726's boot failed device creation with
+    // OutOfMemory(Host) right after the first 8 MiB BO, while diag725 (same
+    // code) succeeded, i.e. it depends on boot-time fragmentation. The
+    // kIOMemoryKernelUserShared allocation is the state that created devices
+    // reliably across diag713-724, so it stays. (The diag725 flushGpuMemPhysical
+    // PA flush is kept: it is correct and harmless for the coherent views.)
+    IOBufferMemoryDescriptor *buf = IOBufferMemoryDescriptor::withOptions(
+        (IOOptionBits)kIOMemoryKernelUserShared | (IOOptionBits)kIODirectionInOut,
+        len, 0x1000);
     m.desc = buf;
     if (!m.desc) {
         return false;
