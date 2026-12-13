@@ -4,11 +4,13 @@
 // console (the screen) before launchd starts. A timeout keeps a hung probe
 // from holding launchd back.
 #include <errno.h>
+#include <fcntl.h>
 #include <signal.h>
 #include <spawn.h>
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -20,6 +22,16 @@ static void toConsole(const char *text) {
 }
 
 int main(void) {
+    // diag741 diagnostic A/B: create the marker that makes the Metal plug-in skip host import (copy surfaces
+    // instead), so a boot can tell whether host import broke the two-plane YCbCr wallpaper that rendered at
+    // diag658 with copies. Runs before launchd, so it exists before backboardd loads the plug-in. Harmless
+    // otherwise (the plug-in only reads it).
+    (void)mkdir("/private/var/ngpu", 0755);
+    (void)mkdir("/private/var/ngpu/debug", 0755);
+    {
+        const int fd = open("/private/var/ngpu/debug/no-host-import", O_CREAT | O_WRONLY, 0644);
+        if (fd >= 0) close(fd);
+    }
     pid_t pid = fork();
     if (pid == 0) {
         execl(PROBE, "mali-vk-probe", (char *)0);
