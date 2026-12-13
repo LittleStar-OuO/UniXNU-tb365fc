@@ -1605,14 +1605,20 @@ diag725（WriteCombineCache + inTaskWithPhysicalMask）: cd tiler rc=0（侥幸�
   也失败，diag725 用它侥幸成功；真正的变量是 **WriteCombineCache 让 8 MiB 映射不稳定**。
 - **diag728 修复**：`clientMemoryForType` 回到 `*options = 0`（diag724 状态），保留 diag726 的
   flush-id/jscfg。这是「可靠设备 + flush-id」的干净测试。
-- **教训（写死）**：`kIOMapWriteCombineCache` 在本板会让 ≥8 MiB 的 `IOConnectMapMemory64` 间歇 ENOMEM；
-  用默认 `*options=0`。diag726/727 的"上屏"都是假阳性（无设备）。
+- **★★ diag728 结果：`*options=0` 也没救——仍 8 MiB mmap ENOMEM。** 所以 **WriteCombineCache 不是元凶**
+  （我先前的判断错了）。diag728 与 diag724 的 kernel 分配/options **代码相同**，却失败。
+  跨轮统计：**diag724/725 成功（device_ready=6, mmap_fail=0），diag726/727/728 全失败
+  （device_ready=0, oom=9, mmap_fail=4）**。ICD（`1f9e17c0`）与 shim 在 724-728 间**未变**；boot args 相同。
+  ⇒ 变量是 **8 MiB 固定 heap 的 `IOConnectMapMemory64` 在本板随开机内存状态间歇 ENOMEM**，
+  与 kernel 代码无关（diag724 侥幸成功、diag726-728 连续失败是环境漂移）。
+- **教训（写死）**：本板 **8 MiB 一次性 mmap 不稳定**；不要依赖它。diag726/727/728 的"上屏"都是
+  假阳性（无设备）。
 - **原厂 tiler heap 是 GROW_ON_GPF（按需增长）**：`mali_kbase_mt6835.ko` 字符串含
   `BASE_MEM_GROW_ON_GPF`、`KBASE_JD_TILER_HEAP_CHUNK_ALLOC`、`GPU allocation attempted with
-  BASE_MEM_GROW_ON_GPF but extension == 0`。原厂 heap **不一次性映射大块**，而是按 page-fault 分块增长。
-  我们固定 8 MiB 一次性 mmap 是 ENOMEM 的深层原因。若 diag728（options=0）仍间歇失败，下一步：
-  缩小 tiler heap（4→2 MiB）或实现 growable（shim 已有 `PANFROST_BO_HEAP ≤8MiB` 真内存路径，
-  可把 heap 降到 2–4 MiB 换取 mmap 稳定）。
+  BASE_MEM_GROW_ON_GPF but extension == 0`，符号 `mali_mmu_page_fault_grow`/`kbase_mem_grow_gpu_mapping`。
+  原厂 heap **不一次性映射大块**，而是按 page-fault 分块增长。⇒ **diag729：tiler heap 8 MiB → 4 MiB**
+  （ICD `f2688173`，mesa-git 提交 `ab51a3a`），让 mmap 可靠成功；kernel 不变（diag728 的可靠分配 +
+  flush-id）。若 4 MiB 仍 ENOMEM，再降到 2 MiB；若 4 MiB 能建设备但 tiler 因太小不分块，则实现 growable。
 
 ## 0.3 历史推导过程（613→627，含被后续实验否证的中间结论；当前结论见 0.0–0.2）
 
