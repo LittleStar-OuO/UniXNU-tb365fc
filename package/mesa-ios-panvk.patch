@@ -13,12 +13,274 @@ index 3aed8ca..2e6d209 100644
  endif
  
  # Then get each libdrm module
+diff --git a/src/panfrost/compiler/bifrost/bifrost_nir.c b/src/panfrost/compiler/bifrost/bifrost_nir.c
+index b04ccfd..f62752b 100644
+--- a/src/panfrost/compiler/bifrost/bifrost_nir.c
++++ b/src/panfrost/compiler/bifrost/bifrost_nir.c
+@@ -1304,6 +1304,17 @@ bifrost_compile_shader_nir(nir_shader *nir,
+    info->tls_size = nir->scratch_size;
+    info->stage = nir->info.stage;
+ 
++   {
++      extern void native_mali_log(const char *fmt, ...);
++      static unsigned biInLogged;
++      if (biInLogged < 12) {
++         native_mali_log("bi in stage=%u idvs=%d out=%llx",
++                         nir->info.stage, (int)info->vs.idvs,
++                         (unsigned long long)nir->info.outputs_written);
++         biInLogged++;
++      }
++   }
++
+    if (bi_use_kraid(nir)) {
+ #ifdef WITH_PANFROST_RUST
+       kraid_compile_nir(nir, inputs, binary, info);
+diff --git a/src/panfrost/compiler/pan_compiler.c b/src/panfrost/compiler/pan_compiler.c
+index 9d3a7a7..24f9123 100644
+--- a/src/panfrost/compiler/pan_compiler.c
++++ b/src/panfrost/compiler/pan_compiler.c
+@@ -279,6 +279,16 @@ pan_shader_compile(nir_shader *s, struct pan_compile_inputs *inputs,
+       midgard_compile_shader_nir(s, inputs, binary, info);
+       pan_shader_update_info(info, s, inputs);
+    }
++   {
++      extern void native_mali_log(const char *fmt, ...);
++      static unsigned panCompLogged;
++      if (panCompLogged < 12) {
++         native_mali_log("pan comp arch=%u gpu=%llx bin=%u", arch,
++                         (unsigned long long)inputs->gpu_id,
++                         (unsigned)util_dynarray_num_elements(binary, uint8_t));
++         panCompLogged++;
++      }
++   }
+ }
+ 
+ void
+diff --git a/src/panfrost/lib/kmod/pan_kmod.c b/src/panfrost/lib/kmod/pan_kmod.c
+index eac10b2..3d37cd0 100644
+--- a/src/panfrost/lib/kmod/pan_kmod.c
++++ b/src/panfrost/lib/kmod/pan_kmod.c
+@@ -197,6 +197,32 @@ err_unlock:
+    return NULL;
+ }
+ 
++struct pan_kmod_bo *
++pan_kmod_bo_import_host(struct pan_kmod_dev *dev, void *addr, uint64_t size)
++{
++   if (!dev->ops->bo_import_host)
++      return NULL;
++
++   struct pan_kmod_bo *bo = dev->ops->bo_import_host(dev, addr, size);
++   if (!bo)
++      return NULL;
++
++   /* pan_kmod_bo_put() clears the handle's slot, so an import must fill it. */
++   struct pan_kmod_bo **slot =
++      util_sparse_array_get(&dev->handle_to_bo.array, bo->handle);
++   if (!slot) {
++      dev->ops->bo_free(bo);
++      return NULL;
++   }
++
++   simple_mtx_lock(&dev->handle_to_bo.lock);
++   assert(*slot == NULL);
++   *slot = bo;
++   simple_mtx_unlock(&dev->handle_to_bo.lock);
++
++   return bo;
++}
++
+ void
+ pan_kmod_flush_bo_map_syncs_locked(struct pan_kmod_dev *dev)
+ {
+diff --git a/src/panfrost/lib/kmod/pan_kmod.h b/src/panfrost/lib/kmod/pan_kmod.h
+index 8b73b06..9c170ea 100644
+--- a/src/panfrost/lib/kmod/pan_kmod.h
++++ b/src/panfrost/lib/kmod/pan_kmod.h
+@@ -445,6 +445,13 @@ struct pan_kmod_ops {
+    struct pan_kmod_bo *(*bo_import)(struct pan_kmod_dev *dev, uint32_t handle,
+                                     uint64_t size);
+ 
++   /* Import a buffer object over pages that already live in the caller
++    * (VK_EXT_external_memory_host). Optional.
++    * Return NULL if the import fails for any reason.
++    */
++   struct pan_kmod_bo *(*bo_import_host)(struct pan_kmod_dev *dev, void *addr,
++                                         uint64_t size);
++
+    /* Post export operations.
+     * Return 0 on success, -1 otherwise.
+     * This method is optional.
+@@ -643,6 +650,10 @@ pan_kmod_bo_get_user_priv(const struct pan_kmod_bo *bo)
+ 
+ struct pan_kmod_bo *pan_kmod_bo_import(struct pan_kmod_dev *dev, int fd);
+ 
++/* Import host pages (VK_EXT_external_memory_host). */
++struct pan_kmod_bo *pan_kmod_bo_import_host(struct pan_kmod_dev *dev,
++                                            void *addr, uint64_t size);
++
+ static inline int
+ pan_kmod_bo_export(struct pan_kmod_bo *bo)
+ {
+diff --git a/src/panfrost/lib/kmod/panfrost_kmod.c b/src/panfrost/lib/kmod/panfrost_kmod.c
+index e23e30a..61abac1 100644
+--- a/src/panfrost/lib/kmod/panfrost_kmod.c
++++ b/src/panfrost/lib/kmod/panfrost_kmod.c
+@@ -373,6 +373,37 @@ err_free_bo:
+    return NULL;
+ }
+ 
++/* Pages that already live in the caller: the XNU NativeMali driver pins the
++ * range for the client and maps it into the GPU's VA window. */
++extern int native_mali_import_host(int fd, void *addr, uint64_t bytes,
++                                   uint32_t *handle, uint64_t *offset,
++                                   uint64_t *size);
++
++static struct pan_kmod_bo *
++panfrost_kmod_bo_import_host(struct pan_kmod_dev *dev, void *addr,
++                             uint64_t size)
++{
++   struct panfrost_kmod_bo *panfrost_bo =
++      pan_kmod_dev_alloc(dev, sizeof(*panfrost_bo));
++   if (!panfrost_bo)
++      return NULL;
++
++   uint32_t handle = 0;
++   uint64_t offset = 0, out_size = 0;
++   if (native_mali_import_host(dev->fd, addr, size, &handle, &offset,
++                               &out_size))
++      goto err_free_bo;
++
++   panfrost_bo->offset = offset;
++   pan_kmod_bo_init(&panfrost_bo->base, dev, NULL, out_size,
++                    PAN_KMOD_BO_FLAG_IMPORTED, handle);
++   return &panfrost_bo->base;
++
++err_free_bo:
++   pan_kmod_dev_free(dev, panfrost_bo);
++   return NULL;
++}
++
+ static off_t
+ panfrost_kmod_bo_get_mmap_offset(struct pan_kmod_bo *bo)
+ {
+@@ -623,6 +654,7 @@ const struct pan_kmod_ops panfrost_kmod_ops = {
+    .bo_alloc = panfrost_kmod_bo_alloc,
+    .bo_free = panfrost_kmod_bo_free,
+    .bo_import = panfrost_kmod_bo_import,
++   .bo_import_host = panfrost_kmod_bo_import_host,
+    .bo_get_mmap_offset = panfrost_kmod_bo_get_mmap_offset,
+    .bo_wait = panfrost_kmod_bo_wait,
+    .flush_bo_map_syncs = panfrost_kmod_flush_bo_map_syncs,
+diff --git a/src/panfrost/lib/pan_trace_gate.h b/src/panfrost/lib/pan_trace_gate.h
+new file mode 100644
+index 0000000..6594b07
+--- /dev/null
++++ b/src/panfrost/lib/pan_trace_gate.h
+@@ -0,0 +1,27 @@
++#ifndef PAN_TRACE_GATE_H
++#define PAN_TRACE_GATE_H
++#include <stdbool.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++
++/* Debug prints stay silent unless PANVK_TRACE=1 or PANVK_DEBUG contains "trace". */
++static inline bool
++panvk_trace_on(void)
++{
++   static int state = -1;
++   if (state < 0) {
++      const char *t = getenv("PANVK_TRACE");
++      const char *d = getenv("PANVK_DEBUG");
++      state = ((t && t[0] == '1') || (d && strstr(d, "trace"))) ? 1 : 0;
++   }
++   return state == 1;
++}
++
++#define PANVK_TRACE_PRINTF(...)          \
++   do {                                  \
++      if (panvk_trace_on())              \
++         fprintf(stderr, __VA_ARGS__);   \
++   } while (0)
++
++#endif
+diff --git a/src/panfrost/libpan/draw_helper.cl b/src/panfrost/libpan/draw_helper.cl
+index a61aa32..f0f3546 100644
+--- a/src/panfrost/libpan/draw_helper.cl
++++ b/src/panfrost/libpan/draw_helper.cl
+@@ -642,3 +642,65 @@ panlib_draw_index_minmax_search_helper(global uint8_t *index_buffer_ptr,
+ }
+ 
+ #endif
++
++#if PAN_ARCH == 9
++KERNEL(1)
++panlib_v9_draw_indirect_patch(global uint32_t *cmd, global uint8_t *job,
++                              uint64_t index_base,
++                              global uint32_t *first_vertex_sysval,
++                              global uint32_t *base_instance_sysval,
++                              uint32_t index_size)
++{
++   const bool indexed = index_size != 0;
++   const uint32_t count = cmd[0];
++   const uint32_t instance_count = cmd[1];
++   const uint32_t first_index = indexed ? cmd[2] : 0;
++   const int32_t vertex_base = indexed ? (int32_t)cmd[3] : (int32_t)cmd[2];
++   const uint32_t first_instance = indexed ? cmd[4] : cmd[3];
++   const bool null_job = count == 0 || instance_count == 0;
++
++   global struct mali_job_header_packed *hdr =
++      (global struct mali_job_header_packed *)job;
++   pan_unpack(hdr, JOB_HEADER, unpacked_hdr)
++      ;
++   pan_pack(hdr, JOB_HEADER, cfg) {
++      memcpy(&cfg, &unpacked_hdr, sizeof(cfg));
++      cfg.type = null_job ? MALI_JOB_TYPE_NULL : MALI_JOB_TYPE_MALLOC_VERTEX;
++   }
++
++   if (null_job)
++      return;
++
++   global struct mali_primitive_packed *prim =
++      (global struct mali_primitive_packed *)(job +
++         pan_section_offset(MALLOC_VERTEX_JOB, PRIMITIVE));
++   pan_unpack(prim, PRIMITIVE, unpacked_prim)
++      ;
++   pan_pack(prim, PRIMITIVE, cfg) {
++      memcpy(&cfg, &unpacked_prim, sizeof(cfg));
++      cfg.index_count = count;
++      cfg.base_vertex_offset = vertex_base;
++   }
++
++   global struct mali_count_packed *ic =
++      (global struct mali_count_packed *)(job +
++         pan_section_offset(MALLOC_VERTEX_JOB, INSTANCE_COUNT));
++   pan_pack(ic, COUNT, cfg) {
++      cfg.count = instance_count;
++   }
++
++   if (indexed) {
++      global struct mali_indices_packed *ind =
++         (global struct mali_indices_packed *)(job +
++            pan_section_offset(MALLOC_VERTEX_JOB, INDICES));
++      pan_pack(ind, INDICES, cfg) {
++         cfg.address = index_base + (uint64_t)first_index * index_size;
++      }
++   }
++
++   if (first_vertex_sysval)
++      *first_vertex_sysval = vertex_base;
++   if (base_instance_sysval)
++      *base_instance_sysval = first_instance;
++}
++#endif
 diff --git a/src/panfrost/vulkan/NativeMaliABI.h b/src/panfrost/vulkan/NativeMaliABI.h
 new file mode 100644
-index 0000000..9fff7c2
+index 0000000..d74553f
 --- /dev/null
 +++ b/src/panfrost/vulkan/NativeMaliABI.h
-@@ -0,0 +1,153 @@
+@@ -0,0 +1,163 @@
 +// User/kernel wire ABI for the NativeMali accelerator.
 +// Fixed-size records copied through IOExternalMethodDispatch selectors.
 +// Kernel side: NativeMali.cpp (NativeMaliUserClient). Userspace side:
@@ -31,7 +293,7 @@ index 0000000..9fff7c2
 +enum {
 +    kMaliAbiVersion = 2,
 +    kMaliAbiMaxBuffers = 16,
-+    kMaliAbiMaxBo = 64,
++    kMaliAbiMaxBo = 128,
 +    kMaliAbiVaWindowBytes = 0x800000,
 +
 +    kMaliAbiMethodQuery = 1,
@@ -41,6 +303,7 @@ index 0000000..9fff7c2
 +    kMaliAbiMethodSubmit = 5,
 +    kMaliAbiMethodWaitFence = 6,
 +    kMaliAbiMethodQueryParam = 7,
++    kMaliAbiMethodBoImport = 8,
 +};
 +
 +// Panfrost GET_PARAM ids, matching drm_panfrost_param in the UAPI.
@@ -117,6 +380,14 @@ index 0000000..9fff7c2
 +    uint64_t size;
 +};
 +
++// A BO over pages that already live in the calling task: the IOSurface a Metal
++// client imports without a copy. addr/bytes are page-aligned; the kernel pins
++// the range for the client's lifetime and maps it into the GPU's VA window.
++struct MaliAbiBoImportRequest {
++    uint64_t addr;
++    uint64_t bytes;
++};
++
 +struct MaliAbiBoMapRequest {
 +    uint64_t handle;
 +    uint64_t iova;
@@ -158,6 +429,7 @@ index 0000000..9fff7c2
 +typedef struct MaliAbiBoAllocRequest MaliAbiBoAllocRequest;
 +typedef struct MaliAbiHandle MaliAbiHandle;
 +typedef struct MaliAbiBoMapRequest MaliAbiBoMapRequest;
++typedef struct MaliAbiBoImportRequest MaliAbiBoImportRequest;
 +typedef struct MaliAbiSubmitRequest MaliAbiSubmitRequest;
 +typedef struct MaliAbiSubmitReply MaliAbiSubmitReply;
 +typedef struct MaliAbiWaitRequest MaliAbiWaitRequest;
@@ -172,16 +444,1706 @@ index 0000000..9fff7c2
 +}
 +
 +#endif
+diff --git a/src/panfrost/vulkan/jm/panvk_cmd_buffer.h b/src/panfrost/vulkan/jm/panvk_cmd_buffer.h
+index e824cca..0e4e117 100644
+--- a/src/panfrost/vulkan/jm/panvk_cmd_buffer.h
++++ b/src/panfrost/vulkan/jm/panvk_cmd_buffer.h
+@@ -60,6 +60,10 @@ struct panvk_batch {
+    struct pan_tls_info tlsinfo;
+    unsigned wls_total_size;
+    bool issued;
++   /* libpoly heap bottom reset already queued in this batch */
++   bool poly_heap_reset;
++   /* v67b: tiler heap half used by this batch */
++   unsigned heap_half;
+ };
+ 
+ enum panvk_cmd_event_op_type {
+diff --git a/src/panfrost/vulkan/jm/panvk_vX_cmd_buffer.c b/src/panfrost/vulkan/jm/panvk_vX_cmd_buffer.c
+index 4c64a8c..8cbe38f 100644
+--- a/src/panfrost/vulkan/jm/panvk_vX_cmd_buffer.c
++++ b/src/panfrost/vulkan/jm/panvk_vX_cmd_buffer.c
+@@ -9,6 +9,7 @@
+  * SPDX-License-Identifier: MIT
+  */
+ 
++#include "../../lib/pan_trace_gate.h"
+ #include "genxml/gen_macros.h"
+ 
+ #include "panvk_buffer.h"
+@@ -34,6 +35,17 @@
+ #include "vk_descriptor_update_template.h"
+ #include "vk_format.h"
+ 
++/* ---- PANVK_TRACE gate: debug fprintf(stderr) only when PANVK_TRACE=1 ---- */
++#include <stdio.h>
++#include <stdlib.h>
++#ifdef PANVK_TRACE_BUILD
++static inline int panvk_trace_on_(void) { static int v = -1; if (v < 0) { const char *e = getenv("PANVK_TRACE"); v = (e && e[0] == '1'); } return v; }
++#else
++#define panvk_trace_on_() 0
++#endif
++#define fprintf(f, ...) (((f) == stderr && !panvk_trace_on_()) ? 0 : fprintf(f, __VA_ARGS__))
++/* ---- end gate ---- */
++
+ static VkResult
+ panvk_cmd_prepare_fragment_job(struct panvk_cmd_buffer *cmdbuf, uint64_t fbd)
+ {
+@@ -44,16 +56,43 @@ panvk_cmd_prepare_fragment_job(struct panvk_cmd_buffer *cmdbuf, uint64_t fbd)
+    if (!job_ptr.gpu)
+       return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+ 
++   (void)0;
++   int minx = fb->tiling_area_px.min_x;
++   int miny = fb->tiling_area_px.min_y;
++   int maxx = fb->tiling_area_px.max_x;
++   int maxy = fb->tiling_area_px.max_y;
++   if (maxx <= minx)
++      maxx = minx + 1;
++   if (maxy <= miny)
++      maxy = miny + 1;
++   if (fb->width_px <= 1 || fb->height_px <= 1) {
++      (void)0;
++   }
+    pan_section_pack(job_ptr.cpu, FRAGMENT_JOB, PAYLOAD, payload) {
+-      assert(pan_fb_bbox_is_valid(fb->tiling_area_px));
+-      payload.bound_min_x = fb->tiling_area_px.min_x >> MALI_TILE_SHIFT;
+-      payload.bound_min_y = fb->tiling_area_px.min_y >> MALI_TILE_SHIFT;
+-      payload.bound_max_x = fb->tiling_area_px.max_x >> MALI_TILE_SHIFT;
+-      payload.bound_max_y = fb->tiling_area_px.max_y >> MALI_TILE_SHIFT;
++      payload.bound_min_x = minx >> MALI_TILE_SHIFT;
++      payload.bound_min_y = miny >> MALI_TILE_SHIFT;
++      payload.bound_max_x = maxx >> MALI_TILE_SHIFT;
++      payload.bound_max_y = maxy >> MALI_TILE_SHIFT;
+ 
+       payload.framebuffer = fbd;
+    }
+ 
++   {
++      /* diag683: the tile window the fragment job walks, against the FB's real size. A bound that does not
++         cover the drawable (or a framebuffer tag pointing elsewhere) leaves the tiler's tile lists unconsumed. */
++      extern void native_mali_log(const char *fmt, ...);
++      static unsigned v9FragLogged;
++      if (v9FragLogged < 12) {
++         native_mali_log("v9 frag bnd %d,%d %d,%d fb=%llx area=%d,%d %d,%d",
++                         (int)(minx >> MALI_TILE_SHIFT), (int)(miny >> MALI_TILE_SHIFT),
++                         (int)(maxx >> MALI_TILE_SHIFT), (int)(maxy >> MALI_TILE_SHIFT),
++                         (unsigned long long)fbd,
++                         fb->tiling_area_px.min_x, fb->tiling_area_px.min_y,
++                         fb->tiling_area_px.max_x, fb->tiling_area_px.max_y);
++         v9FragLogged++;
++      }
++   }
++
+    pan_section_pack(job_ptr.cpu, FRAGMENT_JOB, HEADER, header) {
+       header.type = MALI_JOB_TYPE_FRAGMENT;
+       header.index = 1;
+@@ -126,6 +165,23 @@ panvk_per_arch(cmd_close_batch)(struct panvk_cmd_buffer *cmdbuf)
+    if (batch->tls.cpu)
+       GENX(pan_emit_tls)(&batch->tlsinfo, batch->tls.cpu);
+ 
++   {
++      /* diag676: the batch-close fragment job's gate. A NULL fb.desc (or a pass that neither bins nor stores)
++         means no fragment job is emitted, and the draws' tiles are never shaded - only the load clear remains. */
++      extern void native_mali_log(const char *fmt, ...);
++      static unsigned v9CloseLogged;
++      if (v9CloseLogged < 24) {
++         native_mali_log("v9 close fb=%d first_tiler=%d needs_store=%d needs_load=%d vtc_jobs=%u frag_jobs=%u",
++                         batch->fb.desc.cpu ? 1 : 0,
++                         cmdbuf->cur_batch->vtc_jc.first_tiler ? 1 : 0,
++                         (int)cmdbuf->state.gfx.render.fb.needs_store,
++                         (int)cmdbuf->state.gfx.render.fb.needs_load,
++                         (unsigned)batch->vtc_jc.job_index,
++                         (unsigned)batch->frag_jc.job_index);
++         v9CloseLogged++;
++      }
++   }
++
+    if (batch->fb.desc.cpu &&
+        (cmdbuf->cur_batch->vtc_jc.first_tiler ||
+         cmdbuf->state.gfx.render.fb.needs_store)) {
+@@ -192,6 +248,24 @@ panvk_per_arch(cmd_close_batch)(struct panvk_cmd_buffer *cmdbuf)
+          };
+          tagged_fbd_ptr |= GENX(pan_emit_fb_desc)(&fbd_info, &fb_descs);
+ 
++         {
++            /* diag683/684: where the fragment job writes - writeback_buffer.base is words [8-9] in the v9
++               RENDER_TARGET layout (words [0-3] are the format/flags), and the clear colour is [12-15]. */
++            extern void native_mali_log(const char *fmt, ...);
++            static unsigned v9RtLogged;
++            if (v9RtLogged < 12) {
++               const volatile uint32_t *rt = (const volatile uint32_t *)fb_descs.rts;
++               native_mali_log("v9 rt fbd=%llx f=%08x %08x wb=%08x%08x %08x %08x clr=%08x %08x %08x %08x",
++                               (unsigned long long)fbd.gpu,
++                               rt[1], rt[2],
++                               rt[9], rt[8], rt[10], rt[11],
++                               rt[12], rt[13], rt[14], rt[15]);
++               v9RtLogged++;
++            }
++         }
++
++         /* fontatlas8: no FBD hex dump */
++
+          result = panvk_cmd_prepare_fragment_job(cmdbuf, tagged_fbd_ptr);
+          if (result != VK_SUCCESS)
+             break;
+@@ -225,9 +299,13 @@ panvk_per_arch(cmd_alloc_fb_desc)(struct panvk_cmd_buffer *cmdbuf)
+    fbd_size = ALIGN_POT(fbd_size, pan_alignment(RENDER_TARGET)) +
+               (fb->rt_count * pan_size(RENDER_TARGET));
+ 
++#if PAN_ARCH != 9
++   /* TODO(v9): fb.bo_count/bos tracking not implemented for arch 9,
++    * see cmd_close_batch stub above. */
+    batch->fb.bo_count = cmdbuf->state.gfx.render.fb.bo_count;
+    memcpy(batch->fb.bos, cmdbuf->state.gfx.render.fb.bos,
+           batch->fb.bo_count * sizeof(batch->fb.bos[0]));
++#endif /* PAN_ARCH != 9 */
+ 
+    batch->fb.desc =
+       panvk_cmd_alloc_dev_mem(cmdbuf, desc, fbd_size * batch->fb.layer_count,
+@@ -252,6 +330,21 @@ panvk_per_arch(cmd_alloc_tls_desc)(struct panvk_cmd_buffer *cmdbuf, bool gfx)
+    return VK_SUCCESS;
+ }
+ 
++/* v67b: vertex/tiler work overlaps the previous pass (PANVK_OVERLAP=0: off) */
++#include <stdlib.h>
++static __attribute__((unused)) bool
++panvk_overlap_enabled(void)
++{
++   static int on = -1;
++   if (on < 0) {
++      const char *e = getenv("PANVK_OVERLAP");
++      /* Submits are synchronous on XNU, so overlapping two tiler heap halves
++       * buys nothing and halves the usable heap. Opt in instead. */
++      on = (e && e[0] == '1');
++   }
++   return on;
++}
++
+ VkResult
+ panvk_per_arch(cmd_prepare_tiler_context)(struct panvk_cmd_buffer *cmdbuf,
+                                           uint32_t layer_idx)
+@@ -283,16 +376,34 @@ panvk_per_arch(cmd_prepare_tiler_context)(struct panvk_cmd_buffer *cmdbuf,
+       cfg.size = pan_kmod_bo_size(dev->tiler_heap->bo);
+       cfg.base = dev->tiler_heap->addr.dev;
+       cfg.bottom = dev->tiler_heap->addr.dev;
+-      cfg.top = cfg.base + cfg.size;
++      /* diag691 (upstream jm-v9 023): top only to the first 2 MiB chunk step - the tiler's GROW_ON_GPF
++       * contract is a window the firmware extends chunk by chunk, and a top of base+size (whole 4 MiB)
++       * made the firmware reserve chunks without ever binning anything into the heap. */
++      cfg.top = cfg.base + MIN2(cfg.size, (uint64_t)2 * 1024 * 1024);
++      if (panvk_overlap_enabled()) { /* v67b */
++         static unsigned next_half;
++         batch->heap_half = __atomic_fetch_add(&next_half, 1, __ATOMIC_RELAXED) & 1;
++         const uint64_t half = (uint64_t)cfg.size / 2;
++         cfg.size = half;
++         cfg.base += batch->heap_half * half;
++         cfg.bottom = cfg.base;
++         cfg.top = cfg.base + half;
++      }
+    }
+ 
+    pan_pack(&batch->tiler.ctx_templ, TILER_CONTEXT, cfg) {
++      /* diag695 tried a flat hierarchy (mask 0): the tiler then stopped even rewriting the heap
++         descriptor, so the computed mask stays. */
+       cfg.hierarchy_mask = panvk_select_tiler_hierarchy_mask(
+          phys_dev, &cmdbuf->state.gfx, pan_kmod_bo_size(dev->tiler_heap->bo));
+       cfg.fb_width = fb->width_px;
+       cfg.fb_height = fb->height_px;
+       cfg.heap = batch->tiler.heap_desc.gpu;
+       cfg.sample_pattern = pan_sample_pattern(fb->sample_count);
++#if PAN_ARCH >= 9
++      cfg.first_provoking_vertex =
++         cmdbuf->state.gfx.render.first_provoking_vertex != U_TRISTATE_NO;
++#endif
+    }
+ 
+    memcpy(batch->tiler.heap_desc.cpu, &batch->tiler.heap_templ,
+diff --git a/src/panfrost/vulkan/jm/panvk_vX_cmd_dispatch.c b/src/panfrost/vulkan/jm/panvk_vX_cmd_dispatch.c
+index e2f2402..2647b7a 100644
+--- a/src/panfrost/vulkan/jm/panvk_vX_cmd_dispatch.c
++++ b/src/panfrost/vulkan/jm/panvk_vX_cmd_dispatch.c
+@@ -45,7 +45,7 @@ panvk_per_arch(cmd_dispatch_prepare_tls)(
+    panvk_per_arch(cmd_alloc_tls_desc)(cmdbuf, false);
+ 
+    batch->tlsinfo.tls.size = MAX2(cs->info.tls_size, batch->tlsinfo.tls.size);
+-   batch->tlsinfo.wls.size = cs->info.wls_size;
++   batch->tlsinfo.wls.size = MAX2(cs->info.wls_size, batch->tlsinfo.wls.size);
+ 
+    if (batch->tlsinfo.wls.size) {
+       unsigned core_id_range;
+@@ -60,6 +60,47 @@ panvk_per_arch(cmd_dispatch_prepare_tls)(
+    return batch->tls.gpu;
+ }
+ 
++#if PAN_ARCH == 9
++/* v9 uses the same resource-table/driver_set descriptor design as CSF
++ * archs (>= 9), but still submits through JM. This mirrors
++ * csf/panvk_vX_cmd_dispatch.c's prepare_driver_set(), which has no CSF
++ * dependency of its own. */
++static VkResult
++prepare_driver_set(struct panvk_cmd_buffer *cmdbuf)
++{
++   if (!compute_state_dirty(cmdbuf, CS) &&
++       !compute_state_dirty(cmdbuf, DESC_STATE))
++      return VK_SUCCESS;
++
++   const struct panvk_shader_desc_info *cs_desc_info =
++      &cmdbuf->state.compute.shader->desc_info;
++   const struct panvk_descriptor_state *desc_state =
++      &cmdbuf->state.compute.desc_state;
++   struct panvk_shader_desc_state *cs_desc_state =
++      &cmdbuf->state.compute.cs.desc;
++   uint32_t desc_count = cs_desc_info->dyn_bufs.count + 1;
++   struct pan_ptr driver_set = panvk_cmd_alloc_dev_mem(
++      cmdbuf, desc, desc_count * PANVK_DESCRIPTOR_SIZE, PANVK_DESCRIPTOR_SIZE);
++   struct panvk_opaque_desc *descs = driver_set.cpu;
++
++   if (!driver_set.gpu)
++      return VK_ERROR_OUT_OF_DEVICE_MEMORY;
++
++   /* Dummy sampler always comes first. */
++   pan_cast_and_pack(&descs[0], SAMPLER, cfg) {
++      cfg.clamp_integer_array_indices = false;
++   }
++
++   panvk_per_arch(cmd_fill_dyn_bufs)(desc_state, cs_desc_info,
++                                     (struct mali_buffer_packed *)(&descs[1]));
++
++   cs_desc_state->driver_set.dev_addr = driver_set.gpu;
++   cs_desc_state->driver_set.size = desc_count * PANVK_DESCRIPTOR_SIZE;
++   compute_state_set_dirty(cmdbuf, DESC_STATE);
++   return VK_SUCCESS;
++}
++#endif
++
+ static void
+ cmd_dispatch(struct panvk_cmd_buffer *cmdbuf, struct panvk_dispatch_info *info)
+ {
+@@ -68,7 +109,11 @@ cmd_dispatch(struct panvk_cmd_buffer *cmdbuf, struct panvk_dispatch_info *info)
+    VkResult result;
+ 
+    /* If there's no compute shader, we can skip the dispatch. */
++#if PAN_ARCH < 9
+    if (!panvk_priv_mem_check_alloc(cs->rsd))
++#else
++   if (!panvk_priv_mem_check_alloc(cs->spd))
++#endif
+       return;
+ 
+    panvk_per_arch(cmd_close_batch)(cmdbuf);
+@@ -97,6 +142,20 @@ cmd_dispatch(struct panvk_cmd_buffer *cmdbuf, struct panvk_dispatch_info *info)
+ 
+    struct pan_ptr copy_desc_job = {0};
+ 
++#if PAN_ARCH == 9
++   /* v9 uses the resource-table descriptor design: driver_set (dummy
++    * sampler + dynamic buffers) is prepared in one step, then the
++    * resource table itself is built referencing it. There is no separate
++    * copy-desc job on this path. */
++   result = prepare_driver_set(cmdbuf);
++   if (result != VK_SUCCESS)
++      return;
++
++   result = panvk_per_arch(cmd_prepare_shader_res_table)(
++      cmdbuf, desc_state, cs_desc_info, cs_desc_state, 1);
++   if (result != VK_SUCCESS)
++      return;
++#else
+    if (compute_state_dirty(cmdbuf, CS) ||
+        compute_state_dirty(cmdbuf, DESC_STATE)) {
+       result = panvk_per_arch(cmd_prepare_shader_desc_tables)(
+@@ -118,6 +177,7 @@ cmd_dispatch(struct panvk_cmd_buffer *cmdbuf, struct panvk_dispatch_info *info)
+       if (copy_desc_job.cpu)
+          util_dynarray_append(&batch->jobs, copy_desc_job.cpu);
+    }
++#endif
+ 
+    panvk_per_arch(cmd_prepare_dispatch_sysvals)(cmdbuf, info);
+ 
+@@ -134,13 +194,38 @@ cmd_dispatch(struct panvk_cmd_buffer *cmdbuf, struct panvk_dispatch_info *info)
+ 
+    util_dynarray_append(&batch->jobs, job.cpu);
+ 
++#if PAN_ARCH != 9
++   /* v9 has no separate INVOCATION section; workgroup dims are written
++    * directly into the PAYLOAD section below instead. */
+    if (!indirect) {
+       pan_pack_work_groups_compute(
+          pan_section_ptr(job.cpu, COMPUTE_JOB, INVOCATION), wg_count.x,
+          wg_count.y, wg_count.z, cs->cs.local_size.x,
+          cs->cs.local_size.y, cs->cs.local_size.z, false, false);
+    }
+-
++#endif
++
++#if PAN_ARCH == 9
++   /* v9: no separate PARAMETERS/DRAW sections; COMPUTE_JOB has a single
++    * PAYLOAD combining workgroup dims and the shader environment. There is
++    * no job_task_split field on this arch. */
++   pan_section_pack(job.cpu, COMPUTE_JOB, PAYLOAD, cfg) {
++      cfg.workgroup_size_x = cs->cs.local_size.x;
++      cfg.workgroup_size_y = cs->cs.local_size.y;
++      cfg.workgroup_size_z = cs->cs.local_size.z;
++      cfg.workgroup_count_x = wg_count.x;
++      cfg.workgroup_count_y = wg_count.y;
++      cfg.workgroup_count_z = wg_count.z;
++      /* Same as panfrost (Valhall JM). */
++      cfg.task_increment = 1;
++      cfg.task_axis = MALI_TASK_AXIS_Z;
++      cfg.compute.resources = cs_desc_state->res_table;
++      cfg.compute.shader = panvk_priv_mem_dev_addr(cs->spd);
++      cfg.compute.thread_storage = tsd;
++      cfg.compute.fau = cmdbuf->state.compute.push_uniforms;
++      cfg.compute.fau_count = cs->fau.total_count;
++   }
++#else
+    pan_section_pack(job.cpu, COMPUTE_JOB, PARAMETERS, cfg) {
+       cfg.job_task_split = util_logbase2_ceil(cs->cs.local_size.x + 1) +
+                            util_logbase2_ceil(cs->cs.local_size.y + 1) +
+@@ -158,6 +243,7 @@ cmd_dispatch(struct panvk_cmd_buffer *cmdbuf, struct panvk_dispatch_info *info)
+       cfg.textures = cs_desc_state->tables[PANVK_BIFROST_DESC_TABLE_TEXTURE];
+       cfg.samplers = cs_desc_state->tables[PANVK_BIFROST_DESC_TABLE_SAMPLER];
+    }
++#endif
+ 
+    unsigned indirect_dep = 0;
+    if (indirect) {
+@@ -225,6 +311,16 @@ panvk_per_arch(CmdDispatchBase)(VkCommandBuffer commandBuffer,
+ {
+    VK_FROM_HANDLE(panvk_cmd_buffer, cmdbuf, commandBuffer);
+ 
++   {
++      extern void native_mali_log(const char *fmt, ...);
++      static unsigned v9DispTotal;
++      if (v9DispTotal < 8 || (v9DispTotal % 64) == 0) {
++         native_mali_log("v9 dispatch total=%u count=%ux%ux%u", v9DispTotal,
++                         groupCountX, groupCountY, groupCountZ);
++      }
++      v9DispTotal++;
++   }
++
+    if (groupCountX == 0 || groupCountY == 0 || groupCountZ == 0)
+       return;
+ 
+@@ -242,6 +338,14 @@ panvk_per_arch(CmdDispatchIndirect)(VkCommandBuffer commandBuffer,
+    VK_FROM_HANDLE(panvk_cmd_buffer, cmdbuf, commandBuffer);
+    VK_FROM_HANDLE(panvk_buffer, buffer, _buffer);
+    uint64_t buffer_gpu = panvk_buffer_gpu_ptr(buffer, offset);
++   {
++      extern void native_mali_log(const char *fmt, ...);
++      static unsigned v9DispIndTotal;
++      if (v9DispIndTotal < 8 || (v9DispIndTotal % 64) == 0) {
++         native_mali_log("v9 dispatch indirect total=%u", v9DispIndTotal);
++      }
++      v9DispIndTotal++;
++   }
+    struct panvk_dispatch_info info = {
+       .indirect.buffer_dev_addr = buffer_gpu,
+    };
+diff --git a/src/panfrost/vulkan/jm/panvk_vX_cmd_draw.c b/src/panfrost/vulkan/jm/panvk_vX_cmd_draw.c
+index ee05fda..54a8d14 100644
+--- a/src/panfrost/vulkan/jm/panvk_vX_cmd_draw.c
++++ b/src/panfrost/vulkan/jm/panvk_vX_cmd_draw.c
+@@ -1,3 +1,5 @@
++#include <stdlib.h>
++#include <stdio.h>
+ /*
+  * Copyright © 2024 Collabora Ltd.
+  *
+@@ -11,6 +13,7 @@
+  * SPDX-License-Identifier: MIT
+  */
+ 
++#include "../../lib/pan_trace_gate.h"
+ #include "genxml/gen_macros.h"
+ 
+ #include "panvk_buffer.h"
+@@ -38,10 +41,38 @@
+ #include "pan_props.h"
+ #include "pan_shader.h"
+ 
++#include "util/memstream.h"
++
++/* diag697: the DRAW section of the last MALLOC_VERTEX job, for the submit-side
++   vertex_array write-back probe. Weak so the v6/v7/v9 arch objects link into one
++   binary without duplicate symbols. */
++struct mali_draw_packed *g_v9LastDraw __attribute__((weak));
++
+ #include "vk_format.h"
+ #include "vk_meta.h"
+ #include "vk_pipeline_layout.h"
+ 
++/* PANVK_NO_SMC=1 disables shader_modifies_coverage (debug A/B) */
++#include <stdio.h>
++#include <stdlib.h>
++static __attribute__((unused)) bool
++v61a_no_smc(void)
++{
++   static int v = -1;
++   if (v < 0) {
++      const char *e = getenv("PANVK_NO_SMC");
++      v = (e && atoi(e)) ? 1 : 0;
++      (void)0;
++   }
++   return v;
++}
++
++#if PAN_ARCH != 9
++/* TODO(v9): draw-call path (RSD, attribute buffers, indirect varying
++ * bufs) not yet implemented for arch 9 -- needs a from-scratch MVS/SPD
++ * rewrite, see pan_jm.c PAN_ARCH==9 sections for reference pattern. */
++
++
+ struct panvk_draw_data {
+    struct panvk_draw_info info;
+    unsigned vertex_range;
+@@ -1902,6 +1933,935 @@ panvk_per_arch(CmdDrawIndexedIndirect)(VkCommandBuffer commandBuffer,
+ 
+    panvk_cmd_draw_indirect(cmdbuf, &draw);
+ }
++#else /* PAN_ARCH == 9 */
++
++static enum mali_draw_mode
++v9_translate_prim(enum mesa_prim prim)
++{
++   switch (prim) {
++   case MESA_PRIM_POINTS:                   return MALI_DRAW_MODE_POINTS;
++   case MESA_PRIM_LINES:                    return MALI_DRAW_MODE_LINES;
++   case MESA_PRIM_LINE_STRIP:               return MALI_DRAW_MODE_LINE_STRIP;
++   case MESA_PRIM_TRIANGLES:                return MALI_DRAW_MODE_TRIANGLES;
++   case MESA_PRIM_TRIANGLE_STRIP:           return MALI_DRAW_MODE_TRIANGLE_STRIP;
++   case MESA_PRIM_TRIANGLE_FAN:             return MALI_DRAW_MODE_TRIANGLE_FAN;
++   case MESA_PRIM_LINES_ADJACENCY:          return MALI_DRAW_MODE_LINES_ADJACENCY;
++   case MESA_PRIM_LINE_STRIP_ADJACENCY:     return MALI_DRAW_MODE_LINE_STRIP_ADJACENCY;
++   case MESA_PRIM_TRIANGLES_ADJACENCY:      return MALI_DRAW_MODE_TRIANGLES_ADJACENCY;
++   case MESA_PRIM_TRIANGLE_STRIP_ADJACENCY: return MALI_DRAW_MODE_TRIANGLE_STRIP_ADJACENCY;
++   default:
++      UNREACHABLE("Invalid primitive type");
++   }
++}
++
++static enum mali_func
++v9_translate_compare_func(VkCompareOp comp)
++{
++   return (enum mali_func)comp;
++}
++
++static enum mali_stencil_op
++v9_translate_stencil_op(VkStencilOp in)
++{
++   switch (in) {
++   case VK_STENCIL_OP_KEEP:                return MALI_STENCIL_OP_KEEP;
++   case VK_STENCIL_OP_ZERO:                return MALI_STENCIL_OP_ZERO;
++   case VK_STENCIL_OP_REPLACE:             return MALI_STENCIL_OP_REPLACE;
++   case VK_STENCIL_OP_INCREMENT_AND_CLAMP: return MALI_STENCIL_OP_INCR_SAT;
++   case VK_STENCIL_OP_DECREMENT_AND_CLAMP: return MALI_STENCIL_OP_DECR_SAT;
++   case VK_STENCIL_OP_INCREMENT_AND_WRAP:  return MALI_STENCIL_OP_INCR_WRAP;
++   case VK_STENCIL_OP_DECREMENT_AND_WRAP:  return MALI_STENCIL_OP_DECR_WRAP;
++   case VK_STENCIL_OP_INVERT:              return MALI_STENCIL_OP_INVERT;
++   default:
++      UNREACHABLE("Invalid stencil op");
++   }
++}
++
++static void
++v9_emit_vs_attrib(struct panvk_cmd_buffer *cmdbuf, uint32_t attrib_idx,
++                  uint32_t vb_desc_offset, struct mali_attribute_packed *desc,
++                  uint32_t base_instance)
++{
++   const struct vk_dynamic_graphics_state *dyns =
++      &cmdbuf->vk.dynamic_graphics_state;
++   const struct vk_vertex_input_state *vi = dyns->vi;
++   const struct vk_vertex_attribute_state *attrib_info = &vi->attributes[attrib_idx];
++   const struct vk_vertex_binding_state *buf_info = &vi->bindings[attrib_info->binding];
++   const uint32_t stride = dyns->vi_binding_strides[attrib_info->binding];
++   bool per_instance = buf_info->input_rate == VK_VERTEX_INPUT_RATE_INSTANCE;
++   enum pipe_format f = vk_format_to_pipe_format(attrib_info->format);
++
++   pan_pack(desc, ATTRIBUTE, cfg) {
++      /* Valhall doesn't add firstInstance when fetching per-instance
++       * attributes, so fold it into the attribute offset. */
++      cfg.offset = attrib_info->offset +
++                   ((per_instance && buf_info->divisor)
++                       ? (base_instance / buf_info->divisor) * stride : 0);
++      cfg.format = GENX(pan_format_from_pipe_format)(f)->hw;
++      cfg.table = 0;
++      cfg.buffer_index = vb_desc_offset + attrib_info->binding;
++      cfg.stride = stride;
++      if (!per_instance) {
++         cfg.attribute_type = MALI_ATTRIBUTE_TYPE_1D;
++         cfg.frequency = MALI_ATTRIBUTE_FREQUENCY_VERTEX;
++         cfg.offset_enable = true;
++      } else if (buf_info->divisor <= 1) {
++         cfg.attribute_type = MALI_ATTRIBUTE_TYPE_1D;
++         cfg.frequency = MALI_ATTRIBUTE_FREQUENCY_INSTANCE;
++         if (buf_info->divisor == 0)
++            cfg.stride = 0;
++      } else if (util_is_power_of_two_or_zero(buf_info->divisor)) {
++         cfg.attribute_type = MALI_ATTRIBUTE_TYPE_1D_POT_DIVISOR;
++         cfg.frequency = MALI_ATTRIBUTE_FREQUENCY_INSTANCE;
++         cfg.divisor_r = __builtin_ctz(buf_info->divisor);
++      } else {
++         cfg.attribute_type = MALI_ATTRIBUTE_TYPE_1D_NPOT_DIVISOR;
++         cfg.frequency = MALI_ATTRIBUTE_FREQUENCY_INSTANCE;
++         cfg.divisor_d = pan_compute_npot_divisor(buf_info->divisor,
++                                                  &cfg.divisor_r, &cfg.divisor_e);
++      }
++   }
++}
++
++static VkResult
++v9_prepare_vs_driver_set_ex(struct panvk_cmd_buffer *cmdbuf,
++                            const struct panvk_shader *vs_shader,
++                            struct panvk_shader_desc_state *st,
++                            uint32_t base_instance)
++{
++   const struct panvk_shader_desc_info *vs_desc_info = &vs_shader->desc_info;
++   const struct vk_vertex_input_state *vi =
++      cmdbuf->vk.dynamic_graphics_state.vi;
++   const struct panvk_descriptor_state *desc_state = &cmdbuf->state.gfx.desc_state;
++
++   uint32_t vb_count = 0;
++   u_foreach_bit(i, vi->attributes_valid)
++      vb_count = MAX2(vi->attributes[i].binding + 1, vb_count);
++
++   uint32_t vb_offset = vs_desc_info->dyn_bufs.count + MAX_VS_ATTRIBS + 1;
++   uint32_t desc_count = vb_offset + vb_count;
++   struct pan_ptr driver_set = panvk_cmd_alloc_dev_mem(
++      cmdbuf, desc, desc_count * PANVK_DESCRIPTOR_SIZE, PANVK_DESCRIPTOR_SIZE);
++   if (!driver_set.gpu)
++      return VK_ERROR_OUT_OF_DEVICE_MEMORY;
++
++   struct panvk_opaque_desc *descs = driver_set.cpu;
++   for (uint32_t i = 0; i < MAX_VS_ATTRIBS; i++) {
++      if (vi->attributes_valid & BITFIELD_BIT(i))
++         v9_emit_vs_attrib(cmdbuf, i, vb_offset, (void *)&descs[i], base_instance);
++      else
++         pan_cast_and_pack(&descs[i], NULL_DESCRIPTOR, cfg);
++   }
++
++   pan_cast_and_pack(&descs[MAX_VS_ATTRIBS], SAMPLER, cfg) {
++      cfg.clamp_integer_array_indices = false;
++   }
++   panvk_per_arch(cmd_fill_dyn_bufs)(desc_state, vs_desc_info,
++      (struct mali_buffer_packed *)(&descs[MAX_VS_ATTRIBS + 1]));
++
++   {
++      /* diag684: the dynamic buffers the compiled VS reads its vertices through (vertex pulling).
++         A zero address or a tiny size here starves the position stage, and the tiler bins nothing. */
++      extern void native_mali_log(const char *fmt, ...);
++      static unsigned v9DynLogged;
++      if (v9DynLogged < 8) {
++         for (unsigned i = 0; i < vs_desc_info->dyn_bufs.count && i < 8; i++) {
++            const volatile uint32_t *b =
++               (const volatile uint32_t *)&descs[MAX_VS_ATTRIBS + 1 + i];
++            native_mali_log("v9 dyn %u: %08x %08x %08x %08x", i,
++                            b[0], b[1], b[2], b[3]);
++         }
++         native_mali_log("v9 dyn n=%u", (unsigned)vs_desc_info->dyn_bufs.count);
++         v9DynLogged++;
++      }
++   }
++
++   for (uint32_t i = 0; i < vb_count; i++) {
++      const struct panvk_attrib_buf *vb = &cmdbuf->state.gfx.vb.bufs[i];
++      if ((vi->bindings_valid & BITFIELD_BIT(i)) && vb->size) {
++         pan_cast_and_pack(&descs[vb_offset + i], BUFFER, cfg) {
++            cfg.address = vb->address;
++            cfg.size = vb->size;
++         }
++      } else {
++         pan_cast_and_pack(&descs[vb_offset + i], NULL_DESCRIPTOR, cfg);
++      }
++   }
++
++   {
++      /* diag678: are the vertex buffers actually bound? A null/zero buffer here is the VS reading garbage
++         positions, which bins nothing and leaves the fragment job only the clear. */
++      extern void native_mali_log(const char *fmt, ...);
++      static unsigned v9VbLogged;
++      if (v9VbLogged < 8) {
++         const struct panvk_attrib_buf *b0 = vb_count > 0 ? &cmdbuf->state.gfx.vb.bufs[0] : NULL;
++         const struct panvk_attrib_buf *b1 = vb_count > 1 ? &cmdbuf->state.gfx.vb.bufs[1] : NULL;
++         native_mali_log("v9 vb n=%u av=%x bv=%x b0=%llx/%llu b1=%llx/%llu",
++                         vb_count, (unsigned)vi->attributes_valid, (unsigned)vi->bindings_valid,
++                         (unsigned long long)(b0 ? b0->address : 0), (unsigned long long)(b0 ? b0->size : 0),
++                         (unsigned long long)(b1 ? b1->address : 0), (unsigned long long)(b1 ? b1->size : 0));
++         /* diag679: the pipeline's vertex input itself - the stride and the first attribute's shape.
++            The Metal descriptor is Float4@0/Float2@16/Float2@24/Half4@32 at stride 48. */
++         native_mali_log("v9 vi stride0=%u rate0=%u a0_fmt=%u a0_off=%u a0_bind=%u a1_fmt=%u a1_off=%u",
++                         (unsigned)vi->bindings[0].stride,
++                         (unsigned)vi->bindings[0].input_rate ? 1 : 0,
++                         (unsigned)vi->attributes[0].format,
++                         (unsigned)vi->attributes[0].offset,
++                         (unsigned)vi->attributes[0].binding,
++                         (unsigned)vi->attributes[1].format,
++                         (unsigned)vi->attributes[1].offset);
++         /* diag686: the vertex data itself - the UINT4 buffer the compiled VS pulls its vertices from.
++            Sixteen zero bytes per vertex means the position stage has nothing to place. */
++         if (b0 && b0->size) {
++            const struct panvk_device *dev = to_panvk_device(cmdbuf->vk.base.device);
++            extern int native_mali_read_gpu_va(int fd, uint64_t va, void *out, uint64_t n);
++            uint32_t vv[8] = {0};
++            if (native_mali_read_gpu_va(dev->drm_fd, b0->address, vv, sizeof(vv)) == 0)
++               native_mali_log("v9 b0v %08x %08x %08x %08x %08x %08x %08x %08x",
++                               vv[0], vv[1], vv[2], vv[3], vv[4], vv[5], vv[6], vv[7]);
++            else
++               native_mali_log("v9 b0v fail va=%llx", (unsigned long long)b0->address);
++         }
++         v9VbLogged++;
++      }
++   }
++
++   st->driver_set.dev_addr = driver_set.gpu;
++   st->driver_set.size = desc_count * PANVK_DESCRIPTOR_SIZE;
++   return VK_SUCCESS;
++}
++
++static VkResult
++v9_prepare_vs_driver_set(struct panvk_cmd_buffer *cmdbuf, uint32_t base_instance)
++{
++   return v9_prepare_vs_driver_set_ex(cmdbuf, cmdbuf->state.gfx.vs.shader,
++                                      &cmdbuf->state.gfx.vs.desc, base_instance);
++}
++
++static VkResult
++v9_prepare_fs_driver_set(struct panvk_cmd_buffer *cmdbuf)
++{
++   if (!cmdbuf->state.gfx.fs.shader)
++      return VK_SUCCESS;
++
++   const struct panvk_shader_desc_info *info = &cmdbuf->state.gfx.fs.shader->desc_info;
++   struct panvk_shader_desc_state *st = &cmdbuf->state.gfx.fs.desc;
++   uint32_t desc_count = info->dyn_bufs.count + 1;
++   struct pan_ptr driver_set = panvk_cmd_alloc_dev_mem(
++      cmdbuf, desc, desc_count * PANVK_DESCRIPTOR_SIZE, PANVK_DESCRIPTOR_SIZE);
++   if (desc_count && !driver_set.gpu)
++      return VK_ERROR_OUT_OF_DEVICE_MEMORY;
++
++   struct panvk_opaque_desc *descs = driver_set.cpu;
++   pan_cast_and_pack(&descs[0], SAMPLER, cfg) {
++      cfg.clamp_integer_array_indices = false;
++   }
++   panvk_per_arch(cmd_fill_dyn_bufs)(&cmdbuf->state.gfx.desc_state, info,
++      (struct mali_buffer_packed *)(&descs[1]));
++   st->driver_set.dev_addr = driver_set.gpu;
++   st->driver_set.size = desc_count * PANVK_DESCRIPTOR_SIZE;
++   return VK_SUCCESS;
++}
++
++static VkResult
++v9_prepare_blend_zsd(struct panvk_cmd_buffer *cmdbuf,
++                     const struct panvk_shader_variant *fs,
++                     uint64_t *blend_gpu, uint64_t *zsd_gpu)
++{
++   uint32_t bd_count = cmdbuf->state.gfx.render.fb.layout.rt_count;
++   struct pan_ptr bptr = panvk_cmd_alloc_desc_array(cmdbuf, bd_count, BLEND);
++   if (bd_count && !bptr.gpu)
++      return VK_ERROR_OUT_OF_DEVICE_MEMORY;
++   if (fs) {
++      VkResult r = panvk_per_arch(blend_emit_descs)(cmdbuf, bptr.cpu);
++      if (r != VK_SUCCESS)
++         return r;
++   } else {
++      struct mali_blend_packed *bds = bptr.cpu;
++      for (unsigned i = 0; i < bd_count; i++) {
++         pan_pack(&bds[i], BLEND, cfg) {
++            cfg.enable = false;
++            cfg.internal.mode = MALI_BLEND_MODE_OFF;
++         }
++      }
++   }
++   *blend_gpu = bptr.gpu;
++
++   const struct vk_dynamic_graphics_state *dyns = &cmdbuf->vk.dynamic_graphics_state;
++   const struct vk_depth_stencil_state *ds = &dyns->ds;
++   const struct vk_rasterization_state *rs = &dyns->rs;
++   bool test_z = (cmdbuf->state.gfx.render.bound_attachments &
++                  MESA_VK_RP_ATTACHMENT_DEPTH_BIT) && ds->depth.test_enable;
++   bool test_s = (cmdbuf->state.gfx.render.bound_attachments &
++                  MESA_VK_RP_ATTACHMENT_STENCIL_BIT) && ds->stencil.test_enable;
++
++   struct pan_ptr zsd = panvk_cmd_alloc_desc(cmdbuf, DEPTH_STENCIL);
++   if (!zsd.gpu)
++      return VK_ERROR_OUT_OF_DEVICE_MEMORY;
++   pan_cast_and_pack(zsd.cpu, DEPTH_STENCIL, cfg) {
++      cfg.stencil_test_enable = test_s;
++      if (test_s) {
++         cfg.front_compare_function = v9_translate_compare_func(ds->stencil.front.op.compare);
++         cfg.front_stencil_fail = v9_translate_stencil_op(ds->stencil.front.op.fail);
++         cfg.front_depth_fail = v9_translate_stencil_op(ds->stencil.front.op.depth_fail);
++         cfg.front_depth_pass = v9_translate_stencil_op(ds->stencil.front.op.pass);
++         cfg.back_compare_function = v9_translate_compare_func(ds->stencil.back.op.compare);
++         cfg.back_stencil_fail = v9_translate_stencil_op(ds->stencil.back.op.fail);
++         cfg.back_depth_fail = v9_translate_stencil_op(ds->stencil.back.op.depth_fail);
++         cfg.back_depth_pass = v9_translate_stencil_op(ds->stencil.back.op.pass);
++      }
++      cfg.stencil_from_shader = fs ? fs->info.fs.writes_stencil : 0;
++      cfg.front_write_mask = ds->stencil.front.write_mask;
++      cfg.back_write_mask = ds->stencil.back.write_mask;
++      cfg.front_value_mask = ds->stencil.front.compare_mask;
++      cfg.back_value_mask = ds->stencil.back.compare_mask;
++      cfg.front_reference_value = ds->stencil.front.reference;
++      cfg.back_reference_value = ds->stencil.back.reference;
++      cfg.depth_cull_enable = vk_rasterization_state_depth_clip_enable(rs);
++      if (rs->depth_clamp_enable)
++         cfg.depth_clamp_mode = MALI_DEPTH_CLAMP_MODE_BOUNDS;
++      if (fs)
++         cfg.depth_source = pan_depth_source(&fs->info);
++      cfg.depth_write_enable = test_z && ds->depth.write_enable;
++      cfg.depth_bias_enable = rs->depth_bias.enable;
++      cfg.depth_function = test_z ? v9_translate_compare_func(ds->depth.compare_op)
++                                  : MALI_FUNC_ALWAYS;
++      cfg.depth_units = rs->depth_bias.constant_factor;
++      cfg.depth_factor = rs->depth_bias.slope_factor;
++      cfg.depth_bias_clamp = rs->depth_bias.clamp;
++   }
++   *zsd_gpu = zsd.gpu;
++   return VK_SUCCESS;
++}
++
++static void
++v9_emit_scissor(struct panvk_cmd_buffer *cmdbuf, struct mali_scissor_packed *out)
++{
++   const VkViewport *vp = &cmdbuf->vk.dynamic_graphics_state.vp.viewports[0];
++   const VkRect2D *sc = &cmdbuf->vk.dynamic_graphics_state.vp.scissors[0];
++   int minx = MAX2(sc->offset.x, (int)vp->x);
++   int maxx = MIN2(sc->offset.x + (int)sc->extent.width, (int)(vp->x + vp->width));
++   int miny = MAX2(sc->offset.y, (int)MIN2(vp->y, vp->y + vp->height));
++   int maxy = MIN2(sc->offset.y + (int)sc->extent.height,
++                   (int)MAX2(vp->y, vp->y + vp->height));
++   maxx = maxx > minx ? maxx - 1 : maxx;
++   maxy = maxy > miny ? maxy - 1 : maxy;
++   {
++      /* diag687: a zero-area scissor (e.g. a viewport that does not overlap it) would cull every
++         triangle before binning, exactly like face culling but visible only here. */
++      extern void native_mali_log(const char *fmt, ...);
++      static unsigned v9ScLogged;
++      if (v9ScLogged < 8) {
++         native_mali_log("v9 scissor %d,%d %d,%d vp=%f,%f %fx%f",
++                         minx, miny, maxx, maxy,
++                         (double)vp->x, (double)vp->y,
++                         (double)vp->width, (double)vp->height);
++         v9ScLogged++;
++      }
++   }
++   pan_pack(out, SCISSOR, cfg) {
++      cfg.scissor_minimum_x = CLAMP(minx, 0, UINT16_MAX);
++      cfg.scissor_minimum_y = CLAMP(miny, 0, UINT16_MAX);
++      cfg.scissor_maximum_x = CLAMP(maxx, 0, UINT16_MAX);
++      cfg.scissor_maximum_y = CLAMP(maxy, 0, UINT16_MAX);
++   }
++}
++
++/* PANVK_SKIP_FS workaround (default off): some fragment shaders that spill
++ * registers run past the kernel job timeout (Far Cry 3). 1 = skip draws
++ * whose fragment shader spills (tls > 0), 2 = also skip shaders using 64
++ * registers. Skipped draws are culled, so those objects are missing. */
++static bool
++panvk_skip_fs(unsigned regs, unsigned tls)
++{
++   static int mode = -1;
++
++   if (mode < 0) {
++      const char *e = getenv("PANVK_SKIP_FS");
++      mode = e ? atoi(e) : 0;
++      if (mode)
++         fprintf(stderr, "panvk: PANVK_SKIP_FS=%d\n", mode);
++   }
++   return (mode == 1 && tls > 0) || (mode == 2 && (tls > 0 || regs > 32));
++}
++
++static VkResult
++v9_emit_malloc_vertex_job(struct panvk_cmd_buffer *cmdbuf,
++                          const struct panvk_draw_info *info,
++                          const struct panvk_shader_variant *vs,
++                          const struct panvk_shader_variant *fs,
++                          uint64_t blend_gpu, uint64_t zsd_gpu)
++{
++   struct panvk_batch *batch = cmdbuf->cur_batch;
++   struct pan_ptr job = panvk_cmd_alloc_desc(cmdbuf, MALLOC_VERTEX_JOB);
++   /* Shaders that spill or use scratch (e.g. DXVK indexable temps) need
++    * thread-local storage; the v9 path never sized it. */
++   batch->tlsinfo.tls.size = MAX3(vs->info.tls_size,
++                                  fs ? fs->info.tls_size : 0,
++                                  batch->tlsinfo.tls.size);
++   if (!job.gpu)
++      return VK_ERROR_OUT_OF_DEVICE_MEMORY;
++   util_dynarray_append(&batch->jobs, job.cpu);
++   g_v9LastDraw = pan_section_ptr(job.cpu, MALLOC_VERTEX_JOB, DRAW);
++
++   const struct vk_dynamic_graphics_state *dyns = &cmdbuf->vk.dynamic_graphics_state;
++   const struct vk_rasterization_state *rs = &dyns->rs;
++   enum mesa_prim reduced = u_reduced_prim(info->prim);
++   bool polygon = reduced == MESA_PRIM_TRIANGLES;
++   float z_min, z_max;
++   panvk_depth_range(&cmdbuf->state.gfx, &dyns->vp, &z_min, &z_max);
++
++   const bool secondary_shader = vs->info.vs.secondary_enable && fs != NULL;
++   /* Use the real varying count from the linked vs/fs pair instead of a
++    * vkcube-only hardcoded guess. Position is IDVS-side and not counted here,
++    * so vs varying count (fs consumes a subset/same set) drives the stride. */
++   const unsigned vary_slots = MAX2(vs->info.varyings.formats.count, 1);
++   /* The compiler places varyings by layout offset, not densely by count:
++    * use the layout's real byte size (as CSF does) so a vertex's varyings
++    * never spill into the next vertex packet. Never smaller than before. */
++   const unsigned vary_bytes =
++      MAX2(vary_slots * 16, ALIGN_POT(vs->info.varyings.formats.generic_size_B, 16));
++   const unsigned vary_stride = secondary_shader ? vary_bytes : 0;
++   {
++      /* diag677: the vertex stage's own numbers. A zero/odd no_psiz_offset or a varying layout the strides
++         below do not match is how "the tiler receives nothing" happens with every job field otherwise sane. */
++      extern void native_mali_log(const char *fmt, ...);
++      static unsigned v9VsLogged;
++      if (v9VsLogged < 8) {
++         native_mali_log("v9 vs nopsiz=%u sec=%d wreg=%u sreg=%u gsize=%u slots=%u secvary=%u pos=%llx var=%llx",
++                         (unsigned)vs->info.vs.no_psiz_offset,
++                         (int)vs->info.vs.secondary_enable,
++                         (unsigned)vs->info.work_reg_count,
++                         (unsigned)vs->info.vs.secondary_work_reg_count,
++                         (unsigned)vs->info.varyings.formats.generic_size_B,
++                         (unsigned)vs->info.varyings.formats.count,
++                         (unsigned)vary_stride,
++                         (unsigned long long)panvk_priv_mem_dev_addr(vs->spds.pos_triangles),
++                         (unsigned long long)panvk_priv_mem_dev_addr(vs->spds.var));
++         v9VsLogged++;
++      }
++   }
++   PANVK_TRACE_PRINTF(
++           "[V9-VARY] secondary=%d slots=%u packet=%u attr=%u var_spd=%d\n",
++           (int)secondary_shader, vary_slots,
++           secondary_shader ? vary_stride + 16 : 16, vary_stride,
++           (int)panvk_priv_mem_check_alloc(vs->spds.var));
++
++   pan_section_pack(job.cpu, MALLOC_VERTEX_JOB, PRIMITIVE, cfg) {
++      cfg.draw_mode = v9_translate_prim(info->prim);
++      cfg.allow_rotating_primitives = polygon;
++      cfg.primitive_restart = false;
++      cfg.low_depth_cull = cfg.high_depth_cull =
++         vk_rasterization_state_depth_clip_enable(rs);
++      cfg.index_count = info->vertex.count;
++      cfg.base_vertex_offset = info->vertex.base;
++      if (info->index.index_size == 4)
++         cfg.index_type = MALI_INDEX_TYPE_UINT32;
++      else if (info->index.index_size == 2)
++         cfg.index_type = MALI_INDEX_TYPE_UINT16;
++      else if (info->index.index_size == 1)
++         cfg.index_type = MALI_INDEX_TYPE_UINT8;
++      else
++         cfg.index_type = MALI_INDEX_TYPE_NONE;
++      cfg.primitive_restart = info->index.restart_enable;
++      cfg.secondary_shader = secondary_shader;
++   }
++   pan_section_pack(job.cpu, MALLOC_VERTEX_JOB, INSTANCE_COUNT, cfg) {
++      cfg.count = info->instance.count;
++   }
++   pan_section_pack(job.cpu, MALLOC_VERTEX_JOB, ALLOCATION, cfg) {
++      cfg.vertex_packet_stride = secondary_shader ? (vary_stride + 16) : 16;
++      cfg.vertex_attribute_stride = vary_stride;
++   }
++   pan_section_pack(job.cpu, MALLOC_VERTEX_JOB, TILER, cfg) {
++      cfg.address = batch->tiler.ctx.valhall.desc;
++   }
++   v9_emit_scissor(cmdbuf, pan_section_ptr(job.cpu, MALLOC_VERTEX_JOB, SCISSOR));
++   pan_section_pack(job.cpu, MALLOC_VERTEX_JOB, PRIMITIVE_SIZE, cfg) {
++      cfg.fixed_sized = rs->line.width;
++   }
++   pan_section_pack(job.cpu, MALLOC_VERTEX_JOB, INDICES, cfg) {
++      cfg.address = info->index.buffer_dev_addr
++                    ? (info->index.buffer_dev_addr + info->index.offset)
++                    : 0;
++   }
++   (void)0;
++
++   static int tess_nocull = -1;
++   if (tess_nocull < 0) {
++      const char *e = getenv("PANVK_TESS_NOCULL");
++      tess_nocull = e && e[0] == '1';
++      if (tess_nocull)
++         (void)0;
++   }
++   pan_section_pack(job.cpu, MALLOC_VERTEX_JOB, DRAW, cfg) {
++      cfg.flags_0.cull_front_face = !tess_nocull && polygon && (rs->cull_mode & VK_CULL_MODE_FRONT_BIT);
++      cfg.flags_0.cull_back_face = !tess_nocull && polygon && (rs->cull_mode & VK_CULL_MODE_BACK_BIT);
++      cfg.flags_0.front_face_ccw =
++         rs->front_face == VK_FRONT_FACE_COUNTER_CLOCKWISE;
++      cfg.flags_0.multisample_enable = dyns->ms.rasterization_samples > 1;
++      cfg.flags_1.sample_mask = cfg.flags_0.multisample_enable ? dyns->ms.sample_mask : 0xFFFF;
++      cfg.flags_0.aligned_line_ends = rs->line.mode == VK_LINE_RASTERIZATION_MODE_BRESENHAM;
++      cfg.vertex_array.packet = true;
++      /* v58e: occlusion queries on the v9 MALLOC_VERTEX path */
++      cfg.flags_0.occlusion_query = cmdbuf->state.gfx.occlusion_query.mode;
++      cfg.occlusion = cmdbuf->state.gfx.occlusion_query.ptr;
++      cfg.minimum_z = z_min;
++      cfg.maximum_z = z_max;
++      cfg.depth_stencil = zsd_gpu;
++      cfg.blend = blend_gpu;
++      cfg.blend_count = MAX2(cmdbuf->state.gfx.render.fb.layout.rt_count, 1);
++      if (fs) {
++         static int force_early = -1;
++         if (force_early < 0) {
++            const char *e = getenv("PANVK_FORCE_EARLYZS");
++            force_early = e && e[0] == '1';
++         }
++         const bool late_zs = !force_early &&
++            !fs->info.fs.early_fragment_tests &&
++            (fs->info.fs.can_discard || fs->info.fs.writes_depth ||
++             fs->info.fs.writes_stencil || fs->info.fs.writes_coverage ||
++             dyns->ms.alpha_to_coverage_enable);
++         if (panvk_skip_fs(fs->info.work_reg_count, fs->info.tls_size)) {
++            cfg.flags_0.cull_front_face = true;
++            cfg.flags_0.cull_back_face = true;
++         }
++         cfg.flags_0.pixel_kill_operation =
++            late_zs ? MALI_PIXEL_KILL_FORCE_LATE : MALI_PIXEL_KILL_FORCE_EARLY;
++         cfg.flags_0.zs_update_operation =
++            late_zs ? MALI_PIXEL_KILL_FORCE_LATE : MALI_PIXEL_KILL_FORCE_EARLY;
++         /* the GPU must wait for the shader's coverage (discard,
++          * sample mask, alpha-to-coverage) before updating depth/stencil. */
++         cfg.flags_0.shader_modifies_coverage = !v61a_no_smc() &&
++            (fs->info.fs.can_discard || fs->info.fs.writes_coverage ||
++             dyns->ms.alpha_to_coverage_enable);
++         /* FPK would discard what lies underneath; only allowed when blending
++          * doesn't read the destination (and no alpha-to-coverage). */
++         cfg.flags_0.allow_forward_pixel_to_kill =
++            fs->info.fs.can_fpk &&
++            !cmdbuf->state.gfx.cb.info.any_dest_read &&
++            !dyns->ms.alpha_to_coverage_enable;
++         cfg.flags_0.allow_forward_pixel_to_be_killed = !fs->info.writes_global;
++         cfg.flags_1.render_target_mask =
++            color_attachment_written_mask(fs, &cmdbuf->vk.dynamic_graphics_state.cal);
++         {
++            /* diag675: the v9 job's own render-target mask beside the shader's written outputs and the attachment
++               map. A mask of 0 masks every fragment: the load clear still lands, the draws write nothing. */
++            extern void native_mali_log(const char *fmt, ...);
++            static unsigned v9MaskLogged;
++            if (v9MaskLogged < 12) {
++               native_mali_log("v9 rtmask mask=%x out=%llx cm=%x,%x,%x,%x rtc=%u",
++                               cfg.flags_1.render_target_mask,
++                               (unsigned long long)fs->info.outputs_written,
++                               cmdbuf->vk.dynamic_graphics_state.cal.color_map[0],
++                               cmdbuf->vk.dynamic_graphics_state.cal.color_map[1],
++                               cmdbuf->vk.dynamic_graphics_state.cal.color_map[2],
++                               cmdbuf->vk.dynamic_graphics_state.cal.color_map[3],
++                               cmdbuf->state.gfx.render.fb.layout.rt_count);
++               /* diag687: the draw's culling state. A flipped winding with back-face culling bins nothing
++                  and leaves no trace anywhere else. */
++               native_mali_log("v9 cull cf=%d cb=%d ccw=%d zmin=%f zmax=%f",
++                               (int)cfg.flags_0.cull_front_face,
++                               (int)cfg.flags_0.cull_back_face,
++                               (int)cfg.flags_0.front_face_ccw,
++                               (double)cfg.minimum_z, (double)cfg.maximum_z);
++               v9MaskLogged++;
++            }
++         }
++         cfg.shader.resources = cmdbuf->state.gfx.fs.desc.res_table;
++         cfg.shader.shader = panvk_priv_mem_dev_addr(fs->spd);
++         cfg.shader.thread_storage = batch->tls.gpu;
++         cfg.shader.fau = cmdbuf->state.gfx.fs.push_uniforms;
++         cfg.shader.fau_count = fs->fau.total_count;
++      } else {
++         cfg.flags_0.pixel_kill_operation = MALI_PIXEL_KILL_FORCE_EARLY;
++         cfg.flags_0.zs_update_operation = MALI_PIXEL_KILL_FORCE_EARLY;
++         cfg.flags_0.allow_forward_pixel_to_kill = true;
++         cfg.flags_0.allow_forward_pixel_to_be_killed = true;
++      }
++   }
++
++   const bool points = info->prim == MESA_PRIM_POINTS;
++   pan_section_pack(job.cpu, MALLOC_VERTEX_JOB, POSITION, cfg) {
++      cfg.resources = cmdbuf->state.gfx.vs.desc.res_table;
++      cfg.thread_storage = batch->tls.gpu;
++      cfg.shader = points ? panvk_priv_mem_dev_addr(vs->spds.pos_points)
++                          : panvk_priv_mem_dev_addr(vs->spds.pos_triangles);
++      cfg.fau = cmdbuf->state.gfx.vs.push_uniforms;
++      cfg.fau_count = vs->fau.total_count;
++   }
++
++   (void)0;
++   pan_section_pack(job.cpu, MALLOC_VERTEX_JOB, VARYING, cfg) {
++      if (panvk_priv_mem_check_alloc(vs->spds.var)) {
++         cfg.resources = cmdbuf->state.gfx.vs.desc.res_table;
++         cfg.thread_storage = batch->tls.gpu;
++         cfg.shader = panvk_priv_mem_dev_addr(vs->spds.var);
++         cfg.fau = cmdbuf->state.gfx.vs.push_uniforms;
++         cfg.fau_count = vs->fau.total_count;
++      } else {
++         cfg.resources = 0;
++         cfg.thread_storage = 0;
++         cfg.shader = 0;
++         cfg.fau = 0;
++         cfg.fau_count = 0;
++      }
++   }
++
++   unsigned indirect_dep = 0;
++   if (info->indirect.buffer_dev_addr) {
++      uint64_t fv_ptr = 0, bi_ptr = 0;
++      if (shader_uses_sysval(vs, graphics, vs.first_vertex))
++         fv_ptr = cmdbuf->state.gfx.vs.push_uniforms +
++                  shader_remapped_sysval_offset(
++                     vs, sysval_offset(graphics, vs.first_vertex));
++      if (shader_uses_sysval(vs, graphics, vs.base_instance))
++         bi_ptr = cmdbuf->state.gfx.vs.push_uniforms +
++                  shader_remapped_sysval_offset(
++                     vs, sysval_offset(graphics, vs.base_instance));
++
++      struct panvk_precomp_ctx pctx = panvk_per_arch(precomp_cs)(cmdbuf);
++      panlib_v9_draw_indirect_patch(&pctx, panlib_1d(1),
++                                    (enum panlib_barrier)(PANLIB_BARRIER_JM_BARRIER |
++                                    PANLIB_BARRIER_JM_SUPPRESS_PREFETCH),
++                                    info->indirect.buffer_dev_addr, job.gpu,
++                                    info->index.buffer_dev_addr, fv_ptr, bi_ptr,
++                                    info->index.index_size);
++      indirect_dep = batch->vtc_jc.job_index;
++   }
++   static int draw_barrier = -1;
++   if (draw_barrier < 0) {
++      const char *e = getenv("PANVK_TESS_DRAWBARRIER");
++      draw_barrier = e && e[0] == '1';
++      if (draw_barrier)
++         (void)0;
++   }
++   pan_jc_add_job(&batch->vtc_jc, MALI_JOB_TYPE_MALLOC_VERTEX, draw_barrier != 0,
++                  draw_barrier != 0, 0, indirect_dep, &job, false);
++   return VK_SUCCESS;
++}
++
++static void
++v9_cmd_draw(struct panvk_cmd_buffer *cmdbuf, struct panvk_draw_info *info)
++{
++   extern void native_mali_log(const char *fmt, ...);
++   static unsigned v9DrawLogged;
++   /* ponytail: JM tessellation from FristOneRR not ported; needs libpoly tess + panvk_tess_info */
++   if (info->prim == MESA_PRIM_PATCHES) {
++      if (v9DrawLogged < 16) {
++         native_mali_log("v9 draw patches skipped");
++         v9DrawLogged++;
++      }
++      return;
++   }
++   (void)0;
++   const struct panvk_shader_variant *vs =
++      panvk_shader_hw_variant(cmdbuf->state.gfx.vs.shader);
++   if (!vs) {
++      if (v9DrawLogged < 16) {
++         native_mali_log("v9 draw no vs (vtx=%u inst=%u)", info->vertex.count,
++                         info->instance.count);
++         v9DrawLogged++;
++      }
++      return;
++   }
++   if (!panvk_priv_mem_check_alloc(vs->spds.pos_triangles)) {
++      static unsigned v9NoSpds;
++      if (v9NoSpds < 8 || (v9NoSpds % 256) == 0) {
++         native_mali_log("v9 draw no spds total=%u (vtx=%u inst=%u)", v9NoSpds,
++                         info->vertex.count, info->instance.count);
++      }
++      v9NoSpds++;
++      return;
++   }
++   {
++      static unsigned v9GoTotal;
++      if (v9GoTotal < 8 || (v9GoTotal % 256) == 0) {
++         native_mali_log("v9 draw go total=%u (vtx=%u inst=%u)", v9GoTotal,
++                         info->vertex.count, info->instance.count);
++      }
++      v9GoTotal++;
++   }
++
++
++   cmdbuf->state.gfx.fs.required =
++      fs_required(&cmdbuf->state.gfx, &cmdbuf->vk.dynamic_graphics_state);
++   const struct panvk_shader_variant *fs = panvk_shader_only_variant(get_fs(cmdbuf));
++
++   if (!cmdbuf->cur_batch)
++      panvk_per_arch(cmd_open_batch)(cmdbuf);
++
++   if (cmdbuf->state.gfx.render.first_provoking_vertex == U_TRISTATE_UNSET) {
++      cmdbuf->state.gfx.render.first_provoking_vertex = u_tristate_make(
++         cmdbuf->vk.dynamic_graphics_state.rs.provoking_vertex ==
++         VK_PROVOKING_VERTEX_MODE_FIRST_VERTEX_EXT);
++      if (cmdbuf->state.gfx.render.first_provoking_vertex == U_TRISTATE_UNSET)
++         cmdbuf->state.gfx.render.first_provoking_vertex = U_TRISTATE_YES;
++   }
++
++   const struct vk_rasterization_state *rs = &cmdbuf->vk.dynamic_graphics_state.rs;
++   VkResult result;
++   if (!rs->rasterizer_discard_enable) {
++      result = panvk_per_arch(cmd_alloc_fb_desc)(cmdbuf);
++      if (result != VK_SUCCESS)
++         return;
++   }
++   panvk_per_arch(cmd_select_tile_size)(cmdbuf);
++   result = panvk_per_arch(cmd_alloc_tls_desc)(cmdbuf, true);
++   if (result != VK_SUCCESS)
++      return;
++   result = panvk_per_arch(cmd_prepare_tiler_context)(cmdbuf, 0);
++   (void)0;
++   if (result != VK_SUCCESS)
++      return;
++
++   struct panvk_descriptor_state *desc_state = &cmdbuf->state.gfx.desc_state;
++   const struct panvk_shader_desc_info *vs_info = &cmdbuf->state.gfx.vs.shader->desc_info;
++   uint32_t used = vs_info->used_set_mask;
++   if (fs)
++      used |= cmdbuf->state.gfx.fs.shader->desc_info.used_set_mask;
++   result = panvk_per_arch(cmd_prepare_push_descs)(cmdbuf, desc_state, used);
++   if (result != VK_SUCCESS)
++      return;
++   result = v9_prepare_vs_driver_set(cmdbuf, info->instance.base);
++   if (result != VK_SUCCESS)
++      return;
++   result = panvk_per_arch(cmd_prepare_shader_res_table)(
++      cmdbuf, desc_state, vs_info, &cmdbuf->state.gfx.vs.desc, 1);
++   if (result != VK_SUCCESS)
++      return;
++   if (fs) {
++      result = v9_prepare_fs_driver_set(cmdbuf);
++      if (result != VK_SUCCESS)
++         return;
++      result = panvk_per_arch(cmd_prepare_shader_res_table)(
++         cmdbuf, desc_state, &cmdbuf->state.gfx.fs.shader->desc_info,
++         &cmdbuf->state.gfx.fs.desc, 1);
++      if (result != VK_SUCCESS)
++         return;
++   }
++
++   /*
++    * blend_emit_descs() updates fs.blend_descs[], which are copied into
++    * fragment push uniforms by cmd_prepare_draw_sysvals().  Prepare blend
++    * descriptors before serializing push uniforms.
++    */
++   uint64_t blend_gpu = 0, zsd_gpu = 0;
++   result = v9_prepare_blend_zsd(cmdbuf, fs, &blend_gpu, &zsd_gpu);
++   if (result != VK_SUCCESS)
++      return;
++
++   panvk_per_arch(cmd_prepare_draw_sysvals)(cmdbuf, info, fs);
++
++   struct pan_ptr vs_push;
++   result = panvk_per_arch(cmd_prepare_gfx_push_uniforms)(cmdbuf, vs, &vs_push, 1);
++   if (result != VK_SUCCESS)
++      return;
++   cmdbuf->state.gfx.vs.push_uniforms = vs_push.gpu;
++
++   if (fs) {
++      struct pan_ptr fs_push;
++      result = panvk_per_arch(cmd_prepare_gfx_push_uniforms)(cmdbuf, fs, &fs_push, 1);
++      if (result != VK_SUCCESS)
++         return;
++      cmdbuf->state.gfx.fs.push_uniforms = fs_push.gpu;
++   }
++   {
++      /* diag685: the vertex stage's system values. ... (layout notes above) */
++      extern void native_mali_log(const char *fmt, ...);
++      static unsigned v9PushLogged;
++      if (v9PushLogged < 8) {
++         const volatile uint32_t *p = (const volatile uint32_t *)vs_push.cpu;
++         native_mali_log("v9 push idvs=%d out=%llx fau=%llu tls=%u: %08x %08x %08x %08x %08x %08x %08x %08x  %08x %08x %08x %08x %08x %08x %08x %08x",
++                         (int)vs->info.vs.idvs,
++                         (unsigned long long)vs->info.outputs_written,
++                         (unsigned long long)vs->fau.total_count,
++                         (unsigned)vs->info.tls_size,
++                         p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7],
++                         p[8], p[9], p[10], p[11], p[12], p[13], p[14], p[15]);
++         /* diag688: the position shader's program descriptor (stage in word0 bits 4-7, binary address
++            in words 2-3) and the first bytes of the code itself. An unreadable or zero binary means
++            the tiler runs nothing. */
++         {
++            extern int native_mali_read_gpu_va(int fd, uint64_t va, void *out, uint64_t n);
++            const struct panvk_device *dev = to_panvk_device(cmdbuf->vk.base.device);
++            uint64_t spd_va = panvk_priv_mem_dev_addr(vs->spds.pos_triangles);
++            uint32_t sp[8] = {0};
++            if (spd_va && native_mali_read_gpu_va(dev->drm_fd, spd_va, sp, sizeof(sp)) == 0) {
++               uint64_t bin_va = (uint64_t)sp[2] | ((uint64_t)sp[3] << 32);
++               native_mali_log("v9 spd %llx: w0=%08x w1=%08x bin=%llx",
++                               (unsigned long long)spd_va, sp[0], sp[1],
++                               (unsigned long long)bin_va);
++               uint32_t bh[4] = {0};
++               if (bin_va && native_mali_read_gpu_va(dev->drm_fd, bin_va, bh, sizeof(bh)) == 0)
++                  native_mali_log("v9 bin: %08x %08x %08x %08x", bh[0], bh[1], bh[2], bh[3]);
++               else
++                  native_mali_log("v9 bin unreadable va=%llx", (unsigned long long)bin_va);
++            } else {
++               native_mali_log("v9 spd unreadable va=%llx", (unsigned long long)spd_va);
++            }
++            /* diag689: the descriptor sets the compiled VS reads its vertices through. A zero buffer
++               address on the vertex-data binding starves the position stage with zeros. */
++            {
++               const struct panvk_descriptor_state *dstate = &cmdbuf->state.gfx.desc_state;
++               for (unsigned s = 0; s < 2; s++) {
++                  const struct panvk_descriptor_set *set = dstate->sets[s];
++                  if (!set)
++                     continue;
++                  uint32_t d[8] = {0};
++                  if (set->descs.host)
++                     memcpy(d, set->descs.host, sizeof(d));
++                  else if (!set->descs.dev ||
++                           native_mali_read_gpu_va(dev->drm_fd, set->descs.dev, d, sizeof(d)) != 0)
++                     continue;
++                  native_mali_log("v9 dset%u n=%u dev=%llx d0=%08x %08x %08x %08x d1=%08x %08x %08x %08x",
++                                  s, set->desc_count, (unsigned long long)set->descs.dev,
++                                  d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7]);
++               }
++            }
++            /* diag690: what does the position shader actually compute? Disassemble it - the five
++               instructions must turn the vertex input into a clip-space position. */
++            if (vs->bin_ptr && vs->bin_size) {
++               char *adata = NULL;
++               size_t asz = 0;
++               struct u_memstream mem;
++               if (u_memstream_open(&mem, &adata, &asz)) {
++                  FILE *st = u_memstream_get(&mem);
++                  pan_disassemble(st, vs->bin_ptr, vs->bin_size, 0x90930010ull, false);
++                  u_memstream_close(&mem);
++               }
++               if (adata && asz) {
++                  for (unsigned off = 0; off < asz && off < 12 * 170; off += 170) {
++                     char chunk[171];
++                     unsigned n = MIN2(170, (unsigned)(asz - off));
++                     memcpy(chunk, adata + off, n);
++                     chunk[n] = 0;
++                     for (char *c = chunk; *c; c++)
++                        if (*c == '\n' || *c == '\r')
++                           *c = ';';
++                     native_mali_log("v9 asm: %s", chunk);
++                  }
++               }
++               free(adata);
++            }
++         }
++         v9PushLogged++;
++      }
++   }
++   (void)0;
++   result = v9_emit_malloc_vertex_job(cmdbuf, info, vs, fs, blend_gpu, zsd_gpu);
++   if (result != VK_SUCCESS)
++      return;
++   clear_dirty_after_draw(cmdbuf);
++   if (info->indirect.buffer_dev_addr)
++      gfx_state_set_dirty(cmdbuf, VS_PUSH_UNIFORMS);
++}
++
++VKAPI_ATTR void VKAPI_CALL
++panvk_per_arch(CmdDraw)(VkCommandBuffer commandBuffer, uint32_t vertexCount,
++                        uint32_t instanceCount, uint32_t firstVertex,
++                        uint32_t firstInstance)
++{
++   VK_FROM_HANDLE(panvk_cmd_buffer, cmdbuf, commandBuffer);
++   if (instanceCount == 0 || vertexCount == 0)
++      return;
++   struct panvk_draw_info info = {
++      .vertex.base = firstVertex,
++      .vertex.count = vertexCount,
++      .instance.base = firstInstance,
++      .instance.count = instanceCount,
++      .prim = panvk_get_client_prim(cmdbuf),
++   };
++   v9_cmd_draw(cmdbuf, &info);
++}
++
++VKAPI_ATTR void VKAPI_CALL
++panvk_per_arch(CmdDrawIndexed)(VkCommandBuffer commandBuffer,
++                               uint32_t indexCount, uint32_t instanceCount,
++                               uint32_t firstIndex, int32_t vertexOffset,
++                               uint32_t firstInstance)
++{
++   VK_FROM_HANDLE(panvk_cmd_buffer, cmdbuf, commandBuffer);
++
++   if (instanceCount == 0 || indexCount == 0)
++      return;
++
++   uint32_t index_size = cmdbuf->state.gfx.ib.index_size;
++   if (index_size == 0 || cmdbuf->state.gfx.ib.size == 0) {
++      (void)0;
++      return;
++   }
++
++   struct panvk_draw_info info = {
++      .index = panvk_draw_info_index(cmdbuf, firstIndex * index_size),
++      .vertex.base = vertexOffset,
++      .vertex.count = indexCount,
++      .instance.base = firstInstance,
++      .instance.count = instanceCount,
++      .prim = panvk_get_client_prim(cmdbuf),
++   };
++   v9_cmd_draw(cmdbuf, &info);
++}
++
++VKAPI_ATTR void VKAPI_CALL
++panvk_per_arch(CmdDrawIndirect)(VkCommandBuffer commandBuffer, VkBuffer _buffer,
++                                VkDeviceSize offset, uint32_t drawCount,
++                                uint32_t stride)
++{
++   VK_FROM_HANDLE(panvk_cmd_buffer, cmdbuf, commandBuffer);
++   VK_FROM_HANDLE(panvk_buffer, buffer, _buffer);
++
++   for (uint32_t i = 0; i < drawCount; i++) {
++      struct panvk_draw_info info = {
++         .vertex.count = 1,
++         .instance.count = 1,
++         .indirect.buffer_dev_addr =
++            panvk_buffer_gpu_ptr(buffer, offset + (uint64_t)i * stride),
++         .indirect.draw_count = 1,
++         .prim = panvk_get_client_prim(cmdbuf),
++      };
++      static int logn = 0;
++      if (logn++ < 5)
++         (void)0;
++      /* The helper patches sysvals in the push-uniform block: make sure this
++       * draw gets its own block and the next draw doesn't reuse it. */
++      gfx_state_set_dirty(cmdbuf, VS_PUSH_UNIFORMS);
++      v9_cmd_draw(cmdbuf, &info);
++      gfx_state_set_dirty(cmdbuf, VS_PUSH_UNIFORMS);
++   }
++}
++
++VKAPI_ATTR void VKAPI_CALL
++panvk_per_arch(CmdDrawIndexedIndirect)(VkCommandBuffer commandBuffer,
++                                       VkBuffer _buffer, VkDeviceSize offset,
++                                       uint32_t drawCount, uint32_t stride)
++{
++   VK_FROM_HANDLE(panvk_cmd_buffer, cmdbuf, commandBuffer);
++   VK_FROM_HANDLE(panvk_buffer, buffer, _buffer);
++
++   if (cmdbuf->state.gfx.ib.index_size == 0 || cmdbuf->state.gfx.ib.size == 0)
++      return;
++
++   for (uint32_t i = 0; i < drawCount; i++) {
++      struct panvk_draw_info info = {
++         .index = panvk_draw_info_index(cmdbuf, 0),
++         .vertex.count = 1,
++         .instance.count = 1,
++         .indirect.buffer_dev_addr =
++            panvk_buffer_gpu_ptr(buffer, offset + (uint64_t)i * stride),
++         .indirect.draw_count = 1,
++         .prim = panvk_get_client_prim(cmdbuf),
++      };
++      static int logn = 0;
++      if (logn++ < 5)
++         (void)0;
++      gfx_state_set_dirty(cmdbuf, VS_PUSH_UNIFORMS);
++      v9_cmd_draw(cmdbuf, &info);
++      gfx_state_set_dirty(cmdbuf, VS_PUSH_UNIFORMS);
++   }
++}
++
++#endif /* PAN_ARCH != 9 */
+ 
+ VKAPI_ATTR void VKAPI_CALL
+ panvk_per_arch(CmdBeginRendering)(VkCommandBuffer commandBuffer,
+diff --git a/src/panfrost/vulkan/jm/panvk_vX_cmd_precomp.c b/src/panfrost/vulkan/jm/panvk_vX_cmd_precomp.c
+index db44a82..694b274 100644
+--- a/src/panfrost/vulkan/jm/panvk_vX_cmd_precomp.c
++++ b/src/panfrost/vulkan/jm/panvk_vX_cmd_precomp.c
+@@ -55,29 +55,59 @@ panvk_per_arch(dispatch_precomp)(struct panvk_precomp_ctx *ctx,
+    struct pan_ptr job = panvk_cmd_alloc_desc(cmdbuf, COMPUTE_JOB);
+    assert(job.gpu);
+ 
++   struct pan_compute_dim dim = {.x = grid.count[0],
++                                 .y = grid.count[1],
++                                 .z = grid.count[2]};
++   uint64_t tld =
++      panvk_per_arch(cmd_dispatch_prepare_tls)(cmdbuf, shader, &dim, false);
++   assert(tld);
++
++#if PAN_ARCH != 9
++   /* v9 has no separate INVOCATION section; workgroup dims are written
++    * directly into the PAYLOAD section below instead. */
+    pan_pack_work_groups_compute(
+       pan_section_ptr(job.cpu, COMPUTE_JOB, INVOCATION), grid.count[0],
+       grid.count[1], grid.count[2], shader->cs.local_size.x,
+       shader->cs.local_size.y, shader->cs.local_size.z, false, false);
+-
++#endif
++
++#if PAN_ARCH == 9
++   /* v9: no separate PARAMETERS/DRAW sections; COMPUTE_JOB has a single
++    * PAYLOAD combining workgroup dims and the shader environment.
++    * Precompiled shaders have no descriptor sets, so leave the resource
++    * table empty. */
++   pan_section_pack(job.cpu, COMPUTE_JOB, PAYLOAD, cfg) {
++      cfg.workgroup_size_x = shader->cs.local_size.x;
++      cfg.workgroup_size_y = shader->cs.local_size.y;
++      cfg.workgroup_size_z = shader->cs.local_size.z;
++      cfg.workgroup_count_x = grid.count[0];
++      cfg.workgroup_count_y = grid.count[1];
++      cfg.workgroup_count_z = grid.count[2];
++      /* Same as panfrost (Valhall JM). */
++      cfg.task_increment = 1;
++      cfg.task_axis = MALI_TASK_AXIS_Z;
++      cfg.compute.shader = panvk_priv_mem_dev_addr(shader->spd);
++      cfg.compute.thread_storage = tld;
++      cfg.compute.fau = push_uniforms.gpu;
++      /* Precompiled kernels are created from a binary: fau.total_count is
++       * never filled.  The FAU block is sysvals + kernel args, in 64-bit
++       * words. */
++      cfg.compute.fau_count =
++         DIV_ROUND_UP(BIFROST_PRECOMPILED_KERNEL_SYSVALS_SIZE + data_size, 8);
++   }
++#else
+    pan_section_pack(job.cpu, COMPUTE_JOB, PARAMETERS, cfg) {
+       cfg.job_task_split = util_logbase2_ceil(shader->cs.local_size.x + 1) +
+                            util_logbase2_ceil(shader->cs.local_size.y + 1) +
+                            util_logbase2_ceil(shader->cs.local_size.z + 1);
+    }
+ 
+-   struct pan_compute_dim dim = {.x = grid.count[0],
+-                                 .y = grid.count[1],
+-                                 .z = grid.count[2]};
+-   uint64_t tld =
+-      panvk_per_arch(cmd_dispatch_prepare_tls)(cmdbuf, shader, &dim, false);
+-   assert(tld);
+-
+    pan_section_pack(job.cpu, COMPUTE_JOB, DRAW, cfg) {
+       cfg.state = panvk_priv_mem_dev_addr(shader->rsd),
+       cfg.push_uniforms = push_uniforms.gpu;
+       cfg.thread_storage = tld;
+    }
++#endif
+ 
+    util_dynarray_append(&batch->jobs, job.cpu);
+ 
+diff --git a/src/panfrost/vulkan/jm/panvk_vX_gpu_queue.c b/src/panfrost/vulkan/jm/panvk_vX_gpu_queue.c
+index bc1bc0f..5631eee 100644
+--- a/src/panfrost/vulkan/jm/panvk_vX_gpu_queue.c
++++ b/src/panfrost/vulkan/jm/panvk_vX_gpu_queue.c
+@@ -29,6 +29,8 @@
+ 
+ #include "drm-uapi/panfrost_drm.h"
+ 
++#include "pan_encoder.h"
++
+ static void
+ panvk_queue_submit_batch(struct panvk_gpu_queue *queue,
+                          struct panvk_cmd_buffer *cmdbuf,
+@@ -40,6 +42,16 @@ panvk_queue_submit_batch(struct panvk_gpu_queue *queue,
+    struct panvk_physical_device *phys_dev =
+       to_panvk_physical_device(dev->vk.physical);
+    ASSERTED int ret;
++   {
++      extern void native_mali_log(const char *fmt, ...);
++      static unsigned mdBatchLogged;
++      if (mdBatchLogged < 16) {
++         native_mali_log("md batch vtc=%llx frag=%llx",
++                         (unsigned long long)batch->vtc_jc.first_job,
++                         (unsigned long long)batch->frag_jc.first_job);
++         mdBatchLogged++;
++      }
++   }
+ 
+    /* Reset the batch if it's already been issued */
+    if (batch->issued) {
+@@ -67,6 +79,24 @@ panvk_queue_submit_batch(struct panvk_gpu_queue *queue,
+    pan_kmod_flush_bo_map_syncs(dev->kmod.dev);
+ 
+    if (batch->vtc_jc.first_job) {
++      /* diag692: the tiler's polygon list lives at the top of the heap, and nothing initializes it -
++         the shim backs the heap with uninitialized DRAM, so the fragment job's tile walk reads
++         garbage entries. Upstream initializes that area to the "empty tile" encoding; zero it once
++         per process before the first submit and watch whether the tiler then writes real tiles. */
++      {
++         extern void native_mali_log(const char *fmt, ...);
++         extern void sys_dcache_flush(void *start, size_t length);
++         static bool v9HeapInitDone;
++         if (!v9HeapInitDone && dev->tiler_heap && dev->tiler_heap->addr.host) {
++            const uint64_t hsz = pan_kmod_bo_size(dev->tiler_heap->bo);
++            char *p = (char *)dev->tiler_heap->addr.host + hsz - 0x2000;
++            memset(p, 0, 0x2000);
++            sys_dcache_flush(p, 0x2000);
++            native_mali_log("v9 heapinit off=%llx", (unsigned long long)(hsz - 0x2000));
++            v9HeapInitDone = true;
++         }
++      }
++
+       struct drm_panfrost_submit submit = {
+          .bo_handles = (uintptr_t)bos,
+          .bo_handle_count = nr_bos,
+@@ -79,6 +109,114 @@ panvk_queue_submit_batch(struct panvk_gpu_queue *queue,
+       ret = pan_kmod_ioctl(dev->drm_fd, DRM_IOCTL_PANFROST_SUBMIT, &submit);
+       assert(!ret);
+ 
++      {
++         /* diag676/682/683: did the MALLOC_VERTEX bin anything? The kernel's submit is synchronous, so the
++            tiler has run; the tiler writes its tile lists into the heap's first words. All zero after a
++            draw batch means the geometry never reached the tiler (the VS's positions or the primitive),
++            not a fragment-job problem. The TILER_HEAP descriptor's top/bottom are written back by the
++            GPU and say whether the tiler opened the heap at all. The shim maps BOs cacheable and
++            panvk_priv_bo_invalidate() is a no-op without WB_MMAP, so flush the CPU's stale lines
++            first (diag666 needs the same for the surface pages). */
++         extern void native_mali_log(const char *fmt, ...);
++         extern void sys_dcache_flush(void *start, size_t length);
++         static unsigned v9HeapLogged;
++         if (v9HeapLogged < 16 && dev->tiler_heap && dev->tiler_heap->addr.host) {
++            const size_t heap_sz = pan_kmod_bo_size(dev->tiler_heap->bo);
++            sys_dcache_flush(dev->tiler_heap->addr.host, heap_sz);
++            const volatile uint32_t *h = dev->tiler_heap->addr.host;
++            /* diag705: the kernel bzeroed this 8 MiB heap and its own CPU view
++               reads zero (d2boz), yet this user view reads ff00ff00 - so the two
++               views are different memory. Print the heap's first words (CPU map)
++               and the same VA through the shim's fresh GPU-VA reader side by side
++               to prove the split. */
++            {
++               extern int native_mali_read_gpu_va(int fd, uint64_t va, void *out, uint64_t n);
++               uint32_t gv[4] = {0};
++               uint64_t hva = dev->tiler_heap->addr.dev;
++               int rc = native_mali_read_gpu_va(dev->drm_fd, hva, gv, sizeof(gv));
++               native_mali_log("v9 heapcmp host=%08x %08x | gpuva=%llx rc=%d %08x %08x hostptr=%llx",
++                               h[0], h[1], (unsigned long long)hva, rc, gv[0], gv[1],
++                               (unsigned long long)(uintptr_t)dev->tiler_heap->addr.host);
++            }
++            /* diag714: the kernel filled the whole BO with 0xDEADBEEF. Count
++               what the GPU left: magic (untouched), ff00ff00 (tiler-written?),
++               zero, other - over the bottom 128 KiB. */
++            unsigned nmagic = 0, nff = 0, nzero = 0, nother = 0;
++            for (unsigned i = 0; i < (128 * 1024) / 4; i++) {
++               uint32_t v = h[i];
++               if (v == 0xDEADBEEFu) nmagic++;
++               else if (v == 0xff00ff00u) nff++;
++               else if (v == 0) nzero++;
++               else {
++                  if (nother < 4)
++                     native_mali_log("v9 hother %u: %08x", i * 4, v);
++                  nother++;
++               }
++            }
++            native_mali_log("v9 hstat magic=%u ff=%u zero=%u other=%u of %u",
++                            nmagic, nff, nzero, nother, (128 * 1024) / 4);
++            v9HeapLogged++;
++         } else if (v9HeapLogged < 16 && dev->tiler_heap) {
++            native_mali_log("v9 heap nomap host=%llx",
++                            (unsigned long long)(uintptr_t)dev->tiler_heap->addr.host);
++            v9HeapLogged++;
++         }
++         if (v9HeapLogged < 24 && batch->tiler.heap_desc.cpu) {
++            sys_dcache_flush(batch->tiler.heap_desc.cpu, 32);
++            const volatile uint32_t *d = batch->tiler.heap_desc.cpu;
++            native_mali_log("v9 heapdesc %08x %08x %08x %08x %08x %08x %08x %08x",
++                            d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7]);
++            v9HeapLogged++;
++         }
++         if (v9HeapLogged < 24 && batch->tiler.ctx_descs.cpu) {
++            const volatile uint32_t *t = batch->tiler.ctx_descs.cpu;
++            native_mali_log("v9 tctx %08x %08x %08x %08x %08x %08x %08x %08x",
++                            t[0], t[1], t[2], t[3], t[4], t[5], t[6], t[7]);
++            v9HeapLogged++;
++         }
++         if (v9HeapLogged < 32) {
++            /* diag697: the DRAW.vertex_array field is written back by the GPU when the malloc-vertex job
++               hands out the vertex array. packet=1 with a zero pointer means the GPU never allocated it,
++               i.e. it never reached the VS; packet=0 with a non-zero pointer means the array was handed
++               out and the VS was meant to fill it. */
++            extern void sys_dcache_flush(void *start, size_t length);
++            extern struct mali_draw_packed *g_v9LastDraw;
++            if (g_v9LastDraw) {
++               sys_dcache_flush(g_v9LastDraw, 32);
++               native_mali_log("v9 va packet=%d w2=%08x w3=%08x w4=%08x",
++                               (int)(g_v9LastDraw->opaque[2] & 1),
++                               g_v9LastDraw->opaque[2], g_v9LastDraw->opaque[3],
++                               g_v9LastDraw->opaque[4]);
++               /* diag700: diag699 showed 6 of 14 draws DID get a non-zero vertex-array pointer
++                  (w2=00210001/00211001), so the GPU does run the VS on some draws. Read the array
++                  the GPU handed back through the shim's fresh mapping (bypasses the CPU cache) to
++                  see the VS's actual output packets. */
++               {
++                  extern int native_mali_read_gpu_va(int fd, uint64_t va, void *out, uint64_t n);
++                  uint64_t va_ptr = (uint64_t)(g_v9LastDraw->opaque[2] & ~0x3Fu) |
++                                    ((uint64_t)g_v9LastDraw->opaque[3] << 32);
++                  if (va_ptr) {
++                     uint32_t av[8] = {0};
++                     if (native_mali_read_gpu_va(dev->drm_fd, va_ptr, av, sizeof(av)) == 0)
++                        native_mali_log("v9 vabuf %llx: %08x %08x %08x %08x %08x %08x %08x %08x",
++                                        (unsigned long long)va_ptr, av[0], av[1], av[2],
++                                        av[3], av[4], av[5], av[6], av[7]);
++                     else
++                        native_mali_log("v9 vabuf unreadable va=%llx",
++                                        (unsigned long long)va_ptr);
++                  }
++               }
++               v9HeapLogged++;
++            }
++         }
++      }
++
++      /* diag698's cold-start retry was removed in diag715: resubmitting the
++         same chain made the second run fault (d2sub fail ch=10258) and could
++         scribble the tiler heap. diag714 proved the first submit does run the
++         GPU (it rewrote the whole heap), so the retry was both wrong and
++         harmful. */
++
+       if (PANVK_DEBUG(TRACE) || PANVK_DEBUG(SYNC)) {
+          ret = drmSyncobjWait(dev->drm_fd, &submit.out_sync, 1, INT64_MAX, 0,
+                               NULL);
+@@ -234,6 +372,17 @@ panvk_per_arch(gpu_queue_submit)(struct vk_queue *vk_queue, struct vk_queue_subm
+    struct panvk_gpu_queue *queue = container_of(vk_queue, struct panvk_gpu_queue, vk);
+    struct panvk_device *dev = to_panvk_device(queue->vk.base.device);
+ 
++   {
++      extern void native_mali_log(const char *fmt, ...);
++      static unsigned mdQsubLogged;
++      if (mdQsubLogged < 16) {
++         native_mali_log("md qsub cb=%u waits=%u signals=%u",
++                         submit->command_buffer_count, submit->wait_count,
++                         submit->signal_count);
++         mdQsubLogged++;
++      }
++   }
++
+    unsigned nr_semaphores = submit->wait_count + 1;
+    uint32_t semaphores[nr_semaphores];
+ 
+@@ -250,6 +399,21 @@ panvk_per_arch(gpu_queue_submit)(struct vk_queue *vk_queue, struct vk_queue_subm
+       struct panvk_cmd_buffer *cmdbuf =
+          container_of(submit->command_buffers[j], struct panvk_cmd_buffer, vk);
+ 
++      {
++         extern void native_mali_log(const char *fmt, ...);
++         static unsigned mdQbLogged;
++         unsigned nb = 0;
++         list_for_each_entry(struct panvk_batch, batch, &cmdbuf->batches, node)
++            nb++;
++         {
++            static unsigned mdQbTotal;
++            if (mdQbTotal < 8 || (mdQbTotal % 128) == 0) {
++               native_mali_log("md qsub batches=%u total=%u", nb, mdQbTotal);
++            }
++            mdQbTotal++;
++         }
++      }
++
+       list_for_each_entry(struct panvk_batch, batch, &cmdbuf->batches, node) {
+          /* FIXME: should be done at the batch level */
+          unsigned nr_bos = panvk_pool_num_bos(&cmdbuf->desc_pool) +
 diff --git a/src/panfrost/vulkan/meson.build b/src/panfrost/vulkan/meson.build
-index 9885d52..777da6a 100644
+index 9885d52..5f111fc 100644
 --- a/src/panfrost/vulkan/meson.build
 +++ b/src/panfrost/vulkan/meson.build
+@@ -83,7 +83,7 @@ fifthgen_archs = [12, 13, 14]
+ fifthgen_inc_dir = ['fifthgen']
+ fifthgen_files = []
+ 
+-jm_archs = [6, 7]
++jm_archs = [6, 7, 9]
+ jm_inc_dir = ['jm']
+ jm_files = [
+   'jm/panvk_vX_bind_queue.c',
+@@ -141,7 +141,7 @@ common_per_arch_files = [
+   sha1_h,
+ ]
+ 
+-foreach arch : [6, 7, 10, 12, 13, 14]
++foreach arch : [6, 7, 9, 10, 12, 13, 14]
+   per_arch_files = common_per_arch_files
+   inc_panvk_per_arch = []
+ 
 @@ -202,6 +202,20 @@ if with_platform_android
    libpanvk_files += files('panvk_android.c')
  endif
  
 +if host_machine.system() == 'darwin'
-+  libpanvk_files += files('native_drm_darwin.c')
++  libpanvk_files += files('native_drm_darwin.c', 'panvk_apple_entrypoints.c')
 +endif
 +
 +# Mach-O has no weak imports support in ld64.lld; upstream relies on weak
@@ -191,7 +2153,7 @@ index 9885d52..777da6a 100644
 +  ld_args_build_id,
 +]
 +if host_machine.system() == 'darwin'
-+  panvk_link_args += ['-Wl,-undefined,dynamic_lookup']
++  panvk_link_args += ['-Wl,-undefined,dynamic_lookup', '-Wl,-adhoc_codesign']
 +endif
 +
  libvulkan_panfrost = shared_library(
@@ -208,10 +2170,10 @@ index 9885d52..777da6a 100644
  )
 diff --git a/src/panfrost/vulkan/native_drm_darwin.c b/src/panfrost/vulkan/native_drm_darwin.c
 new file mode 100644
-index 0000000..2a749e4
+index 0000000..075e840
 --- /dev/null
 +++ b/src/panfrost/vulkan/native_drm_darwin.c
-@@ -0,0 +1,823 @@
+@@ -0,0 +1,1592 @@
 +// libdrm-darwin: Panfrost/PanVK userspace glue for the NativeMali accelerator.
 +//
 +// Mesa's panvk JM path speaks the legacy Panfrost DRM UAPI through libdrm.
@@ -260,9 +2222,43 @@ index 0000000..2a749e4
 +struct mali_conn {
 +    bool open;
 +    io_connect_t conn;
++    /* dup()/F_DUPFD aliases of this fake fd share one io_connect_t. */
++    unsigned refs;
++    struct mali_conn *owner;
 +};
 +
 +static struct mali_conn g_conns[4];
++
++static int conn_to_fd(struct mali_conn *c);
++
++static int mali_conn_alias(struct mali_conn *c)
++{
++    struct mali_conn *o = c->owner ? c->owner : c;
++    for (unsigned i = 0; i < sizeof(g_conns) / sizeof(g_conns[0]); i++) {
++        if (g_conns[i].open)
++            continue;
++        g_conns[i].open = true;
++        g_conns[i].conn = o->conn;
++        g_conns[i].owner = o;
++        o->refs++;
++        return conn_to_fd(&g_conns[i]);
++    }
++    errno = EMFILE;
++    return -1;
++}
++
++static void mali_conn_release(struct mali_conn *c)
++{
++    struct mali_conn *o = c->owner ? c->owner : c;
++    if (o->refs > 0)
++        o->refs--;
++    if (o->refs == 0) {
++        IOServiceClose(o->conn);
++        memset(o, 0, sizeof(*o));
++    }
++    if (c != o)
++        memset(c, 0, sizeof(*c));
++}
 +
 +static struct mali_conn *conn_of_fd(int fd)
 +{
@@ -275,6 +2271,55 @@ index 0000000..2a749e4
 +static int conn_to_fd(struct mali_conn *c)
 +{
 +    return MALI_FAKE_FD_BASE + (int)(c - g_conns);
++}
++
++// ---------------------------------------------------------------------------
++// Diagnostic channel: lines go to the kernel's persistent log through the
++// MaliService user client's MALI_LOG selector (13). Buffered until the first
++// connection exists, because PanVK rejects devices before it opens one.
++
++#define NATIVE_MALI_LOG_SELECTOR 13u
++static char g_pending[6][192];
++static int g_npending;
++
++static void native_mali_log_emit(const char *text)
++{
++    for (unsigned i = 0; i < sizeof(g_conns) / sizeof(g_conns[0]); i++) {
++        if (g_conns[i].open) {
++            char buf[200] = {0};
++            size_t n = strlen(text);
++            if (n > sizeof(buf) - 1)
++                n = sizeof(buf) - 1;
++            memcpy(buf, text, n);
++            IOConnectCallStructMethod(g_conns[i].conn, NATIVE_MALI_LOG_SELECTOR,
++                                      buf, sizeof(buf), NULL, NULL);
++            return;
++        }
++    }
++    if (g_npending < (int)(sizeof(g_pending) / sizeof(g_pending[0]))) {
++        strncpy(g_pending[g_npending], text, sizeof(g_pending[0]) - 1);
++        g_pending[g_npending][sizeof(g_pending[0]) - 1] = 0;
++        g_npending++;
++    }
++}
++
++__attribute__((format(printf, 1, 2)))
++void native_mali_log(const char *fmt, ...)
++{
++    char text[192];
++    va_list ap;
++    va_start(ap, fmt);
++    vsnprintf(text, sizeof(text), fmt, ap);
++    va_end(ap);
++    native_mali_log_emit(text);
++}
++
++static void flush_pending_logs(void)
++{
++    int n = g_npending;
++    g_npending = 0;
++    for (int i = 0; i < n; i++)
++        native_mali_log("%s", g_pending[i]);
 +}
 +
 +static kern_return_t mali_call(struct mali_conn *c, uint32_t selector,
@@ -302,15 +2347,23 @@ index 0000000..2a749e4
 +        IOObjectRelease(service);
 +        if (kr != KERN_SUCCESS)
 +            return -1;
++        /* The connection must be in place before the query is issued; the
++         * old order sent kMaliAbiMethodQuery to port 0 and every open failed. */
++        g_conns[i].conn = conn;
 +        MaliAbiParams params = {};
 +        kr = mali_call(&g_conns[i], kMaliAbiMethodQuery, NULL, 0, &params,
 +                       sizeof(params));
 +        if (kr != KERN_SUCCESS || params.abi_version != kMaliAbiVersion) {
++            g_conns[i].conn = 0;
 +            IOServiceClose(conn);
 +            return -1;
 +        }
 +        g_conns[i].open = true;
-+        g_conns[i].conn = conn;
++        g_conns[i].refs = 1;
++        g_conns[i].owner = &g_conns[i];
++        flush_pending_logs();
++        native_mali_log("md open ok fd=%d abi=%u", conn_to_fd(&g_conns[i]),
++                        (unsigned)params.abi_version);
 +        return conn_to_fd(&g_conns[i]);
 +    }
 +    return -1;
@@ -324,12 +2377,87 @@ index 0000000..2a749e4
 +    uint64_t va;
 +    uint64_t size;
 +    void *map;
++    /* A kernel BO that backs sub-allocations: one bit per 4 KiB page. */
++    uint32_t *bitmap;
++    uint32_t npages;
++    uint32_t used_pages;
++    /* A sub-allocation view: the slab in g_bos and the byte offset into it. */
++    int slab_index;
++    uint32_t slab_offset;
 +};
 +
 +static struct mali_bo g_bos[kMaliAbiMaxBo];
 +
++/* PanVK's tiler heap and indirect-varying buffer are ALLOC_ON_FAULT and are
++ * never mapped on the host; the kernel client backs every BO with physically
++ * contiguous memory inside an 8 MiB GPU window, which a 128 MiB heap cannot
++ * use. Give those BOs a synthetic handle and a reserved GPU VA with no PTEs:
++ * nothing dereferences them before real rendering, and lazy backing is the
++ * next kernel ABI step. */
++#define MALI_SYNTH_HANDLE_BASE 0x40000000u
++#define MALI_SYNTH_VA_BASE 0x100000000ull
++#define MALI_SYNTH_STRIDE 0x20000000ull
++static struct mali_bo g_synth[kMaliAbiMaxBo];
++
++/* Sub-allocations: the kernel's BO table is small (64 entries, shared by every
++ * process), so the driver's many small VkBo allocations (16 KiB textures and
++ * pools) are carved out of a few 1 MiB slab BOs. Each sub-allocation gets a
++ * synthetic handle and the slab's VA plus its page offset. */
++#define MALI_SUB_HANDLE_BASE 0x20000000u
++#define MALI_MAX_SUB 1024
++#define MALI_SLAB_PAGES 256 /* 1 MiB */
++/* Larger requests (render targets) get a kernel BO of their own. */
++#define MALI_SLAB_MAX_SUB_PAGES (MALI_SLAB_PAGES / 2)
++
++struct mali_sub {
++    uint32_t handle; /* MALI_SUB_HANDLE_BASE + index, 0 free */
++    int slab;
++    uint32_t page;
++    uint32_t npages;
++    struct mali_bo view;
++};
++static struct mali_sub g_subs[MALI_MAX_SUB];
++
++static struct mali_sub *sub_of(uint64_t handle)
++{
++    if (handle < MALI_SUB_HANDLE_BASE ||
++        handle >= MALI_SUB_HANDLE_BASE + MALI_MAX_SUB)
++        return NULL;
++    struct mali_sub *s = &g_subs[handle - MALI_SUB_HANDLE_BASE];
++    return s->handle ? s : NULL;
++}
++
++static struct mali_bo *synth_alloc(uint64_t size)
++{
++    for (int i = 0; i < kMaliAbiMaxBo; i++) {
++        if (g_synth[i].handle)
++            continue;
++        g_synth[i].handle = MALI_SYNTH_HANDLE_BASE + (uint64_t)i;
++        g_synth[i].va = MALI_SYNTH_VA_BASE + (uint64_t)i * MALI_SYNTH_STRIDE;
++        g_synth[i].size = size;
++        g_synth[i].map = NULL;
++        return &g_synth[i];
++    }
++    return NULL;
++}
++
++static struct mali_bo *synth_of(uint64_t handle)
++{
++    if (handle < MALI_SYNTH_HANDLE_BASE ||
++        handle >= MALI_SYNTH_HANDLE_BASE + kMaliAbiMaxBo)
++        return NULL;
++    struct mali_bo *bo = &g_synth[handle - MALI_SYNTH_HANDLE_BASE];
++    return bo->handle ? bo : NULL;
++}
++
 +static struct mali_bo *bo_by_handle(uint64_t handle)
 +{
++    struct mali_bo *synth = synth_of(handle);
++    if (synth)
++        return synth;
++    struct mali_sub *sub = sub_of(handle);
++    if (sub)
++        return &sub->view;
 +    for (int i = 0; i < kMaliAbiMaxBo; i++) {
 +        if (g_bos[i].handle == handle)
 +            return &g_bos[i];
@@ -345,43 +2473,306 @@ index 0000000..2a749e4
 +        if (g_bos[i].handle && g_bos[i].va == offset)
 +            return &g_bos[i];
 +    }
++    for (int i = 0; i < kMaliAbiMaxBo; i++) {
++        if (g_synth[i].handle && g_synth[i].va == offset)
++            return &g_synth[i];
++    }
++    for (int i = 0; i < MALI_MAX_SUB; i++) {
++        if (g_subs[i].handle && g_subs[i].view.va == offset)
++            return &g_subs[i].view;
++    }
 +    return NULL;
 +}
 +
-+static int mali_bo_alloc(struct mali_conn *c, uint64_t bytes, uint64_t *handle,
-+    uint64_t *va, uint64_t *size)
++/* First-fit a run of `pages` free pages in a slab. */
++static int slab_take(struct mali_bo *slab, uint32_t pages, uint32_t *at)
 +{
++    if (!slab || !slab->bitmap || pages > slab->npages)
++        return -1;
++    uint32_t run = 0;
++    for (uint32_t p = 0; p < slab->npages; p++) {
++        if (slab->bitmap[p >> 5] & (1u << (p & 31))) {
++            run = 0;
++            continue;
++        }
++        if (++run == pages) {
++            const uint32_t first = p + 1 - pages;
++            for (uint32_t i = 0; i < pages; i++)
++                slab->bitmap[(first + i) >> 5] |= 1u << ((first + i) & 31);
++            slab->used_pages += pages;
++            *at = first;
++            return 0;
++        }
++    }
++    return -1;
++}
++
++static void slab_put(struct mali_bo *slab, uint32_t at, uint32_t pages)
++{
++    if (!slab || !slab->bitmap)
++        return;
++    for (uint32_t i = 0; i < pages && at + i < slab->npages; i++) {
++        const uint32_t p = at + i;
++        if (slab->bitmap[p >> 5] & (1u << (p & 31))) {
++            slab->bitmap[p >> 5] &= ~(1u << (p & 31));
++            if (slab->used_pages)
++                slab->used_pages--;
++        }
++    }
++}
++
++/* A kernel BO of `bytes`, recorded in g_bos. */
++static int mali_bo_direct(struct mali_conn *c, uint64_t bytes, int *index)
++{
++    bytes = (bytes + 0xfff) & ~0xfffULL;
 +    MaliAbiBoAllocRequest req = { .bytes = bytes, .align_log2 = 12, .flags = 0 };
 +    MaliAbiHandle reply = {};
 +    kern_return_t kr = mali_call(c, kMaliAbiMethodBoAlloc, &req, sizeof(req),
 +                                 &reply, sizeof(reply));
-+    if (kr != KERN_SUCCESS || !reply.handle)
++    if (kr != KERN_SUCCESS || !reply.handle) {
++        native_mali_log("md bo fail sz=%llu kr=%x", (unsigned long long)bytes,
++                        (unsigned)kr);
 +        return -1;
-+    for (int i = 0; i < kMaliAbiMaxBo; i++) {
-+        if (!g_bos[i].handle) {
-+            g_bos[i].handle = reply.handle;
-+            g_bos[i].va = reply.va;
-+            g_bos[i].size = reply.size;
-+            g_bos[i].map = NULL;
-+            *handle = reply.handle;
-+            *va = reply.va;
-+            *size = reply.size;
-+            return 0;
-+        }
 +    }
++    for (int i = 0; i < kMaliAbiMaxBo; i++) {
++        if (g_bos[i].handle)
++            continue;
++        memset(&g_bos[i], 0, sizeof(g_bos[i]));
++        g_bos[i].handle = reply.handle;
++        g_bos[i].va = reply.va;
++        g_bos[i].size = reply.size;
++        g_bos[i].slab_index = -1;
++        *index = i;
++        return 0;
++    }
++    native_mali_log("md bo table full sz=%llu", (unsigned long long)bytes);
 +    MaliAbiHandle freeReq = { .handle = reply.handle };
 +    mali_call(c, kMaliAbiMethodBoFree, &freeReq, sizeof(freeReq), NULL, 0);
 +    return -1;
 +}
 +
++/* A kernel BO of `bytes`, its handle, VA and size. */
++// Host-pointer import (VK_EXT_external_memory_host): the kernel pins the
++// caller's pages and maps them into the GPU's VA window, so the surface a Metal
++// client renders into is the very memory its peers see. Only the shim's BO
++// table needs an entry for binds, frees and the mmap offset.
++int native_mali_import_host(int fd, void *addr, uint64_t bytes,
++                            uint32_t *handle, uint64_t *offset, uint64_t *size)
++{
++    struct mali_conn *c = conn_of_fd(fd);
++    if (!c || !addr || !bytes)
++        return -1;
++    bytes = (bytes + 0xfff) & ~0xfffULL;
++    MaliAbiBoImportRequest req = {
++        .addr = (uint64_t)(uintptr_t)addr,
++        .bytes = bytes,
++    };
++    MaliAbiHandle reply = {};
++    kern_return_t kr = mali_call(c, kMaliAbiMethodBoImport, &req, sizeof(req),
++                                 &reply, sizeof(reply));
++    if (kr != KERN_SUCCESS || !reply.handle) {
++        native_mali_log("md ih fail addr=%llx sz=%llu kr=%x",
++                        (unsigned long long)(uintptr_t)addr,
++                        (unsigned long long)bytes, (unsigned)kr);
++        return -1;
++    }
++    for (int i = 0; i < kMaliAbiMaxBo; i++) {
++        if (g_bos[i].handle)
++            continue;
++        memset(&g_bos[i], 0, sizeof(g_bos[i]));
++        g_bos[i].handle = reply.handle;
++        g_bos[i].va = reply.va;
++        g_bos[i].size = reply.size;
++        g_bos[i].slab_index = -1;
++        *handle = (uint32_t)reply.handle;
++        *offset = reply.va;
++        *size = reply.size;
++        return 0;
++    }
++    native_mali_log("md ih table full addr=%llx",
++                    (unsigned long long)(uintptr_t)addr);
++    MaliAbiHandle freeReq = { .handle = reply.handle };
++    mali_call(c, kMaliAbiMethodBoFree, &freeReq, sizeof(freeReq), NULL, 0);
++    return -1;
++}
++
++static int mali_bo_alloc_direct(struct mali_conn *c, uint64_t bytes,
++                                uint64_t *handle, uint64_t *va, uint64_t *size)
++{
++    int i = -1;
++    if (mali_bo_direct(c, bytes, &i) != 0)
++        return -1;
++    *handle = g_bos[i].handle;
++    *va = g_bos[i].va;
++    *size = g_bos[i].size;
++    return 0;
++}
++
++/* A 1 MiB slab BO with its page bitmap. */
++static int slab_new(struct mali_conn *c, uint32_t pages)
++{
++    int i = -1;
++    if (mali_bo_direct(c, (uint64_t)pages * 0x1000, &i) != 0)
++        return -1;
++    struct mali_bo *slab = &g_bos[i];
++    slab->npages = (uint32_t)(slab->size / 0x1000);
++    slab->bitmap = calloc((slab->npages + 31) / 32, sizeof(uint32_t));
++    slab->used_pages = 0;
++    if (!slab->bitmap) {
++        MaliAbiHandle req = { .handle = slab->handle };
++        mali_call(c, kMaliAbiMethodBoFree, &req, sizeof(req), NULL, 0);
++        memset(slab, 0, sizeof(*slab));
++        return -1;
++    }
++    return i;
++}
++
++static int mali_bo_alloc_sub(struct mali_conn *c, uint64_t bytes,
++                             uint64_t *handle, uint64_t *va, uint64_t *size)
++{
++    bytes = (bytes + 0xfff) & ~0xfffULL;
++    if (!bytes)
++        return -1;
++    const uint32_t pages = (uint32_t)(bytes / 0x1000);
++
++    /* Larger requests (render targets, the batch's own buffers) get a kernel
++     * BO of their own: a slab of exactly their size with one sub-allocation. */
++    if (pages > MALI_SLAB_MAX_SUB_PAGES) {
++        int i = -1;
++        if (mali_bo_direct(c, bytes, &i) != 0)
++            return -1;
++        struct mali_bo *slab = &g_bos[i];
++        slab->npages = (uint32_t)(slab->size / 0x1000);
++        slab->bitmap = calloc((slab->npages + 31) / 32, sizeof(uint32_t));
++        slab->used_pages = 0;
++        if (!slab->bitmap) {
++            MaliAbiHandle req = { .handle = slab->handle };
++            mali_call(c, kMaliAbiMethodBoFree, &req, sizeof(req), NULL, 0);
++            memset(slab, 0, sizeof(*slab));
++            return -1;
++        }
++        uint32_t at = 0;
++        if (slab_take(slab, pages, &at) != 0)
++            return -1;
++        int s = -1;
++        for (int k = 0; k < MALI_MAX_SUB; k++) {
++            if (!g_subs[k].handle) {
++                s = k;
++                break;
++            }
++        }
++        if (s < 0) {
++            slab_put(slab, at, pages);
++            return -1;
++        }
++        struct mali_sub *sub = &g_subs[s];
++        sub->handle = MALI_SUB_HANDLE_BASE + (uint32_t)s;
++        sub->slab = i;
++        sub->page = at;
++        sub->npages = pages;
++        sub->view = (struct mali_bo){
++            .handle = sub->handle,
++            .va = slab->va + (uint64_t)at * 0x1000,
++            .size = (uint64_t)pages * 0x1000,
++            .map = NULL,
++            .slab_index = i,
++            .slab_offset = at * 0x1000,
++        };
++        *handle = sub->handle;
++        *va = sub->view.va;
++        *size = sub->view.size;
++        return 0;
++    }
++
++    for (int i = 0; i < kMaliAbiMaxBo; i++) {
++        if (!g_bos[i].handle || !g_bos[i].bitmap)
++            continue;
++        uint32_t at = 0;
++        if (slab_take(&g_bos[i], pages, &at) != 0)
++            continue;
++        int s = -1;
++        for (int k = 0; k < MALI_MAX_SUB; k++) {
++            if (!g_subs[k].handle) {
++                s = k;
++                break;
++            }
++        }
++        if (s < 0) {
++            slab_put(&g_bos[i], at, pages);
++            return -1;
++        }
++        struct mali_sub *sub = &g_subs[s];
++        sub->handle = MALI_SUB_HANDLE_BASE + (uint32_t)s;
++        sub->slab = i;
++        sub->page = at;
++        sub->npages = pages;
++        sub->view = (struct mali_bo){
++            .handle = sub->handle,
++            .va = g_bos[i].va + (uint64_t)at * 0x1000,
++            .size = (uint64_t)pages * 0x1000,
++            .map = NULL,
++            .slab_index = i,
++            .slab_offset = at * 0x1000,
++        };
++        *handle = sub->handle;
++        *va = sub->view.va;
++        *size = sub->view.size;
++        return 0;
++    }
++
++    int i = slab_new(c, MALI_SLAB_PAGES);
++    if (i < 0)
++        return -1;
++    uint32_t at = 0;
++    if (slab_take(&g_bos[i], pages, &at) != 0)
++        return -1;
++    int s = -1;
++    for (int k = 0; k < MALI_MAX_SUB; k++) {
++        if (!g_subs[k].handle) {
++            s = k;
++            break;
++        }
++    }
++    if (s < 0) {
++        slab_put(&g_bos[i], at, pages);
++        return -1;
++    }
++    struct mali_sub *sub = &g_subs[s];
++    sub->handle = MALI_SUB_HANDLE_BASE + (uint32_t)s;
++    sub->slab = i;
++    sub->page = at;
++    sub->npages = pages;
++    sub->view = (struct mali_bo){
++        .handle = sub->handle,
++        .va = g_bos[i].va + (uint64_t)at * 0x1000,
++        .size = (uint64_t)pages * 0x1000,
++        .map = NULL,
++        .slab_index = i,
++        .slab_offset = at * 0x1000,
++    };
++    *handle = sub->handle;
++    *va = sub->view.va;
++    *size = sub->view.size;
++    return 0;
++}
++
 +static void mali_bo_free(struct mali_conn *c, uint64_t handle)
 +{
++    struct mali_sub *sub = sub_of(handle);
++    if (sub) {
++        if (sub->slab >= 0 && sub->slab < kMaliAbiMaxBo)
++            slab_put(&g_bos[sub->slab], sub->page, sub->npages);
++        memset(sub, 0, sizeof(*sub));
++        return;
++    }
 +    struct mali_bo *bo = bo_by_handle(handle);
 +    MaliAbiHandle req = { .handle = handle };
 +    mali_call(c, kMaliAbiMethodBoFree, &req, sizeof(req), NULL, 0);
 +    if (bo) {
 +        if (bo->map && bo->map != MAP_FAILED)
 +            munmap(bo->map, bo->size);
++        if (bo->bitmap)
++            free(bo->bitmap);
 +        memset(bo, 0, sizeof(*bo));
 +    }
 +}
@@ -466,6 +2857,73 @@ index 0000000..2a749e4
 +// layout the Linux DRM UAPI uses.
 +#define SHIM_IOC_NR(cmd) ((cmd) & 0xff)
 +
++// A failed submit names the job the GPU stopped on only if someone reads the
++// chain back: the hardware writes the exception status, first incomplete task
++// and fault pointer into the job header (words 0..3), and links jobs through
++// the Next word (word 6). Translate a GPU VA through the BO tables so the log
++// can show the client's own job chain.
++static void *shim_cpu_for_va(uint64_t va, uint64_t *avail)
++{
++    for (int i = 0; i < kMaliAbiMaxBo; i++) {
++        struct mali_bo *b = &g_bos[i];
++        if (!b->handle || !b->map || b->map == MAP_FAILED)
++            continue;
++        if (va >= b->va && va < b->va + b->size) {
++            if (avail)
++                *avail = b->va + b->size - va;
++            return (char *)b->map + (va - b->va);
++        }
++    }
++    for (int i = 0; i < MALI_MAX_SUB; i++) {
++        struct mali_sub *s = &g_subs[i];
++        if (!s->handle)
++            continue;
++        if (va >= s->view.va && va < s->view.va + s->view.size) {
++            struct mali_bo *slab = &g_bos[s->slab];
++            if (!slab->map || slab->map == MAP_FAILED)
++                continue;
++            if (avail)
++                *avail = s->view.va + s->view.size - va;
++            return (char *)slab->map + s->view.slab_offset + (va - s->view.va);
++        }
++    }
++    return NULL;
++}
++
++static void shim_dump_jc(uint64_t jc)
++{
++    native_mali_log("md jc dump head=%llx", (unsigned long long)jc);
++    uint64_t va = jc;
++    for (int job = 0; job < 16 && va; job++) {
++        uint64_t avail = 0;
++        const uint32_t *w = shim_cpu_for_va(va, &avail);
++        if (!w || avail < 0x40) {
++            native_mali_log("md jc job%d va=%llx unmapped",
++                            job, (unsigned long long)va);
++            return;
++        }
++        const uint64_t fault = ((uint64_t)w[3] << 32) | w[2];
++        const uint32_t type = (w[4] >> 1) & 0x7f;
++        const uint32_t index = (w[4] >> 16) & 0xffff;
++        const uint32_t dep1 = w[5] & 0xffff, dep2 = w[5] >> 16;
++        const uint64_t next = ((uint64_t)w[7] << 32) | w[6];
++        native_mali_log("md jc job%d va=%llx w4=%x ty=%u idx=%u dep=%u/%u st=%x inc=%x fp=%llx next=%llx",
++                        job, (unsigned long long)va, w[4], type, index, dep1, dep2,
++                        w[0], w[1], (unsigned long long)fault,
++                        (unsigned long long)next);
++        if (job == 0) {
++            for (int r = 8; r < 96; r += 8) {
++                if ((uint64_t)(r + 8) * 4 > avail)
++                    break;
++                native_mali_log("md jcw %d %08x %08x %08x %08x %08x %08x %08x %08x",
++                                r, w[r], w[r + 1], w[r + 2], w[r + 3],
++                                w[r + 4], w[r + 5], w[r + 6], w[r + 7]);
++            }
++        }
++        va = next;
++    }
++}
++
 +static int mali_ioctl_submit(struct mali_conn *c, struct drm_panfrost_submit *a)
 +{
 +    const uint32_t *in_syncs = (const uint32_t *)(uintptr_t)a->in_syncs;
@@ -487,6 +2945,25 @@ index 0000000..2a749e4
 +    MaliAbiSubmitReply reply = {};
 +    kern_return_t kr = mali_call(c, kMaliAbiMethodSubmit, &req, sizeof(req),
 +                                 &reply, sizeof(reply));
++    {
++        static unsigned mdSubLogged;
++        if (kr != KERN_SUCCESS && mdSubLogged < 10) {
++            native_mali_log("md sub FAIL pid=%d jc=%llx req=%x nbo=%u kr=%x",
++                            getpid(), (unsigned long long)a->jc, a->requirements,
++                            a->bo_handle_count, (unsigned)kr);
++            mdSubLogged++;
++            static unsigned mdJcDumped;
++            if (mdJcDumped < 2) {
++                mdJcDumped++;
++                shim_dump_jc(a->jc);
++            }
++        } else if (kr == KERN_SUCCESS && mdSubLogged < 10) {
++            native_mali_log("md sub ok jc=%llx fence=%u",
++                            (unsigned long long)a->jc,
++                            (unsigned)reply.fence);
++            mdSubLogged++;
++        }
++    }
 +    struct mali_syncobj *out = syncobj_of(a->out_sync);
 +    if (out) {
 +        out->signaled = true;
@@ -528,7 +3005,31 @@ index 0000000..2a749e4
 +    case DRM_COMMAND_BASE + DRM_PANFROST_CREATE_BO: {
 +        struct drm_panfrost_create_bo *a = arg;
 +        uint64_t handle = 0, va = 0, size = 0;
-+        if (mali_bo_alloc(c, a->size, &handle, &va, &size) != 0) {
++        if (a->flags & PANFROST_BO_HEAP) {
++            /* A tiler heap that fits the 32 MiB VA window gets real GPU
++             * memory, so fragment jobs can write tile lists. The much larger
++             * speculative heaps the driver is willing to ask for stay
++             * synthetic with no PTEs. */
++            if (a->size <= 8u * 1024 * 1024 &&
++                mali_bo_alloc_direct(c, a->size, &handle, &va, &size) == 0) {
++                native_mali_log("md heap real %llu va=%llx",
++                         (unsigned long long)a->size,
++                         (unsigned long long)va);
++                a->handle = (uint32_t)handle;
++                a->offset = va;
++                return 0;
++            }
++            struct mali_bo *bo = synth_alloc(a->size);
++            if (!bo) {
++                errno = ENOMEM;
++                return -1;
++            }
++            native_mali_log("md heap synth %llu", (unsigned long long)a->size);
++            a->handle = (uint32_t)bo->handle;
++            a->offset = bo->va;
++            return 0;
++        }
++        if (mali_bo_alloc_sub(c, a->size, &handle, &va, &size) != 0) {
 +            errno = ENOMEM;
 +            return -1;
 +        }
@@ -627,12 +3128,77 @@ index 0000000..2a749e4
 +        dst->signaled = src->signaled;
 +        return 0;
 +    }
-+    if (_IOC_NR(request) == SHIM_IOC_NR(DRM_IOCTL_SYNCOBJ_HANDLE_TO_FD) ||
-+        _IOC_NR(request) == SHIM_IOC_NR(DRM_IOCTL_SYNCOBJ_FD_TO_HANDLE) ||
-+        _IOC_NR(request) == SHIM_IOC_NR(DRM_IOCTL_SYNCOBJ_QUERY) ||
-+        _IOC_NR(request) == SHIM_IOC_NR(DRM_IOCTL_SYNCOBJ_RESET) ||
-+        _IOC_NR(request) == SHIM_IOC_NR(DRM_IOCTL_SYNCOBJ_SIGNAL) ||
-+        _IOC_NR(request) == SHIM_IOC_NR(DRM_IOCTL_SYNCOBJ_TIMELINE_SIGNAL)) {
++    if (_IOC_NR(request) == SHIM_IOC_NR(DRM_IOCTL_SYNCOBJ_QUERY)) {
++        struct drm_syncobj_timeline_array *a = arg;
++        uint64_t *handles = (uint64_t *)(uintptr_t)a->handles;
++        uint64_t *points = (uint64_t *)(uintptr_t)a->points;
++        for (uint32_t i = 0; i < a->count_handles; i++) {
++            struct mali_syncobj *s = syncobj_of((uint32_t)handles[i]);
++            // Submits are synchronous: every counter has reached every value a
++            // client waits for.
++            points[i] = s ? UINT64_MAX : 0;
++        }
++        return 0;
++    }
++    if (_IOC_NR(request) == SHIM_IOC_NR(DRM_IOCTL_SYNCOBJ_RESET)) {
++        struct drm_syncobj_array *a = arg;
++        uint64_t *handles = (uint64_t *)(uintptr_t)a->handles;
++        for (uint32_t i = 0; i < a->count_handles; i++) {
++            struct mali_syncobj *s = syncobj_of((uint32_t)handles[i]);
++            if (s) {
++                s->signaled = false;
++                s->point = 0;
++            }
++        }
++        return 0;
++    }
++    if (_IOC_NR(request) == SHIM_IOC_NR(DRM_IOCTL_SYNCOBJ_SIGNAL)) {
++        struct drm_syncobj_array *a = arg;
++        uint64_t *handles = (uint64_t *)(uintptr_t)a->handles;
++        for (uint32_t i = 0; i < a->count_handles; i++) {
++            struct mali_syncobj *s = syncobj_of((uint32_t)handles[i]);
++            if (s) {
++                s->signaled = true;
++                if (!s->point)
++                    s->point = 1;
++            }
++        }
++        return 0;
++    }
++    if (_IOC_NR(request) == SHIM_IOC_NR(DRM_IOCTL_SYNCOBJ_TIMELINE_SIGNAL)) {
++        struct drm_syncobj_timeline_array *a = arg;
++        uint64_t *handles = (uint64_t *)(uintptr_t)a->handles;
++        uint64_t *points = (uint64_t *)(uintptr_t)a->points;
++        for (uint32_t i = 0; i < a->count_handles; i++) {
++            struct mali_syncobj *s = syncobj_of((uint32_t)handles[i]);
++            if (s) {
++                s->signaled = true;
++                s->point = points ? points[i] : 0;
++            }
++        }
++        return 0;
++    }
++    if (_IOC_NR(request) == SHIM_IOC_NR(DRM_IOCTL_SYNCOBJ_HANDLE_TO_FD)) {
++        struct drm_syncobj_handle *a = arg;
++        // A real, always-ready descriptor: the submits are synchronous, so an
++        // exported fence is already signalled and /dev/null polls ready.
++        int fd = open("/dev/null", O_RDONLY | O_CLOEXEC);
++        if (fd < 0)
++            return -1;
++        a->fd = fd;
++        return 0;
++    }
++    if (_IOC_NR(request) == SHIM_IOC_NR(DRM_IOCTL_SYNCOBJ_FD_TO_HANDLE)) {
++        struct drm_syncobj_handle *a = arg;
++        // panvk_queue_transfer_sync puts the signal syncobj in `handle` before
++        // importing the exported fence: everything is complete by now, signal it.
++        struct mali_syncobj *dst = syncobj_of(a->handle);
++        if (dst) {
++            dst->signaled = true;
++            if (!dst->point)
++                dst->point = 1;
++        }
++        a->handle = 0;
 +        return 0;
 +    }
 +
@@ -772,6 +3338,11 @@ index 0000000..2a749e4
 +    struct mali_conn *c = conn_of_fd(fd);
 +    if (!c)
 +        return -EBADF;
++    struct mali_bo *synth = synth_of(handle);
++    if (synth) {
++        memset(synth, 0, sizeof(*synth));
++        return 0;
++    }
 +    mali_bo_free(c, handle);
 +    return 0;
 +}
@@ -967,6 +3538,55 @@ index 0000000..2a749e4
 +    return real(path, flags, mode);
 +}
 +
++/* Fake fds must survive os_dupfd_cloexec()'s fcntl(F_DUPFD_CLOEXEC) and the
++ * following F_GETFD/F_SETFD, otherwise vkCreateDevice's second pan_kmod
++ * device gets fd -1. */
++int fcntl(int fd, int cmd, ...)
++{
++    struct mali_conn *c = conn_of_fd(fd);
++    if (c) {
++        switch (cmd) {
++        case F_DUPFD:
++        case F_DUPFD_CLOEXEC:
++            return mali_conn_alias(c);
++        case F_GETFD:
++            return FD_CLOEXEC;
++        case F_SETFD:
++            return 0;
++        case F_GETFL:
++            return O_RDWR;
++        case F_SETFL:
++            return 0;
++        default:
++            errno = EINVAL;
++            return -1;
++        }
++    }
++    int (*real)(int, int, ...) = (int (*)(int, int, ...))real_symbol("fcntl");
++    if (!real) {
++        errno = ENOSYS;
++        return -1;
++    }
++    va_list ap;
++    va_start(ap, cmd);
++    long arg = va_arg(ap, long);
++    va_end(ap);
++    return real(fd, cmd, arg);
++}
++
++int dup(int fd)
++{
++    struct mali_conn *c = conn_of_fd(fd);
++    if (c)
++        return mali_conn_alias(c);
++    int (*real)(int) = (int (*)(int))real_symbol("dup");
++    if (!real) {
++        errno = ENOSYS;
++        return -1;
++    }
++    return real(fd);
++}
++
 +int native_stat(const char *path, struct stat *sb) __asm("_stat$INODE64");
 +int native_stat(const char *path, struct stat *sb)
 +{
@@ -994,6 +3614,22 @@ index 0000000..2a749e4
 +            errno = EINVAL;
 +            return MAP_FAILED;
 +        }
++        if (bo->slab_index >= 0) {
++            struct mali_bo *slab = &g_bos[bo->slab_index];
++            if (!slab->map || slab->map == MAP_FAILED) {
++                mach_vm_address_t any = 0;
++                mach_vm_size_t mapLen = slab->size;
++                kern_return_t kr = IOConnectMapMemory64(c->conn,
++                    mali_abi_mmap_type(slab->handle), mach_task_self(), &any,
++                    &mapLen, kIOMapAnywhere);
++                if (kr != KERN_SUCCESS) {
++                    errno = ENOMEM;
++                    return MAP_FAILED;
++                }
++                slab->map = (void *)(uintptr_t)any;
++            }
++            return (char *)slab->map + bo->slab_offset;
++        }
 +        if (bo->map && bo->map != MAP_FAILED)
 +            return bo->map;
 +        mach_vm_address_t any = 0;
@@ -1020,12 +3656,107 @@ index 0000000..2a749e4
 +    return real(addr, len, prot, flags, fd, offset);
 +}
 +
++/* diag686/701: copy a GPU VA range into a host buffer for diagnostics, mapping
++ * the backing BO (or its slab) on demand. Returns 0 on success. The lookup is
++ * a containing-range search, not the exact-base bo_by_offset(): the tiler
++ * heap's vertex arrays sit at base+0x10000, not at a BO base. */
++int native_mali_read_gpu_va(int fd, uint64_t va, void *out, uint64_t n)
++{
++    struct mali_conn *c = conn_of_fd(fd);
++    if (!c || !out || !n)
++        return -1;
++    struct mali_bo *bo = NULL;
++    for (int i = 0; i < kMaliAbiMaxBo; i++) {
++        if (g_bos[i].handle && va >= g_bos[i].va && va < g_bos[i].va + g_bos[i].size) {
++            bo = &g_bos[i];
++            break;
++        }
++    }
++    if (!bo) {
++        for (int i = 0; i < MALI_MAX_SUB; i++) {
++            if (g_subs[i].handle && va >= g_subs[i].view.va &&
++                va < g_subs[i].view.va + g_subs[i].view.size) {
++                bo = &g_subs[i].view;
++                break;
++            }
++        }
++    }
++    if (!bo)
++        return -1;
++    uint64_t off = va - bo->va;
++    if (off >= bo->size)
++        return -1;
++    if (off + n > bo->size)
++        n = bo->size - off;
++    void *base = NULL;
++    if (bo->slab_index >= 0) {
++        struct mali_bo *slab = &g_bos[bo->slab_index];
++        if (!slab->map || slab->map == MAP_FAILED) {
++            mach_vm_address_t any = 0;
++            mach_vm_size_t len = slab->size;
++            if (IOConnectMapMemory64(c->conn, mali_abi_mmap_type(slab->handle),
++                                     mach_task_self(), &any, &len,
++                                     kIOMapAnywhere) != KERN_SUCCESS)
++                return -1;
++            slab->map = (void *)(uintptr_t)any;
++        }
++        base = (char *)slab->map + bo->slab_offset;
++    } else {
++        if (!bo->map || bo->map == MAP_FAILED) {
++            mach_vm_address_t any = 0;
++            mach_vm_size_t len = bo->size;
++            if (IOConnectMapMemory64(c->conn, mali_abi_mmap_type(bo->handle),
++                                     mach_task_self(), &any, &len,
++                                     kIOMapAnywhere) != KERN_SUCCESS)
++                return -1;
++            bo->map = (void *)(uintptr_t)any;
++        }
++        base = bo->map;
++    }
++    /* diag701: drop this CPU's stale lines before reading GPU-written memory.
++     * libSystem's sys_dcache_flush only cleans (writes back); DC CIVAC by line
++     * invalidates, which is what a GPU->CPU read needs on this non-coherent
++     * part. The read is for diagnostics only, so per-line EL0 maintenance is
++     * fine here. */
++    {
++        const uintptr_t from = (uintptr_t)base + off;
++        const uintptr_t end = from + n;
++        for (uintptr_t p = from & ~(uintptr_t)63; p < end; p += 64)
++            __asm__ volatile("dc civac, %0" : : "r"(p) : "memory");
++        __asm__ volatile("dsb sy" : : : "memory");
++    }
++    memcpy(out, (char *)base + off, (size_t)n);
++    return 0;
++}
++
++/* A sub-allocation's mapping is its slab's: an unmap of a range inside a slab
++ * must keep the slab mapped, or the other sub-allocations (and the slab's own
++ * later use) fault. The slab is released with the process. */
++int munmap(void *addr, size_t len)
++{
++    for (int i = 0; i < kMaliAbiMaxBo; i++) {
++        struct mali_bo *slab = &g_bos[i];
++        if (!slab->handle || !slab->bitmap || !slab->map ||
++            slab->map == MAP_FAILED)
++            continue;
++        const char *base = (const char *)slab->map;
++        if ((const char *)addr >= base && (const char *)addr < base + slab->size)
++            return 0;
++    }
++    int (*real)(void *, size_t) =
++        (int (*)(void *, size_t))real_symbol("munmap");
++    if (!real) {
++        errno = ENOSYS;
++        return -1;
++    }
++    return real(addr, len);
++}
++
 +int close(int fd)
 +{
 +    struct mali_conn *c = conn_of_fd(fd);
 +    if (c) {
-+        IOServiceClose(c->conn);
-+        memset(c, 0, sizeof(*c));
++        mali_conn_release(c);
 +        return 0;
 +    }
 +    int (*real)(int) = (int (*)(int))real_symbol("close");
@@ -1035,8 +3766,718 @@ index 0000000..2a749e4
 +    }
 +    return real(fd);
 +}
+diff --git a/src/panfrost/vulkan/panvk_apple_entrypoints.c b/src/panfrost/vulkan/panvk_apple_entrypoints.c
+new file mode 100644
+index 0000000..ac29db0
+--- /dev/null
++++ b/src/panfrost/vulkan/panvk_apple_entrypoints.c
+@@ -0,0 +1,277 @@
++/*
++ * Mach-O has no ELF-style weak-undefined-as-NULL semantics: a table slot
++ * initialised with a weak-imported function that is not implemented points
++ * at a lazy-binding stub, not NULL, so the runtime's "fill the gaps from the
++ * common entrypoints" pass skips it and the first call jumps through an
++ * unresolved symbol.
++ *
++ * Define the generic physical-device entrypoints that panvk leaves to
++ * vk_common on Apple, so the generated dispatch table never stores a stub.
++ */
++#ifdef __APPLE__
++
++#include "vk_common_entrypoints.h"
++
++extern void panvk_GetPhysicalDeviceQueueFamilyProperties2(
++   VkPhysicalDevice physicalDevice, uint32_t *pQueueFamilyPropertyCount,
++   VkQueueFamilyProperties2 *pQueueFamilyProperties);
++extern void panvk_GetPhysicalDeviceMemoryProperties2(
++   VkPhysicalDevice physicalDevice,
++   VkPhysicalDeviceMemoryProperties2 *pMemoryProperties);
++extern void panvk_GetPhysicalDeviceFormatProperties2(
++   VkPhysicalDevice physicalDevice, VkFormat format,
++   VkFormatProperties2 *pFormatProperties);
++extern VkResult panvk_GetPhysicalDeviceImageFormatProperties2(
++   VkPhysicalDevice physicalDevice,
++   const VkPhysicalDeviceImageFormatInfo2 *pImageFormatInfo,
++   VkImageFormatProperties2 *pImageFormatProperties);
++extern void panvk_GetPhysicalDeviceSparseImageFormatProperties2(
++   VkPhysicalDevice physicalDevice,
++   const VkPhysicalDeviceSparseImageFormatInfo2 *pFormatInfo,
++   uint32_t *pPropertyCount, VkSparseImageFormatProperties2 *pProperties);
++extern void panvk_GetPhysicalDeviceExternalBufferProperties(
++   VkPhysicalDevice physicalDevice,
++   const VkPhysicalDeviceExternalBufferInfo *pExternalBufferInfo,
++   VkExternalBufferProperties *pExternalBufferProperties);
++
++VKAPI_ATTR void VKAPI_CALL
++panvk_GetPhysicalDeviceFeatures(VkPhysicalDevice physicalDevice,
++                                VkPhysicalDeviceFeatures *pFeatures)
++{
++   vk_common_GetPhysicalDeviceFeatures(physicalDevice, pFeatures);
++}
++
++VKAPI_ATTR void VKAPI_CALL
++panvk_GetPhysicalDeviceFeatures2(VkPhysicalDevice physicalDevice,
++                                 VkPhysicalDeviceFeatures2 *pFeatures)
++{
++   vk_common_GetPhysicalDeviceFeatures2(physicalDevice, pFeatures);
++}
++
++VKAPI_ATTR void VKAPI_CALL
++panvk_GetPhysicalDeviceFeatures2KHR(VkPhysicalDevice physicalDevice,
++                                    VkPhysicalDeviceFeatures2 *pFeatures)
++{
++   vk_common_GetPhysicalDeviceFeatures2(physicalDevice, pFeatures);
++}
++
++VKAPI_ATTR void VKAPI_CALL
++panvk_GetPhysicalDeviceProperties(VkPhysicalDevice physicalDevice,
++                                  VkPhysicalDeviceProperties *pProperties)
++{
++   vk_common_GetPhysicalDeviceProperties(physicalDevice, pProperties);
++}
++
++// Host-page import accepts any page-aligned pointer; the XNU driver pins the
++// range at page granularity (VK_EXT_external_memory_host).
++static void
++panvk_fill_host_pointer_properties(VkPhysicalDeviceProperties2 *pProperties)
++{
++   for (VkBaseOutStructure *s = (VkBaseOutStructure *)pProperties->pNext; s;
++        s = s->pNext) {
++      if (s->sType ==
++          VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_MEMORY_HOST_PROPERTIES_EXT) {
++         ((VkPhysicalDeviceExternalMemoryHostPropertiesEXT *)s)
++            ->minImportedHostPointerAlignment = 4096;
++      }
++   }
++}
++
++VKAPI_ATTR void VKAPI_CALL
++panvk_GetPhysicalDeviceProperties2(VkPhysicalDevice physicalDevice,
++                                   VkPhysicalDeviceProperties2 *pProperties)
++{
++   vk_common_GetPhysicalDeviceProperties2(physicalDevice, pProperties);
++   panvk_fill_host_pointer_properties(pProperties);
++}
++
++VKAPI_ATTR void VKAPI_CALL
++panvk_GetPhysicalDeviceProperties2KHR(VkPhysicalDevice physicalDevice,
++                                      VkPhysicalDeviceProperties2 *pProperties)
++{
++   vk_common_GetPhysicalDeviceProperties2(physicalDevice, pProperties);
++   panvk_fill_host_pointer_properties(pProperties);
++}
++
++VKAPI_ATTR void VKAPI_CALL
++panvk_GetPhysicalDeviceFormatProperties(VkPhysicalDevice physicalDevice,
++                                        VkFormat format,
++                                        VkFormatProperties *pFormatProperties)
++{
++   vk_common_GetPhysicalDeviceFormatProperties(physicalDevice, format,
++                                               pFormatProperties);
++}
++
++VKAPI_ATTR void VKAPI_CALL
++panvk_GetPhysicalDeviceFormatProperties2KHR(
++   VkPhysicalDevice physicalDevice, VkFormat format,
++   VkFormatProperties2 *pFormatProperties)
++{
++   panvk_GetPhysicalDeviceFormatProperties2(physicalDevice, format,
++                                            pFormatProperties);
++}
++
++VKAPI_ATTR VkResult VKAPI_CALL
++panvk_GetPhysicalDeviceImageFormatProperties(
++   VkPhysicalDevice physicalDevice, VkFormat format, VkImageType type,
++   VkImageTiling tiling, VkImageUsageFlags usage, VkImageCreateFlags flags,
++   VkImageFormatProperties *pImageFormatProperties)
++{
++   return vk_common_GetPhysicalDeviceImageFormatProperties(
++      physicalDevice, format, type, tiling, usage, flags,
++      pImageFormatProperties);
++}
++
++VKAPI_ATTR VkResult VKAPI_CALL
++panvk_GetPhysicalDeviceImageFormatProperties2KHR(
++   VkPhysicalDevice physicalDevice,
++   const VkPhysicalDeviceImageFormatInfo2 *pImageFormatInfo,
++   VkImageFormatProperties2 *pImageFormatProperties)
++{
++   return panvk_GetPhysicalDeviceImageFormatProperties2(
++      physicalDevice, pImageFormatInfo, pImageFormatProperties);
++}
++
++VKAPI_ATTR void VKAPI_CALL
++panvk_GetPhysicalDeviceQueueFamilyProperties(
++   VkPhysicalDevice physicalDevice, uint32_t *pQueueFamilyPropertyCount,
++   VkQueueFamilyProperties *pQueueFamilyProperties)
++{
++   vk_common_GetPhysicalDeviceQueueFamilyProperties(
++      physicalDevice, pQueueFamilyPropertyCount, pQueueFamilyProperties);
++}
++
++VKAPI_ATTR void VKAPI_CALL
++panvk_GetPhysicalDeviceQueueFamilyProperties2KHR(
++   VkPhysicalDevice physicalDevice, uint32_t *pQueueFamilyPropertyCount,
++   VkQueueFamilyProperties2 *pQueueFamilyProperties)
++{
++   panvk_GetPhysicalDeviceQueueFamilyProperties2(
++      physicalDevice, pQueueFamilyPropertyCount, pQueueFamilyProperties);
++}
++
++VKAPI_ATTR void VKAPI_CALL
++panvk_GetPhysicalDeviceMemoryProperties(
++   VkPhysicalDevice physicalDevice,
++   VkPhysicalDeviceMemoryProperties *pMemoryProperties)
++{
++   vk_common_GetPhysicalDeviceMemoryProperties(physicalDevice,
++                                               pMemoryProperties);
++}
++
++VKAPI_ATTR void VKAPI_CALL
++panvk_GetPhysicalDeviceMemoryProperties2KHR(
++   VkPhysicalDevice physicalDevice,
++   VkPhysicalDeviceMemoryProperties2 *pMemoryProperties)
++{
++   panvk_GetPhysicalDeviceMemoryProperties2(physicalDevice, pMemoryProperties);
++}
++
++VKAPI_ATTR void VKAPI_CALL
++panvk_GetPhysicalDeviceSparseImageFormatProperties(
++   VkPhysicalDevice physicalDevice, VkFormat format, VkImageType type,
++   VkSampleCountFlagBits samples, VkImageUsageFlags usage,
++   VkImageTiling tiling, uint32_t *pPropertyCount,
++   VkSparseImageFormatProperties *pProperties)
++{
++   vk_common_GetPhysicalDeviceSparseImageFormatProperties(
++      physicalDevice, format, type, samples, usage, tiling, pPropertyCount,
++      pProperties);
++}
++
++VKAPI_ATTR void VKAPI_CALL
++panvk_GetPhysicalDeviceSparseImageFormatProperties2KHR(
++   VkPhysicalDevice physicalDevice,
++   const VkPhysicalDeviceSparseImageFormatInfo2 *pFormatInfo,
++   uint32_t *pPropertyCount, VkSparseImageFormatProperties2 *pProperties)
++{
++   panvk_GetPhysicalDeviceSparseImageFormatProperties2(
++      physicalDevice, pFormatInfo, pPropertyCount, pProperties);
++}
++
++VKAPI_ATTR void VKAPI_CALL
++panvk_GetPhysicalDeviceExternalFenceProperties(
++   VkPhysicalDevice physicalDevice,
++   const VkPhysicalDeviceExternalFenceInfo *pExternalFenceInfo,
++   VkExternalFenceProperties *pExternalFenceProperties)
++{
++   vk_common_GetPhysicalDeviceExternalFenceProperties(
++      physicalDevice, pExternalFenceInfo, pExternalFenceProperties);
++}
++
++VKAPI_ATTR void VKAPI_CALL
++panvk_GetPhysicalDeviceExternalFencePropertiesKHR(
++   VkPhysicalDevice physicalDevice,
++   const VkPhysicalDeviceExternalFenceInfo *pExternalFenceInfo,
++   VkExternalFenceProperties *pExternalFenceProperties)
++{
++   vk_common_GetPhysicalDeviceExternalFenceProperties(
++      physicalDevice, pExternalFenceInfo, pExternalFenceProperties);
++}
++
++VKAPI_ATTR void VKAPI_CALL
++panvk_GetPhysicalDeviceExternalSemaphoreProperties(
++   VkPhysicalDevice physicalDevice,
++   const VkPhysicalDeviceExternalSemaphoreInfo *pExternalSemaphoreInfo,
++   VkExternalSemaphoreProperties *pExternalSemaphoreProperties)
++{
++   vk_common_GetPhysicalDeviceExternalSemaphoreProperties(
++      physicalDevice, pExternalSemaphoreInfo, pExternalSemaphoreProperties);
++}
++
++VKAPI_ATTR void VKAPI_CALL
++panvk_GetPhysicalDeviceExternalSemaphorePropertiesKHR(
++   VkPhysicalDevice physicalDevice,
++   const VkPhysicalDeviceExternalSemaphoreInfo *pExternalSemaphoreInfo,
++   VkExternalSemaphoreProperties *pExternalSemaphoreProperties)
++{
++   vk_common_GetPhysicalDeviceExternalSemaphoreProperties(
++      physicalDevice, pExternalSemaphoreInfo, pExternalSemaphoreProperties);
++}
++
++VKAPI_ATTR void VKAPI_CALL
++panvk_GetPhysicalDeviceExternalBufferPropertiesKHR(
++   VkPhysicalDevice physicalDevice,
++   const VkPhysicalDeviceExternalBufferInfo *pExternalBufferInfo,
++   VkExternalBufferProperties *pExternalBufferProperties)
++{
++   panvk_GetPhysicalDeviceExternalBufferProperties(
++      physicalDevice, pExternalBufferInfo, pExternalBufferProperties);
++}
++
++VKAPI_ATTR VkResult VKAPI_CALL
++panvk_GetPhysicalDeviceToolProperties(
++   VkPhysicalDevice physicalDevice, uint32_t *pToolCount,
++   VkPhysicalDeviceToolProperties *pToolProperties)
++{
++   return vk_common_GetPhysicalDeviceToolProperties(physicalDevice, pToolCount,
++                                                    pToolProperties);
++}
++
++VKAPI_ATTR VkResult VKAPI_CALL
++panvk_GetPhysicalDeviceToolPropertiesEXT(
++   VkPhysicalDevice physicalDevice, uint32_t *pToolCount,
++   VkPhysicalDeviceToolProperties *pToolProperties)
++{
++   return vk_common_GetPhysicalDeviceToolProperties(physicalDevice, pToolCount,
++                                                    pToolProperties);
++}
++
++VKAPI_ATTR VkDeviceSize VKAPI_CALL
++panvk_GetPhysicalDeviceDescriptorSizeEXT(VkPhysicalDevice physicalDevice,
++                                         VkDescriptorType descriptorType)
++{
++   return vk_common_GetPhysicalDeviceDescriptorSizeEXT(physicalDevice,
++                                                       descriptorType);
++}
++
++VKAPI_ATTR VkResult VKAPI_CALL
++panvk_GetPhysicalDeviceCalibrateableTimeDomainsKHR(
++   VkPhysicalDevice physicalDevice, uint32_t *pTimeDomainCount,
++   VkTimeDomainKHR *pTimeDomains)
++{
++   return vk_common_GetPhysicalDeviceCalibrateableTimeDomainsKHR(
++      physicalDevice, pTimeDomainCount, pTimeDomains);
++}
++
++#endif /* __APPLE__ */
+\ No newline at end of file
+diff --git a/src/panfrost/vulkan/panvk_cmd_draw.h b/src/panfrost/vulkan/panvk_cmd_draw.h
+index dbf8914..3192f3b 100644
+--- a/src/panfrost/vulkan/panvk_cmd_draw.h
++++ b/src/panfrost/vulkan/panvk_cmd_draw.h
+@@ -96,6 +96,8 @@ struct panvk_rendering_state {
+ #if PAN_ARCH < 9
+       uint32_t bo_count;
+       struct pan_kmod_bo *bos[(MAX_RTS * PANVK_MAX_PLANES) + 2];
++#endif
++#if PAN_ARCH < 10
+       bool needs_load;
+       bool needs_store;
+ #endif
+diff --git a/src/panfrost/vulkan/panvk_device.h b/src/panfrost/vulkan/panvk_device.h
+index 635ac8c..4b582ae 100644
+--- a/src/panfrost/vulkan/panvk_device.h
++++ b/src/panfrost/vulkan/panvk_device.h
+@@ -36,7 +36,10 @@
+  * and 18 attributes per vertex (16 user attributes, 2 specials)
+  */
+ 
+-#define PANVK_JM_MAX_VERTICES_INDIRECT                (2000000)
++// The XNU driver backs a real BO of up to 8 MiB (scatter-gather); the IDVS
++// varying buffer must be real: the GPU writes it, and a 144 MiB synthetic BO
++// (no PTEs) faults on the first IDVS draw.
++#define PANVK_JM_MAX_VERTICES_INDIRECT                (30000)
+ #define PANVK_JM_MAX_PER_VTX_ATTRIBUTES_INDIRECT_SIZE (18 * 4)
+ 
+ struct panvk_precomp_cache;
+diff --git a/src/panfrost/vulkan/panvk_device_memory.c b/src/panfrost/vulkan/panvk_device_memory.c
+index f52e87f..d2d69a9 100644
+--- a/src/panfrost/vulkan/panvk_device_memory.c
++++ b/src/panfrost/vulkan/panvk_device_memory.c
+@@ -105,7 +105,30 @@ panvk_AllocateMemory(VkDevice _device,
+    if (fd_info && !fd_info->handleType)
+       fd_info = NULL;
+ 
+-   if (fd_info) {
++   const VkImportMemoryHostPointerInfoEXT *host_info =
++      vk_find_struct_const(pAllocateInfo->pNext,
++                           IMPORT_MEMORY_HOST_POINTER_INFO_EXT);
++
++   if (host_info && !host_info->handleType)
++      host_info = NULL;
++
++   if (host_info && !fd_info) {
++      if (host_info->handleType !=
++          VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT ||
++          !host_info->pHostPointer) {
++         result = panvk_error(device, VK_ERROR_INVALID_EXTERNAL_HANDLE);
++         goto err_destroy_mem;
++      }
++
++      mem->bo = pan_kmod_bo_import_host(device->kmod.dev,
++                                        host_info->pHostPointer,
++                                        pAllocateInfo->allocationSize);
++      if (!mem->bo) {
++         result = panvk_error(device, VK_ERROR_INVALID_EXTERNAL_HANDLE);
++         goto err_destroy_mem;
++      }
++      mem->host_import = host_info->pHostPointer;
++   } else if (fd_info) {
+       assert(
+          fd_info->handleType == VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT ||
+          fd_info->handleType == VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT);
+@@ -332,6 +355,12 @@ panvk_MapMemory2KHR(VkDevice _device, const VkMemoryMapInfoKHR *pMemoryMapInfo,
+                           size, (unsigned)(sizeof(size_t) * 8));
+    }
+ 
++   if (mem->host_import) {
++      mem->addr.host = mem->host_import;
++      *ppData = (char *)mem->host_import + offset;
++      return VK_SUCCESS;
++   }
++
+    /* From the Vulkan 1.2.194 spec:
+     *
+     *    "memory must not be currently host mapped"
+@@ -379,7 +408,7 @@ panvk_UnmapMemory2KHR(VkDevice _device,
+       if (reserved == MAP_FAILED)
+          return panvk_errorf(device, VK_ERROR_MEMORY_MAP_FAILED,
+                              "Failed to reserve VA on unmap.");
+-   } else {
++   } else if (!mem->host_import) {
+       ASSERTED int ret = os_munmap(mem->addr.host, pan_kmod_bo_size(mem->bo));
+       assert(!ret);
+    }
+@@ -517,3 +546,19 @@ panvk_GetDeviceMemoryOpaqueCaptureAddress(
+ 
+    return memory->addr.dev;
+ }
++
++VKAPI_ATTR VkResult VKAPI_CALL
++panvk_GetMemoryHostPointerPropertiesEXT(
++   VkDevice _device, VkExternalMemoryHandleTypeFlagBits handleType,
++   const void *pHostPointer, VkMemoryHostPointerPropertiesEXT *pProperties)
++{
++   VK_FROM_HANDLE(panvk_device, device, _device);
++
++   if (handleType != VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT)
++      return panvk_error(device, VK_ERROR_INVALID_EXTERNAL_HANDLE);
++
++   /* Host pages are pinned by the kernel and mapped into the GPU's window, so
++    * every memory type accepts them (the pages are already host visible). */
++   pProperties->memoryTypeBits = 0xffu;
++   return VK_SUCCESS;
++}
+diff --git a/src/panfrost/vulkan/panvk_device_memory.h b/src/panfrost/vulkan/panvk_device_memory.h
+index 6fc545b..4f946f5 100644
+--- a/src/panfrost/vulkan/panvk_device_memory.h
++++ b/src/panfrost/vulkan/panvk_device_memory.h
+@@ -20,6 +20,10 @@ struct panvk_device_memory {
+       void *host;
+    } addr;
+ 
++   /* VK_EXT_external_memory_host: the caller's pages, which vkMapMemory
++    * reports back as they are. */
++   void *host_import;
++
+    struct {
+       /* Don't use this pointer, it's only to have user memory dumped when
+        * PANVK_DEBUG=dump. */
+diff --git a/src/panfrost/vulkan/panvk_instance.c b/src/panfrost/vulkan/panvk_instance.c
+index ac8be25..4cc8af1 100644
+--- a/src/panfrost/vulkan/panvk_instance.c
++++ b/src/panfrost/vulkan/panvk_instance.c
+@@ -10,6 +10,8 @@
+  */
+ 
+ #include "util/build_id.h"
++
++extern void native_mali_log(const char *fmt, ...);
+ #include "panvk_drirc.h"
+ #include "util/mesa-blake3.h"
+ #include "util/os_misc.h"
+@@ -135,9 +137,14 @@ panvk_physical_device_try_create(struct vk_instance *vk_instance,
+    struct panvk_instance *instance =
+       container_of(vk_instance, struct panvk_instance, vk);
+ 
++   native_mali_log("pv try nodes=%x bus=%u",
++                   (unsigned)drm_device->available_nodes,
++                   (unsigned)drm_device->bustype);
+    if (!(drm_device->available_nodes & (1 << DRM_NODE_RENDER)) ||
+-       drm_device->bustype != DRM_BUS_PLATFORM)
++       drm_device->bustype != DRM_BUS_PLATFORM) {
++      native_mali_log("pv try reject");
+       return VK_ERROR_INCOMPATIBLE_DRIVER;
++   }
+ 
+    struct panvk_physical_device *device =
+       vk_zalloc(&instance->vk.alloc, sizeof(*device), 8,
+@@ -146,6 +153,7 @@ panvk_physical_device_try_create(struct vk_instance *vk_instance,
+       return panvk_error(instance, VK_ERROR_OUT_OF_HOST_MEMORY);
+ 
+    VkResult result = panvk_physical_device_init(device, instance, drm_device);
++   native_mali_log("pv try init rc=%d", (int)result);
+    if (result != VK_SUCCESS) {
+       vk_free(&instance->vk.alloc, device);
+       return result;
+@@ -221,7 +229,12 @@ panvk_CreateInstance(const VkInstanceCreateInfo *pCreateInfo,
+    }
+ 
+    unsigned build_id_len = build_id_length(note);
++#ifdef __APPLE__
++   /* A Mach-O LC_UUID is 16 bytes; copy_build_id_to_sha1() pads it. */
++   if (build_id_len < 16) {
++#else
+    if (build_id_len < BUILD_ID_EXPECTED_HASH_LENGTH) {
++#endif
+       return panvk_errorf(NULL, VK_ERROR_INITIALIZATION_FAILED,
+                           "build-id too short.  It needs to be a SHA");
+    }
+diff --git a/src/panfrost/vulkan/panvk_macros.h b/src/panfrost/vulkan/panvk_macros.h
+index 09253ff..1267d06 100644
+--- a/src/panfrost/vulkan/panvk_macros.h
++++ b/src/panfrost/vulkan/panvk_macros.h
+@@ -52,6 +52,9 @@ panvk_catch_indirect_alloc_failure(VkResult error)
+       case 7:                                                                  \
+          panvk_arch_name(name, v7)(__VA_ARGS__);                               \
+          break;                                                                \
++      case 9:                                                                  \
++         panvk_arch_name(name, v9)(__VA_ARGS__);                               \
++         break;                                                                \
+       case 10:                                                                 \
+          panvk_arch_name(name, v10)(__VA_ARGS__);                              \
+          break;                                                                \
+@@ -78,6 +81,9 @@ panvk_catch_indirect_alloc_failure(VkResult error)
+       case 7:                                                                  \
+          ret = panvk_arch_name(name, v7)(__VA_ARGS__);                         \
+          break;                                                                \
++      case 9:                                                                  \
++         ret = panvk_arch_name(name, v9)(__VA_ARGS__);                         \
++         break;                                                                \
+       case 10:                                                                 \
+          ret = panvk_arch_name(name, v10)(__VA_ARGS__);                        \
+          break;                                                                \
+diff --git a/src/panfrost/vulkan/panvk_mempool.c b/src/panfrost/vulkan/panvk_mempool.c
+index 75b243a..6e4411f 100644
+--- a/src/panfrost/vulkan/panvk_mempool.c
++++ b/src/panfrost/vulkan/panvk_mempool.c
+@@ -261,6 +261,18 @@ panvk_pool_get_bo_handles(struct panvk_pool *pool, uint32_t *handles)
+       handles[idx++] = pan_kmod_bo_handle(bo->bo);
+ }
+ 
++void
++panvk_pool_get_bos(struct panvk_pool *pool, struct pan_kmod_bo **bos)
++{
++   unsigned idx = 0;
++
++   list_for_each_entry(struct panvk_priv_bo, bo, &pool->bos, node)
++      bos[idx++] = bo->bo;
++
++   list_for_each_entry(struct panvk_priv_bo, bo, &pool->big_bos, node)
++      bos[idx++] = bo->bo;
++}
++
+ void
+ panvk_pool_flush_maps(struct panvk_pool *pool)
+ {
+diff --git a/src/panfrost/vulkan/panvk_mempool.h b/src/panfrost/vulkan/panvk_mempool.h
+index 0e7a6ce..bc24b9d 100644
+--- a/src/panfrost/vulkan/panvk_mempool.h
++++ b/src/panfrost/vulkan/panvk_mempool.h
+@@ -107,6 +107,8 @@ panvk_pool_num_bos(struct panvk_pool *pool)
+ 
+ void panvk_pool_get_bo_handles(struct panvk_pool *pool, uint32_t *handles);
+ 
++void panvk_pool_get_bos(struct panvk_pool *pool, struct pan_kmod_bo **bos);
++
+ void panvk_pool_flush_maps(struct panvk_pool *pool);
+ void panvk_pool_invalidate_maps(struct panvk_pool *pool);
+ 
+diff --git a/src/panfrost/vulkan/panvk_physical_device.c b/src/panfrost/vulkan/panvk_physical_device.c
+index a5549a6..e1f88cc 100644
+--- a/src/panfrost/vulkan/panvk_physical_device.c
++++ b/src/panfrost/vulkan/panvk_physical_device.c
+@@ -65,6 +65,9 @@
+ 
+ PER_ARCH_FUNCS(6);
+ PER_ARCH_FUNCS(7);
++/* The board's GPU is a Mali-G57 MC2: JM architecture 9. Without this line the v9 entrypoints above are never
++ * declared and panvk_arch_dispatch() fails to compile for arch 9. */
++PER_ARCH_FUNCS(9);
+ PER_ARCH_FUNCS(10);
+ PER_ARCH_FUNCS(12);
+ PER_ARCH_FUNCS(13);
+@@ -126,20 +129,20 @@ get_drm_device_ids(struct panvk_physical_device *device,
+ {
+    struct stat st;
+ 
+-   if (stat(drm_device->nodes[DRM_NODE_RENDER], &st)) {
+-      return vk_errorf(instance, VK_ERROR_INITIALIZATION_FAILED,
+-                       "failed to query render node stat");
+-   }
+-
+-   device->drm.render_rdev = st.st_rdev;
++   (void)instance;
++   /* Darwin: the libdrm stand-in hands out a pseudo render node (MALI_DEVICE_PATH) that is not a real device
++    * node, and the ICD's stat() resolves to libSystem, not to the stand-in's native_stat - diag656's probe
++    * printed `pv stat /dev/dri/renderD128 rc=-1 errno=2` in a run whose device creation succeeded, so the stat
++    * always fails here. Upstream turns that into VK_ERROR_INITIALIZATION_FAILED, which loses the physical
++    * device and reaches Metal as `device refused: Vulkan(-3)`. Leave the ids at 0 instead (diag656 did, and had
++    * zero refusals): nothing here uses them for display or lease work. Do NOT substitute a non-zero synthetic
++    * rdev - diag658 tried one and every client process lost its device, while the render server still worked. */
++   if (stat(drm_device->nodes[DRM_NODE_RENDER], &st) == 0)
++      device->drm.render_rdev = st.st_rdev;
+ 
+    if (drm_device->available_nodes & (1 << DRM_NODE_PRIMARY)) {
+-      if (stat(drm_device->nodes[DRM_NODE_PRIMARY], &st)) {
+-         return vk_errorf(instance, VK_ERROR_INITIALIZATION_FAILED,
+-                          "failed to query primary node stat");
+-      }
+-
+-      device->drm.primary_rdev = st.st_rdev;
++      if (stat(drm_device->nodes[DRM_NODE_PRIMARY], &st) == 0)
++         device->drm.primary_rdev = st.st_rdev;
+    }
+ 
+    return VK_SUCCESS;
+@@ -412,6 +415,7 @@ panvk_physical_device_init(struct panvk_physical_device *device,
+       }
+       break;
+ 
++   case 9: /* Valhall JM (jm-v9 series): the board's Mali-G57 MC2 */
+    case 10:
+    case 12:
+    case 13:
+diff --git a/src/panfrost/vulkan/panvk_vX_cmd_frame_shaders.c b/src/panfrost/vulkan/panvk_vX_cmd_frame_shaders.c
+index 3bd5eda..dc3d780 100644
+--- a/src/panfrost/vulkan/panvk_vX_cmd_frame_shaders.c
++++ b/src/panfrost/vulkan/panvk_vX_cmd_frame_shaders.c
+@@ -746,12 +746,20 @@ cmd_emit_dcd(struct panvk_cmd_buffer *cmdbuf,
+       cfg.maximum_z = 1.0;
+       cfg.shader.resources = res_table.gpu | res_table_size;
+       cfg.shader.shader = panvk_priv_mem_dev_addr(shader->spd);
++#if PAN_ARCH >= 10
+       cfg.shader.thread_storage = cmdbuf->state.gfx.tsd;
++#else
++      cfg.shader.thread_storage = 0;
++#endif
+       cfg.shader.fau_count = sizeof(struct panvk_fb_sysvals) / FAU_WORD_SIZE;
+       cfg.shader.fau = faus.gpu;
+ #endif
++#if PAN_ARCH >= 10
+       cfg.flags_2.write_mask = rt_written;
+       cfg.flags_2.read_mask = rt_read;
++#else
++      cfg.flags_1.render_target_mask |= rt_written | rt_read;
++#endif
+ #if PAN_ARCH >= 11
+       cfg.flags_2.no_shader_depth_read =
+          !(locations_read & BITFIELD_BIT(FRAG_RESULT_DEPTH));
+diff --git a/src/panfrost/vulkan/panvk_vX_device.c b/src/panfrost/vulkan/panvk_vX_device.c
+index 5e54c68..49e8291 100644
+--- a/src/panfrost/vulkan/panvk_vX_device.c
++++ b/src/panfrost/vulkan/panvk_vX_device.c
+@@ -12,6 +12,8 @@
+ 
+ #include "drm-uapi/panthor_drm.h"
+ 
++extern void native_mali_log(const char *fmt, ...);
++
+ #include "vk_cmd_enqueue_entrypoints.h"
+ #include "vk_common_entrypoints.h"
+ #include "vk_drm_syncobj.h"
+@@ -333,6 +335,7 @@ panvk_per_arch(create_device)(struct panvk_physical_device *physical_device,
+                               const VkAllocationCallbacks *pAllocator,
+                               VkDevice *pDevice)
+ {
++   native_mali_log("cd enter arch=%d", PAN_ARCH);
+    struct panvk_instance *instance =
+       to_panvk_instance(physical_device->vk.instance);
+    VkResult result;
+@@ -375,6 +378,7 @@ panvk_per_arch(create_device)(struct panvk_physical_device *physical_device,
+ 
+    result = vk_device_init(&device->vk, &physical_device->vk, &dispatch_table,
+                            pCreateInfo, pAllocator);
++   native_mali_log("cd vkinit rc=%d", (int)result);
+    if (result != VK_SUCCESS)
+       goto err_free_dev;
+ 
+@@ -398,10 +402,12 @@ panvk_per_arch(create_device)(struct panvk_physical_device *physical_device,
+       physical_device->kmod.dev->flags, &device->kmod.allocator);
+ 
+    if (!device->kmod.dev) {
++      native_mali_log("cd kmod NULL");
+       result = panvk_errorf(instance, VK_ERROR_OUT_OF_HOST_MEMORY,
+                             "cannot create device");
+       goto err_finish_dev;
+    }
++   native_mali_log("cd kmod ok");
+ 
+    if (PANVK_DEBUG(TRACE) || PANVK_DEBUG(SYNC) || PANVK_DEBUG(DUMP)) {
+       device->debug.decode_ctx = pandecode_create_context(false);
+@@ -420,9 +426,11 @@ panvk_per_arch(create_device)(struct panvk_physical_device *physical_device,
+                          user_va_start, user_va_end - user_va_start);
+ 
+    if (!device->kmod.vm) {
++      native_mali_log("cd vm NULL");
+       result = panvk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
+       goto err_destroy_kdev;
+    }
++   native_mali_log("cd vm ok");
+ 
+ #if PAN_ARCH >= 10
+    const struct drm_panthor_csif_info *csif_info =
+@@ -491,10 +499,17 @@ panvk_per_arch(create_device)(struct panvk_physical_device *physical_device,
+ #endif
+ 
+ #if PAN_ARCH <= 9
++   /* diag734: back to 8 MiB. The 1/4/8 MiB mmap failures were all the
++    * scanout/BO-handle-1 collision in the kernel's clientMemoryForType (type 1
++    * was routed to the scanout descriptor), not wired memory: diag733 fixed it
++    * and every BO - including a real heap - now maps with 0 ENOMEM. The tiler's
++    * 8-level hierarchy wants the room upstream gives it, so restore 8 MiB now
++    * that the handle collision is gone. */
+    result = panvk_priv_bo_create(
+-      device, 128 * 1024 * 1024,
+-      PAN_KMOD_BO_FLAG_NO_MMAP | PAN_KMOD_BO_FLAG_ALLOC_ON_FAULT,
++      device, 8 * 1024 * 1024,
++      PAN_KMOD_BO_FLAG_ALLOC_ON_FAULT,
+       VK_SYSTEM_ALLOCATION_SCOPE_DEVICE, &device->tiler_heap);
++   native_mali_log("cd tiler rc=%d", (int)result);
+    if (result != VK_SUCCESS)
+       goto err_free_priv_bos;
+ 
+@@ -503,6 +518,7 @@ panvk_per_arch(create_device)(struct panvk_physical_device *physical_device,
+       PANVK_JM_MAX_VERTICES_INDIRECT * PANVK_JM_MAX_PER_VTX_ATTRIBUTES_INDIRECT_SIZE,
+       PAN_KMOD_BO_FLAG_NO_MMAP | PAN_KMOD_BO_FLAG_ALLOC_ON_FAULT,
+       VK_SYSTEM_ALLOCATION_SCOPE_DEVICE, &device->indirect_varying_buffer);
++   native_mali_log("cd ivb rc=%d", (int)result);
+    if (result != VK_SUCCESS)
+       goto err_free_priv_bos;
+ #endif
+@@ -511,6 +527,7 @@ panvk_per_arch(create_device)(struct panvk_physical_device *physical_device,
+       device, pan_sample_positions_buffer_size(),
+       panvk_device_adjust_bo_flags(device, PAN_KMOD_BO_FLAG_WB_MMAP),
+       VK_SYSTEM_ALLOCATION_SCOPE_DEVICE, &device->sample_positions);
++   native_mali_log("cd sp rc=%d", (int)result);
+    if (result != VK_SUCCESS)
+       goto err_free_priv_bos;
+ 
+@@ -557,6 +574,7 @@ panvk_per_arch(create_device)(struct panvk_physical_device *physical_device,
+ #endif
+ 
+    result = panvk_meta_init(device);
++   native_mali_log("cd meta rc=%d", (int)result);
+    if (result != VK_SUCCESS)
+       goto err_free_draw_ctx;
+ 
+@@ -577,6 +595,7 @@ panvk_per_arch(create_device)(struct panvk_physical_device *physical_device,
+    }
+ 
+    result = panvk_per_arch(utrace_context_init)(device);
++   native_mali_log("cd utrace rc=%d", (int)result);
+    if (result != VK_SUCCESS)
+       goto err_finish_queues;
+ 
+@@ -587,6 +606,7 @@ panvk_per_arch(create_device)(struct panvk_physical_device *physical_device,
+ #endif
+ 
+    *pDevice = panvk_device_to_handle(device);
++   native_mali_log("cd done");
+    return VK_SUCCESS;
+ 
+ err_finish_queues:
 diff --git a/src/panfrost/vulkan/panvk_vX_physical_device.c b/src/panfrost/vulkan/panvk_vX_physical_device.c
-index 29e3972..ddd6b7c 100644
+index 29e3972..8298eef 100644
 --- a/src/panfrost/vulkan/panvk_vX_physical_device.c
 +++ b/src/panfrost/vulkan/panvk_vX_physical_device.c
 @@ -9,7 +9,9 @@
@@ -1048,6 +4489,168 @@ index 29e3972..ddd6b7c 100644
 +#endif
  
  #include "git_sha1.h"
+ 
+@@ -163,6 +165,12 @@ panvk_per_arch(get_physical_device_extensions)(
+       .EXT_extended_dynamic_state3 = true,
+       .EXT_external_memory_acquire_unmodified = true,
+       .EXT_external_memory_dma_buf = true,
++      // Host-pointer import is implemented here and in the kernel (kMaliAbiMethodBoImport pins the caller's pages).
++      // It was off because the Metal runtime's host-memory path ended the render server: that was the EL0 read of
++      // CTR_EL0 in the cache-maintenance helper this path calls, which trapped (SIGILL) and is fixed to a 64-byte
++      // line. Without it, a client's no-copy buffers are refused and CoreAnimation's decoded layer images never
++      // reach the GPU, which is what a black composite looks like (diag619-621).
++      .EXT_external_memory_host = true,
+       .EXT_global_priority = true,
+       .EXT_global_priority_query = true,
+       .EXT_graphics_pipeline_library = true,
+@@ -378,7 +386,7 @@ panvk_per_arch(get_physical_device_features)(
+       .storagePushConstant8 = true,
+       .shaderBufferInt64Atomics = PAN_ARCH >= 9,
+       .shaderSharedInt64Atomics = PAN_ARCH >= 9,
+-      .shaderFloat16 = PAN_ARCH >= 10,
++      .shaderFloat16 = PAN_ARCH >= 9,
+       .shaderInt8 = true,
+       /* In theory, update-after-bind is supported on bifrost, but the
+        * descriptor limits would be too low for the descriptorIndexing feature.
+@@ -764,6 +772,11 @@ get_api_version()
+    if (PAN_ARCH >= 10)
+       return VK_MAKE_API_VERSION(0, 1, 4, VK_HEADER_VERSION);
+ 
++   /* v9 shares the v10+ descriptor/compiler/sync2/dynamic-rendering
++    * implementation and implements the core commands through JM. */
++   if (PAN_ARCH >= 9)
++      return VK_MAKE_API_VERSION(0, 1, 3, VK_HEADER_VERSION);
++
+    return VK_MAKE_API_VERSION(0, 1, 0, VK_HEADER_VERSION);
+ }
+ 
+@@ -781,6 +794,8 @@ panvk_per_arch(get_physical_device_properties)(
+    const struct panvk_instance *instance,
+    const struct panvk_physical_device *device, struct vk_properties *properties)
+ {
++   extern void native_mali_log(const char *fmt, ...);
++   native_mali_log("pv props9 enter");
+    unsigned max_tib_size = pan_query_tib_size(device->model);
+    const unsigned max_cbuf_format = 16; /* R32G32B32A32 */
+ 
+@@ -809,6 +824,7 @@ panvk_per_arch(get_physical_device_properties)(
+       pointSizeRangeMax = 4095.9375;
+    }
+ 
++   native_mali_log("pv9 a");
+    *properties = (struct vk_properties){
+       .apiVersion = get_api_version(),
+       .driverVersion = vk_get_driver_version(),
+@@ -1284,6 +1300,7 @@ panvk_per_arch(get_physical_device_properties)(
+       .schedulingControlsFlags =
+          VK_PHYSICAL_DEVICE_SCHEDULING_CONTROLS_SHADER_CORE_COUNT_ARM,
+    };
++   native_mali_log("pv9 b");
+ 
+    snprintf(properties->deviceName, sizeof(properties->deviceName), "%s",
+             device->name);
+@@ -1373,9 +1390,11 @@ panvk_per_arch(get_physical_device_properties)(
+    STATIC_ASSERT(sizeof(instance->driver_build_sha) >= VK_UUID_SIZE);
+    memcpy(properties->optimalTilingLayoutUUID, instance->driver_build_sha,
+           VK_UUID_SIZE);
++   native_mali_log("pv9 tail");
+ 
+    if (PANVK_DEBUG(STARTUP)) {
+       mesa_logi("%s (%s) %s", properties->driverName, properties->deviceName,
+                 properties->driverInfo);
+    }
++   native_mali_log("pv props9 done");
+ }
+diff --git a/src/panfrost/vulkan/panvk_vX_shader.c b/src/panfrost/vulkan/panvk_vX_shader.c
+index 082b1d7..9fd164d 100644
+--- a/src/panfrost/vulkan/panvk_vX_shader.c
++++ b/src/panfrost/vulkan/panvk_vX_shader.c
+@@ -999,7 +999,30 @@ panvk_compile_nir(struct panvk_device *dev, nir_shader *nir,
+    assert(input.fau_consts.max_amount <= ARRAY_SIZE(shader->info.fau_consts));
+ 
+    struct util_dynarray binary = UTIL_DYNARRAY_INIT;
++   {
++      extern void native_mali_log(const char *fmt, ...);
++      static unsigned v9NirLogged;
++      nir_function_impl *impl = nir_shader_get_entrypoint(nir);
++      if (v9NirLogged < 12 && impl) {
++         native_mali_log("v9 nir stage=%u out=%llx in=%llx instrs=%u",
++                         nir->info.stage,
++                         (unsigned long long)nir->info.outputs_written,
++                         (unsigned long long)nir->info.inputs_read,
++                         (unsigned)exec_list_length(&impl->body));
++         v9NirLogged++;
++      }
++   }
+    pan_shader_compile(nir, &input, &binary, &shader->info);
++   {
++      extern void native_mali_log(const char *fmt, ...);
++      static unsigned v9CompLogged;
++      if (v9CompLogged < 12) {
++         native_mali_log("v9 comp stage=%u bin=%u gpu=%llx", nir->info.stage,
++                         (unsigned)util_dynarray_num_elements(&binary, uint8_t),
++                         (unsigned long long)input.gpu_id);
++         v9CompLogged++;
++      }
++   }
+ 
+    /* Propagate potential additional FAU values into the panvk info struct. */
+    /* FAU consts are pushed as 32bit values, but total_count is for 64bit
+@@ -1340,6 +1363,19 @@ panvk_compile_shader(struct panvk_device *dev,
+    struct panvk_physical_device *phys_dev =
+       to_panvk_physical_device(dev->vk.physical);
+ 
++   {
++      extern void native_mali_log(const char *fmt, ...);
++      static unsigned v9InNirLogged;
++      nir_function_impl *impl0 = nir_shader_get_entrypoint(info->nir);
++      if (v9InNirLogged < 12 && impl0) {
++         native_mali_log("v9 innir stage=%u instrs=%u out=%llx in=%llx",
++                         info->stage, (unsigned)exec_list_length(&impl0->body),
++                         (unsigned long long)info->nir->info.outputs_written,
++                         (unsigned long long)info->nir->info.inputs_read);
++         v9InNirLogged++;
++      }
++   }
++
+    struct panvk_shader *shader;
+    VkResult result;
+ 
+diff --git a/src/util/cache_ops_aarch64.c b/src/util/cache_ops_aarch64.c
+index d56ab8a..3c0d48d 100644
+--- a/src/util/cache_ops_aarch64.c
++++ b/src/util/cache_ops_aarch64.c
+@@ -29,9 +29,15 @@
+ static uint32_t
+ get_ctr_el0(void)
+ {
++#if defined(__APPLE__)
++   /* The iOS kernel traps EL0 reads of CTR_EL0. Apple arm64 cores use
++    * 128-byte data cache lines, so report CWG = DminLine = 128. */
++   return (5u << 24) | (5u << 16);
++#else
+    uint32_t ctr_el0;
+    __asm("mrs\t%x0, ctr_el0" : "=r"(ctr_el0));
+    return ctr_el0;
++#endif
+ }
+ 
+ static uint32_t
+diff --git a/src/util/meson.build b/src/util/meson.build
+index 8175995..7530a7c 100644
+--- a/src/util/meson.build
++++ b/src/util/meson.build
+@@ -311,8 +311,10 @@ deps_for_libmesa_util = [
+   idep_mesautilformat,
+ ]
+ 
+-if dep_libdrm.found()
++if dep_libdrm.found() or host_machine.system() == 'darwin'
+   files_mesa_util += files('u_sync_provider.c', 'u_sync_provider.h')
++endif
++if dep_libdrm.found()
+   deps_for_libmesa_util += dep_libdrm
+ endif
  
 diff --git a/src/vulkan/runtime/vk_image.c b/src/vulkan/runtime/vk_image.c
 index f5e6764..3b50ce0 100644
