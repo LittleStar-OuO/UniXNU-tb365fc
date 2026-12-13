@@ -1049,7 +1049,19 @@ struct MaliDevice {
         // (see submitAndWait). diag697 had bit14 on but no flush id; diag699
         // cleared bit14 instead. This is the first run with the vendor's bit14
         // plus the flush id the reference requires.
-        const uint32_t jscfg = 0x5000u | (((uint32_t)type & 0xfu) << 8);
+        // diag746 A/B: boot-arg mali-no-flush-reduction=1 clears ENABLE_FLUSH_REDUCTION
+        // (bit14) so every job flushes the caches fully. The YCbCr convert (compute)
+        // writes a storage image the composite (fragment) samples; if flush reduction
+        // wrongly skips the flush between them on this port, the fragment reads stale
+        // zeros (the black wallpaper). 0x1000 keeps END_FLUSH_CLEAN, drops reduction.
+        static int noFlushReduction = -1;
+        if (noFlushReduction < 0) {
+            int on = 0;
+            PE_parse_boot_argn("mali-no-flush-reduction", &on, sizeof on);
+            noFlushReduction = on == 1;
+        }
+        const uint32_t cfgBase = noFlushReduction ? 0x1000u : 0x5000u;
+        const uint32_t jscfg = cfgBase | (((uint32_t)type & 0xfu) << 8);
         const bool done = submitAndWait(gpu, headVa, shader, jscfg, raw, jsst,
                                         slot);
         static unsigned d2rLogged;
