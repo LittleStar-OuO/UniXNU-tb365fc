@@ -243,32 +243,12 @@ bool allocGpuMem(GpuMem &m, size_t len)
 // A BO's pages need not be physically contiguous: the GPU's page tables map it
 // 4 KiB at a time, so real workloads (a 24 MiB render target, a tiler heap) fit
 // a fragmented physical pool that a contiguous allocation of that size cannot.
-// diag725: clean+invalidate a BO's real pages to the point of coherency by
-// PHYSICAL address, the way the hardware-verified reference (Dracen-W/Mali-G52
-// NativeMaliXnuBuffers::flushSpansPhysical) does. A virtual-address flush
-// (diag708) only reaches the CPU's view of whatever mapping it was given; the
-// non-coherent GPU reads the wired pages themselves, so the clean has to name
-// them by PA. getPhysicalSegment() is per-segment; flush each contiguous run.
-void flushGpuMemPhysical(GpuMem &m, size_t len)
-{
-    IOByteCount segLen = 0;
-    for (size_t off = 0; off < len;) {
-        const uint64_t pa =
-            m.desc->getPhysicalSegment(off, &segLen, kIOMemoryMapperNone);
-        size_t run = segLen & ~(size_t)0xfff;
-        if (run > len - off) {
-            run = len - off;
-        }
-        if (!pa || run == 0) {
-            return;
-        }
-        for (size_t done = 0; done < run; done += 0x400000) {
-            const size_t chunk = (run - done) > 0x400000 ? 0x400000 : (run - done);
-            flush_dcache64((addr64_t)(pa + done), (unsigned)chunk, 1);
-        }
-        off += run;
-    }
-}
+// diag731: flushGpuMemPhysical (a getPhysicalSegment() loop, diag725) is removed.
+// It was the only boAlloc-path change between the working diag724/725 and the
+// failing diag726-730, and on a kIOMemoryKernelUserShared descriptor it left the
+// BO in a state where the later IOConnectMapMemory64 failed with ENOMEM (diag730:
+// even 1 MiB). The plain virtual-address clean/flush in boAlloc is what diag724
+// used and what mapped every BO.
 
 bool allocGpuMemPages(GpuMem &m, size_t len)
 {
@@ -741,12 +721,19 @@ struct MaliDevice {
             if (bo[i].mem.cpu) {
                 bzero(bo[i].mem.cpu, bytes);
                 bo[i].mem.desc->performOperation(kIOMemoryIncoherentIOFlush, 0, bytes);
-                // diag725: with the reference-style allocation (inTaskWithPhysicalMask,
-                // no kIOMemoryKernelUserShared) getBytesNoCopy() is the wired page
-                // itself, so the bzero above reaches the pages the GPU reads. Flush
-                // them to PoC by PHYSICAL address, as the reference does; the old
-                // virtual-address clean (diag708) only covered the CPU mapping.
-                flushGpuMemPhysical(bo[i].mem, bytes);
+                // diag731: back to diag724's virtual-address clean+invalidate.
+                // diag725's flushGpuMemPhysical (a getPhysicalSegment() loop over
+                // the descriptor) is the ONLY boAlloc-path change between the
+                // working diag724/725 and the failing diag726-730. On a
+                // kIOMemoryKernelUserShared descriptor that loop appears to leave
+                // the descriptor in a state where the later
+                // IOConnectMapMemory64 of the same BO fails with ENOMEM (diag730
+                // proved size is irrelevant: even 1 MiB fails). diag724 did not
+                // loop getPhysicalSegment here and mapped every BO; diag725 used
+                // a different (inTaskWithPhysicalMask) allocation and tolerated
+                // it. Use the plain VA clean/flush again.
+                clean_dcache64((addr64_t)(uintptr_t)bo[i].mem.cpu, (unsigned)bytes, 0);
+                flush_dcache64((addr64_t)(uintptr_t)bo[i].mem.cpu, (unsigned)bytes, 0);
             }
             // diag706: diag705 proved the kernel's getBytesNoCopy() view and the
             // user/GPU view of this BO are different memory (the kernel zeroed
