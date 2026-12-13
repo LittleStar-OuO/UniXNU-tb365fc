@@ -1654,6 +1654,30 @@ diag725（WriteCombineCache + inTaskWithPhysicalMask）: cd tiler rc=0（侥幸�
   ⇒ IOKit/mach 映射资源问题（需清状态/全断电或改 shim 映射方式）；len/pa0 异常 ⇒ descriptor 损坏。
 - **环境假说的验证手段（待做）**：完整断电（非重启）后再刷 diag724 同款，或重启后先跑一次 diag724 观察
   是否恢复——若断电/冷启后 diag731 也能起来，坐实状态退化。
+
+**★★★★★ diag732 探针定位到真正的根因：scanout type 与 BO handle=1 冲突（决定性）。**
+- **diag732 探针 `d2cm` 一次都没打印**，但 mmap 仍 ENOMEM。⇒ `clientMemoryForType` **根本没被
+  当成 BO 请求**——它命中了**别的分支**。
+- **调用序列**：`sel=2`(BoAlloc) → `d2bo ok`(1MB) → `md heap real` → **`sel=4`(BoFree)** →
+  `cd tiler rc=-1` → `mmap 1MB ENOMEM`。第一个 BO 分配成功，随后 mmap 失败并释放。
+- **根因**：BO handle = `index+1`，**第一个 BO（tiler heap）handle = 1**。shim 用
+  `IOConnectMapMemory64(type = handle = 1)` 映射。而内核 `clientMemoryForType` 有
+  `if (type == 0x40000000u || type == 1)` 的 **scanout 分支**——**type=1 撞上了！**
+  - 于是 handle=1 的 heap mmap 被路由到 **scanout 描述符**（`native_gop_handoff_memory()`），
+    而不是 heap BO。
+  - **display 未就绪**时该函数返回 NULL → `kIOReturnNotReady` → mmap ENOMEM → 设备 OutOfMemory
+    （diag726-732 全是这个）。
+  - **display 就绪**时（diag724/725）返回显示表面描述符 → mmap "成功"但 heap **映射到了显示表面**
+    而非真实内存 → **渲染必黑**！
+- **⇒ 这一个 bug 同时解释了「设备 OOM」和「渲染黑屏」**——之前追的 shadow/大小/分配/flush 全是旁支。
+- **为何 diag724/725"成功"**：display 先就绪，heap 映射到 scanout 表面（16MB），设备能起来、GPU 能提交，
+  但 tiler heap 用的是显示表面内存 → tile list 写进显示表面 → 画面被覆盖/黑。diag725 的 `gop: scanout
+  mapped` 正是这个时刻。
+- **插件确认**：`NativeMaliMetalPlugin.mm` 用 `MALI_MAP_SCANOUT = 0x40000000`（`mali_uapi.h`）映射
+  scanout，**从不用 type=1**。所以 `|| type == 1` 是纯错误别名。
+- **diag733 修复**：`clientMemoryForType` 的 scanout 分支去掉 `|| type == 1`，只认 `0x40000000`。
+  ⇒ type=1 现在明确是 BO handle 1，heap mmap 落到真实 BO。这是**第一个同时针对 OOM 和黑屏的修复**。
+
 - **原厂 tiler heap 是 GROW_ON_GPF（按需增长）**：`mali_kbase_mt6835.ko` 字符串含
   `BASE_MEM_GROW_ON_GPF`、`KBASE_JD_TILER_HEAP_CHUNK_ALLOC`、`GPU allocation attempted with
   BASE_MEM_GROW_ON_GPF but extension == 0`，符号 `mali_mmu_page_fault_grow`/`kbase_mem_grow_gpu_mapping`。
