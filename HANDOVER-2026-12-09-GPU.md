@@ -1734,6 +1734,33 @@ v9 vabuf 210000: 00000000 3f800000 00000000 3f800000 ... ← VS 真实输出的�
   - **重要**：这不影响「GPU 渲染管线已验证打通」这一结论——diag733/734 已实证 GPU 设备创建、heap 映射、
     VS 执行、tiler 产出真实几何全部正常。
 
+**★★★ diag735：修正 `validateSwap` 的 '&BGA' 行宽（送显上屏的关键修复）。**
+- **`validateSwap` 在我们的源码里**（`UniXNU/drivers/GopFramebuffer/NativeLegacyDisplay.cpp:662`），
+  **不是冻结二进制**！`reason=4` 由 line 684 设：`native_legacy_surface_bounds(width,height,stride,...)`
+  里 `stride < width*4` 返回 0（`NativeLegacyRequest.h:35`）。
+- **根因**：CA 的 '&BGA'（0x26424741）压缩拼写**把像素宽当行宽报告**——1600 宽 BGRA 表面
+  `native_legacy_surface_stride` 读回 **1600**，但 allocation=16449536=**6400×2560+64KiB** 证明真实
+  行宽是 **6400**。插件渲染时已修正（`NativeBridgeMetalFrontend.mm:3544`
+  `if(!row||row<w*4)row=w*4; // the compressed spelling reports the pixel width in its row field`），
+  但内核 `validateSwap`/copy 用原始 1600 → `stride<width*4` → 全部 reason=4 拒绝。
+- **diag735 修复**（GopFramebuffer `687a2f5`）：新增 `native_legacy_effective_stride()`——当
+  `reportedStride < width*4` 且 `allocation >= width*4*height` 时，真实 stride = `width*4`。在
+  `validateSwap` 的接受判定和 transfer 路径的 `sourceStride` 都用它，使边界检查、copy 与 GPU 实际写入一致。
+- **构建注意**：`build-xnu-4k-baseline.sh` 有 **source-hash 门**（`build-report.json` 的
+  `source_sha256` 必须匹配）；改了 `NativeLegacyDisplay.cpp` 必须**先重跑 `build-display-archive.py`**
+  更新 report，再 `unixnu build kernel`，否则报 "Rebuild the owned Legacy archive after changing ..."。
+- **参考项目（用户提供，均已克隆到 tmp/）**：
+  - `open-mapple/mapple_gpu_mali`（= viva-gpu 衍生）：**同款 Mali Valhall on XNU**，`docs/uapi.md` 明确
+    "frames go through IOSurface and AppleCLCD"（与我们同架构）；`driver/metal/VMLayer.m` 是 CAMetalLayer
+    调优（drawable 数/displaySync），靠系统 CAMetalDrawable。其 `IOSurfaceGetBytesPerRow` 直接信任
+    真实 bpr（没碰到 '&BGA' 1600 bug）。
+  - `Dracen-W/UniXNU-merlinx`（MT6768）：**OVL0 硬件双缓冲** + `gpuWrote()` GPU fence（`FME_CPL`），
+    其 `native_legacy_surface_bounds` 同样有 `stride<width*4` 拒绝——但 MT6768 CA 表面行宽正确，不触发。
+  - `Nik300/ios-viva`（SM7150，无 GPU 纯 CPU 渲染）：**自建 `IOCoreSurfaceRoot`+`AppleCLCD`** 显示栈，
+    `SweetSurface` 信任 `IOSurfaceBytesPerRow`，绕过原始驱动。是我们若走"自建显示栈"路线的参考。
+- **结论**：我们的情形（CA 的 '&BGA' 报 1600）用 diag735 的 stride 归一是最小、正确的修复。若 diag735
+  能让 `dswap acc` 增长、面板出画面，则送显打通；否则考虑自建 CAMetalLayer（参考 mapple/ios-viva）。
+
 - **原厂 tiler heap 是 GROW_ON_GPF（按需增长）**：`mali_kbase_mt6835.ko` 字符串含
   `BASE_MEM_GROW_ON_GPF`、`KBASE_JD_TILER_HEAP_CHUNK_ALLOC`、`GPU allocation attempted with
   BASE_MEM_GROW_ON_GPF but extension == 0`，符号 `mali_mmu_page_fault_grow`/`kbase_mem_grow_gpu_mapping`。
