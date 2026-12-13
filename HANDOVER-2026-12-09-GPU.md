@@ -1761,6 +1761,22 @@ v9 vabuf 210000: 00000000 3f800000 00000000 3f800000 ... ← VS 真实输出的�
 - **结论**：我们的情形（CA 的 '&BGA' 报 1600）用 diag735 的 stride 归一是最小、正确的修复。若 diag735
   能让 `dswap acc` 增长、面板出画面，则送显打通；否则考虑自建 CAMetalLayer（参考 mapple/ios-viva）。
 
+**★★★ diag735 踩坑：`unixnu build` 把 GopFramebuffer submodule 重置回 pinned 467a298，修复丢失。**
+- **现象**：diag735 仍 `dswap rej rs=4`、`drej stride=1600`。反汇编 kernel 里的 `validateSwap` 证实
+  跑的是**旧代码**（`cmp stride, width<<2` 直接拒绝）。
+- **根因**：`scripts/unixnu/feeds.py` 的 `update_submodules()` 执行
+  `git submodule update --init --recursive`，把 `drivers/GopFramebuffer` 重置到**超级项目记录的 commit**
+  `467a298`。我在 submodule 里的 `687a2f5`（stride 修复）是 detached commit，被重置掉。
+- **之前会话也踩过**：reflog 显示 `ac842d8`（12-11 "take the surface stride the compositor really uses"）
+  是同样的修复，同样被 reset；而且那个实现有 bug（`nativeSurfaceStride` 两个分支都 `return stride`，
+  实际没改）。
+- **持久化修复**：在 **UniXNU 超级项目**里 `git add drivers/GopFramebuffer && commit`，把记录的 submodule
+  pointer 推进到 `687a2f5`（超级项目 `8155390`）。之后 `git submodule update` 会保留 `687a2f5`。
+  （superproject 有 `fork` 远程 = 我们自己的。）
+- **教训（写死）**：改 submodule（GopFramebuffer/Mali 等）后，**必须在超级项目 UniXNU 里提交 pointer
+  更新**，否则每次 `unixnu build`/`fetch` 都会重置回 pinned commit，改动静默丢失。
+- **diag736**：submodule pointer 已更新到 `687a2f5`，重编 archive + kernel，验证 `dswap acc` 是否增长。
+
 - **原厂 tiler heap 是 GROW_ON_GPF（按需增长）**：`mali_kbase_mt6835.ko` 字符串含
   `BASE_MEM_GROW_ON_GPF`、`KBASE_JD_TILER_HEAP_CHUNK_ALLOC`、`GPU allocation attempted with
   BASE_MEM_GROW_ON_GPF but extension == 0`，符号 `mali_mmu_page_fault_grow`/`kbase_mem_grow_gpu_mapping`。
