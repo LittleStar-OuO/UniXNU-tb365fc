@@ -2019,6 +2019,21 @@ device ready = 6                 ← 设备全创建
   自生成，不在 QC metallib 里，需从 `bind::ycbcr_convert_module` 生成处导出）；③ 对比 Apple 语义（`ycbcr.rs` 有详尽 M4/M3 实测）。
 - **复位/安全**：diag744 于 22:24:33 启动、22:35:26 自动回 fastboot；boot-arg 只读诊断，不碰复位；Android a 槽完好。
 
+**★★★ diag745：YCbCr 转换确实以全尺寸 427×427 dispatch 执行了（不是没跑/尺寸错），但仍黑——收敛到转换执行/同步层。**
+- 把 PanVK `v9 dispatch` 日志上限从「前 8 条」改为「前 8 条 + 任一大 dispatch（groupCount≥64）」，日志出现
+  **`v9 dispatch total=22 count=427x427x1`**（= 3416/8，正是 3416×3416 壁纸的 YCbCr 转换全尺寸 dispatch）。
+  同批还有 `16000x1x1 / 18522x1x1 / 4096x1x1 / 2139x1x1`（APL/亮度分析等 compute）。
+- **转换命令序列正确**（`ycbcr.rs:564-592`）：`cmd_update_buffer`(shape) → `cmd_copy_buffer`(两平面→staging) →
+  `word_fill`(zeros) → **`Barrier::everything().record`** → bind pipeline → bind sets → `cmd_dispatch(427,427,1)`。
+  即 **copy→compute 之间确有全屏障**，转换按全尺寸执行、输入已拷贝。
+- **但壁纸仍黑**（`wb id=9/id=10 ff000000`，dscan bright 4121）。⇒ 黑屏在**转换执行本身**：① PanVK v9 的
+  storage-image 写入或 transfer→compute / compute→fragment 的屏障在硬件上未真正生效（compute 读到 0 staging 或合成采样到 0）；
+  ② 或转换 math 用真实字节算出 0（但 math 已逐行核对正确，且 Apple 实测通过，可能性低）。
+- **⇒ 下一步（二选一）**：**(A)** 在 metal2vulkan 的 YCbCrConvert 路径加 GPU 回读（`vkCmdCopyImageToBuffer` 转换后的
+  storage image 几个 texel），确认是 0 还是有色——区分「转换产出黑」vs「合成采样黑」；**(B)** 若确为 PanVK v9 屏障问题，
+  在 PanVK compute 路径加更重的 `vkCmdPipelineBarrier`（STORAGE_WRITE→SHADER_READ）验证。这需要重建 Rust bridge（A）或再改 ICD（B）。
+- **复位/安全**：diag745 于 22:55:45 启动、23:06:41 自动回 fastboot；只改 ICD 日志，不碰复位；Android a 槽完好。
+
 ## 0.3 历史推导过程（613→627，含被后续实验否证的中间结论；当前结论见 0.0–0.2）
 
 在 `renderCommandEncoderWithDescriptor` 里把显示面 pass 强制 `loadAction=Clear, clearColor=(0,1,0,1)`
