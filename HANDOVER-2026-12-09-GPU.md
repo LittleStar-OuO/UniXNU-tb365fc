@@ -1991,6 +1991,21 @@ device ready = 6                 ← 设备全创建
 - **marker 机制**：ngpu-init(PID1) 三处路径都写不进（/private/var/ngpu 只读挂载，/var/tmp /tmp 可能 tmpfs 未挂载或 sandbox 隔）。
   但**不再需要 A/B**——直接错误已定位，行宽修复是正解。
 
+**★★ diag743 结果：行宽修复生效（`panvk_image.c:497` 从 ×4 → 0），但 id=10 仍黑——600×600 不是黑屏根因。**
+- `panvk_image.c:497` 失败 **0**（修复确认，mesa-git `0b47c65` 有效）；600×600 图像创建成功。
+- 但 `dscan bright` 仍 4121（绿色测试图案），`wb #5 id=10 ff000000` 仍黑。**关键**：`wb #1/2/3 id=1/2/3 nz=0` 全零——
+  这 3 个空中间层**本来就没有内容**（采样 600×600 空 `image-client-storage` 的合理结果），不是"失败变黑"。所以修好 600×600 图像
+  并没有让任何东西出内容，**它们不是黑屏根因**。
+- 唯一有内容的源是 `wb #4 id=9 J120.HEIC nz=52822`（YCbCr 壁纸，有内容）。id=10 合成采样它却黑 ⇒ **黑在 YCbCr 420 转换**：
+  metal2vulkan 的 `YCbCrConvertModule`（owned compute kernel，读两平面 storage buffer → 写 Rgba16f/R32ui storage image）在 Mali-G57 v9
+  上产出黑。`panvk_device_memory.c:238 failed to map VkMemory for dump or trace` 是 **trace 模式 debug 专用**（导入 BO 不能 mmap 供 dump），
+  **非功能性**，红鲱鱼。
+- **⇒ 最终定位**：黑屏 = **metal2vulkan YCbCr 420→RGB 的 owned compute kernel 在 Mali v9 上算成黑**（或该 kernel 未正确执行）。
+  这是纯 metal2vulkan 用户态问题，与 PanVK 显示层、内核、调度都无关。下一步需 dump 该 convert kernel 的 SPIR-V / 结果
+  （`owned_kernel.rs` 的 ycbcr 路径），或对比 Apple 的 YCbCr 语义。
+- **已确证的正向改进**（均保留）：host 导入（no-copy 55→0、gop 拷贝 2.7s→27ms）、行宽块对齐（4 图像失败→0）、GPU 提交（raw=2 瞬时）。
+- **复位/安全**：diag743 于 20:31:54 启动、20:42:50 自动回 fastboot；内核零改动，Android a 槽完好。
+
 ## 0.3 历史推导过程（613→627，含被后续实验否证的中间结论；当前结论见 0.0–0.2）
 
 在 `renderCommandEncoderWithDescriptor` 里把显示面 pass 强制 `loadAction=Clear, clearColor=(0,1,0,1)`
