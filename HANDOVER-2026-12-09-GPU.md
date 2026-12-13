@@ -2110,7 +2110,19 @@ device ready = 6                 ← 设备全创建
   - **B**：查 v9 `pan_storage_texture_emit` 对 R16G16B16A16_SFLOAT 的 descriptor 是否写错（PAN_BIND_STORAGE_IMAGE 虽标了但 v9 后端可能不支持该 storage 格式）。
   - **C**：走 PanVK 原生 `KHR_sampler_ycbcr_conversion`（硬件 YUV 单元，避开 compute），但 metal2vulkan 未用此路径，改动大。
 
-## 0.3 历史推导过程（613→627，含被后续实验否证的中间结论；当前结论见 0.0–0.2）
+**★★★★ diag750（convert 输出改 Rgba32f 试验）：更糟——Rgba32f storage image 让 GPU 作业 fault。已回退。**
+- 把 Converted 输出 R16G16B16A16_SFLOAT→R32G32B32A32_SFLOAT（`ycbcr_image::image_formats` + `ycbcr_convert` 输出格式），重建 bridge。
+- 结果：`d2sub fail pid=56 raw=10000 jsst=5 ch=48`（**GPU 作业 fault**，raw bit16=fault）；`pass-end id=10 draws=0`（合成 draw 全没执行）；
+  `wb id=10 nz=0`（全零，连不透明黑都没了）；`dscan bright=0 px0=0`（连绿色 clear 都没了，比之前更黑）。
+- **⇒ 铁证**：**v9 的 storage image 写入整体不可靠**——Rgba16f 写黑（2.4%），Rgba32f **fault**。两者都不行。
+  已 `git revert bb2d7a353`（metal2vulkan-ref 本地）。**唯一已验证可行的是 compute 写 storage buffer**（参考仓 3 次一致）。
+- **⇒ 最终方案锁定**：把 YCbCr convert 的输出从 **storage image 改为 storage buffer**（参考仓 `v9-compute-dispatch-validated` 证明可行），
+  fragment 用 **texel buffer**（`VkBufferView` + sampled image over buffer）采样。这是 metal2vulkan 的结构性改动（`ycbcr_convert.rs`
+  的 IMAGE_BINDING 从 storage image 改 storage buffer；`ycbcr_image.rs` 的 converted image 改 buffer-backed texture）。
+  **这是唯一剩余可行路径**，工作量中等偏大但方向确定、有同硬件参考背书。
+- **本地存档**：按用户要求，diag748-750 重大进展只本地 git 提交（metal2vulkan-ref `261f34585`/`18418f5b4`、board `173549d`/`4c6af23`），**未推 GitHub**。
+
+## 0.3 历史推导过程（613→627，含被后续实验否证的中间结论；当前结论见 0.0-0.2）
 
 在 `renderCommandEncoderWithDescriptor` 里把显示面 pass 强制 `loadAction=Clear, clearColor=(0,1,0,1)`
 并跳过该 pass 的全部 draw 后：
