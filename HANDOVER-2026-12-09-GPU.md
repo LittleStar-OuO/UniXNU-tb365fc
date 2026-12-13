@@ -1874,6 +1874,27 @@ device ready = 6                 ← 设备全创建
 - **注意**（int-210 记录）：即使无 vsync 客户端，渲染服务器本应有 1/60s 心跳；但当前它在 3 帧后 `CFRunLoopRun` 空闲，
   说明心跳/display-link 确实没驱动合成——`sheng-vsync=60` 正是补这条消息路径的最小实验。
 
+**★★ diag739（+ `sheng-vsync=60`）：vsync 假设被否证；真正的新瓶颈浮出——28 个管线全 miss 编译 2.6s + 合成只出 4 个极小帧。**
+- **vsync 无效**：加 `sheng-vsync=60` 后结果与 diag738 完全一致——仍 K1–K4（t=131–266s），backboardd 主线程仍
+  100/120 采样停在 `CFRunLoopRun`（mach_msg 空闲），`vsync` 事件计数仍 0，gop 仍只拷 1 帧。⇒ **vsync/display-link 不是本层卡点**
+  （或 `native_legacy_vsync_observed` 不走 sheng ring 看不到，但行为无变化即可判定无效）。
+- **CA 其实在跑完整壁纸模糊图**：日志里 CA 创建了整条壁纸模糊链——`downsample_blur_vert_lph` + `downsample_4/8_frag_lph` +
+  `narrow_blur_11/15/19/23/27_frag_lph` + `variable_blur_downsample` + `luma_boost` + `apply_apl_dimming` + `attachment_clear`，
+  共 **28 个 pipeline**。所以合成器**不是没内容**，而是在跑真实壁纸管线。
+- **真正的瓶颈（性能，非黑屏逻辑）**：
+  - **28 个 pipeline 全部 cache miss 编译**，总 **2.6s**（avg 93ms，max 290ms/个）。根因：CA 的预编译
+    `QuartzCore/default.metallib` 二元归档被拒（`BinaryArchive(InvalidFile { path: ".../default.metallib" })`），
+    于是每个 pipeline 都现场 AIR→SPIR-V 翻译，**shader cache 命中 0 / miss 52**。这正是 handover「推荐下一步 #1」
+    （CA 管线库/变体，HackiOS 的 `ca-metallib.py` 路径）。
+  - **每帧只执行 `rp1 dr2 kpx4000`**（1 pass/2 draw/4000 px），远小于全屏 4M px；`M4000` 是模糊降采样小目标。
+    即 CA 建了整条图，但**实际提交的合成帧极小**，帧间还夹着 1.7s 的 `J scheduled wait`（`nmb_command_buffer_on_scheduled`
+    迟到），帧率被压到 ~1 帧/130s。
+- **⇒ 修正后的头号方向**（按性价比）：① **打通 shader/pipeline 缓存**（把 28 个 pipeline 的翻译结果缓存住，
+  消除每轮 2.6s 重编译；并研究 CA 的 default.metallib 为何被拒、能否改用已提取的 QC uber shader 变体——handover 第 5 节 #1 已有材料）；
+  ② 查 `J scheduled wait 1.7s` 的构成（scheduled 回调为何迟到——是否与 `finish` 延迟投递、`gCountsSurfaceUse` 有关）；
+  ③ 帧内容仍是「启动黑清 + 2 draw」，需确认全屏合成 pass 是否被跳过/拒（`pass-end id=1 draws=2 clear=00000000`）。
+- **复位正常**：diag739 于 18:49:06 启动、18:59:59 自动回 fastboot（~11 min，auto-bcb-delay=600），未破坏。
+
 ## 0.3 历史推导过程（613→627，含被后续实验否证的中间结论；当前结论见 0.0–0.2）
 
 在 `renderCommandEncoderWithDescriptor` 里把显示面 pass 强制 `loadAction=Clear, clearColor=(0,1,0,1)`
