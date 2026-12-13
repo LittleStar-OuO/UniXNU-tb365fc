@@ -1706,6 +1706,18 @@ v9 vabuf 210000: 00000000 3f800000 00000000 3f800000 ... ← VS 真实输出的�
     这是插件 IOSurface 创建/行宽上报的修正，属插件层工作。
 - **diag734**：tiler heap 1 MiB → 8 MiB（ICD `6afaef2c`，mesa-git `0300594`），验证 type=1 修复后
   8 MiB 也能映射、渲染仍正常，给 tiler 8 级 hierarchy 足够空间。
+- **diag734 结果：8 MiB heap 完全正常，渲染更充分。**
+  ```
+  device ready=6  OutOfMemory=0  cd tiler rc=0 ×3  mmap fail=0
+  d2cm type=1 h=0 len=8388608 pa0=2021bc000   ← 8 MiB heap 映射真实物理内存
+  d2r ty=11 cfg=5b00 raw=2 ch=1 ×24
+  v9 hstat other=38 → 56 → 74（递增，真实 tile 数据增多）
+  v9 vabuf 211000: 43fa0000(500.0) 44750000(980.0) 44898000(1100.0)  ← 真实几何坐标
+  ```
+  ⇒ **GPU 渲染管线现已完全正常**（设备创建 6/6、8 MiB 真实 heap、VS 执行、tiler 产出递增 tile 数据）。
+  **唯一剩余 = 显示层** `dswap rej rs=4`（stride=1600 vs 6400，原始驱动拒绝），与 GPU 渲染无关。
+- **当前稳定状态**：内核 `diag733`/`diag734`（type=1 修复）+ ICD 8 MiB heap。**复位正常、设备稳定**。
+  下一步专注显示层：让插件报告正确行宽（6400）的显示表面，使原始 `validateSwap` 通过，渲染结果真正上屏。
 
 - **原厂 tiler heap 是 GROW_ON_GPF（按需增长）**：`mali_kbase_mt6835.ko` 字符串含
   `BASE_MEM_GROW_ON_GPF`、`KBASE_JD_TILER_HEAP_CHUNK_ALLOC`、`GPU allocation attempted with
