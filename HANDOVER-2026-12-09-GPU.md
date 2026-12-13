@@ -1448,6 +1448,23 @@ diag723  已回退 diag722（删除逐页 ml_io_map），恢复 diag721 行为�
   正确共享映射构造（参考实现的 `NativeMaliXnuBuffers::descriptor()` 自定义 descriptor），而非
   逐页 ml_io_map。
 
+**diag724：复位已修复（彻底回退 + 墙钟加固），设备恢复正常。**
+- **复位失效的完整根因**：diag712 起在 `boAlloc` 每 BO 调 `buf->map()`，diag719 又在
+  `clientMemoryForType` 加 `desc->map()`，diag722 每 BO 2048 次 `ml_io_map`。多客户端 × 大 BO
+  (8–37MB) → 大量内核映射建立/泄漏 → pmap 锁争用；`lateLoop` 复位线程的 `systemReset()` 又要
+  `ml_io_map` → 撞同一锁 → 线程饿死 → 复位停摆（diag722 卡 90 分钟、diag723 纯回退也卡，因
+  diag712/719 映射仍在）。
+- **diag724 修复**：(1) 彻底回退 diag712/719/720/722 所有 per-BO 内核映射，回到 diag713 的
+  `getBytesNoCopy` + `*options=0`；(2) 复位延迟改用**墙钟**判断（`MtTouchSpi.cpp` lateLoop），
+  即使某次 `IOSleep(10000)` 因内核卡顿超时，复位也按真实经过时间立即触发。
+- **验证**：diag724 于 08:44:35 启动，**08:55 自动复位回 fastboot**（约 10 分钟，delay=600），
+  复位恢复正常。`d2map`/`d2cm` 探针已全部移除。
+- **教训（写死）**：① 绝不在 BO 分配/`clientMemoryForType` 路径建内核映射（`buf->map`/
+  `desc->map`/`ml_io_map`）；② 复位延迟必须用墙钟，不能只靠 tick 计数；③ 检测设备在线用
+  `adb -s <serial> get-state`（`adb devices` 输出行尾是 `\r`，`grep "device$"` 会漏判）。
+- **渲染仍未解**：heap 仍整片 ff00ff00（回退只恢复复位，不解决渲染）。映射分离的根因仍在，需
+  按参考实现构造正确的共享 descriptor（下一步方向）。
+
 ## 0.3 历史推导过程（613→627，含被后续实验否证的中间结论；当前结论见 0.0–0.2）
 
 在 `renderCommandEncoderWithDescriptor` 里把显示面 pass 强制 `loadAction=Clear, clearColor=(0,1,0,1)`
