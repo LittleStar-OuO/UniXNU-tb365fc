@@ -1587,9 +1587,26 @@ v9 hstat（0x200000）ff=32768；v9 hstat（b110000）zero=32768
   需时再追（我们的 as=0，thread_pri 可选）。
 
 **diag726 假阳性更正**：diag726 日志的 `dswap xfer=18`/变化 dscan **不是我们的 GPU**——
-所有设备创建 `OutOfMemory(Host)`（`device ready=0`），画面来自非 GPU 路径。根因是 diag725 引入的
-`inTaskWithPhysicalMask`（40-bit mask）分配随开机碎片成败，diag725 侥幸成功、diag726 失败。
+所有设备创建 `OutOfMemory(Host)`（`device ready=0`），画面来自非 GPU 路径。
 **diag727 已回退到 diag713-724 的可靠 `kIOMemoryKernelUserShared` 分配**，只保留 flush-id 改动。
+
+**★★★ diag727 结果：`OutOfMemory(Host)` 的真因是 8 MiB heap 的 mmap 失败，元凶是 `kIOMapWriteCombineCache`。**
+```
+diag727（回退分配 + 保留 WriteCombineCache options）: cd tiler rc=-1 ×N
+  mesa error: mmap(size=8388608, prot=3, flags=0x1) failed: Cannot allocate memory   ← IOConnectMapMemory64 ENOMEM
+  device refused: OutOfMemory(Host) ×9, device ready=0
+diag724（*options=0 + kIOMemoryKernelUserShared）: cd tiler rc=0 ×3, 0 mmap 错误, device ready ×3 ✅
+diag725（WriteCombineCache + inTaskWithPhysicalMask）: cd tiler rc=0（侥幸一次）
+```
+- **根因**：`clientMemoryForType` 返回 `kIOMapAnywhere | kIOMapWriteCombineCache`（diag725 引入）让
+  用户态 `IOConnectMapMemory64` 映射 **8 MiB tiler heap** 时 **间歇性 ENOMEM**（`mmap ... Cannot
+  allocate memory`）→ panvk `panvk_priv_bo_create` 返回 -1（`cd tiler rc=-1`）→ 整个设备 OutOfMemory。
+  **不是分配代码（inTaskWithPhysicalMask vs KernelUserShared）的问题**——diag726 用 inTaskWithPhysicalMask
+  也失败，diag725 用它侥幸成功；真正的变量是 **WriteCombineCache 让 8 MiB 映射不稳定**。
+- **diag728 修复**：`clientMemoryForType` 回到 `*options = 0`（diag724 状态），保留 diag726 的
+  flush-id/jscfg。这是「可靠设备 + flush-id」的干净测试。
+- **教训（写死）**：`kIOMapWriteCombineCache` 在本板会让 ≥8 MiB 的 `IOConnectMapMemory64` 间歇 ENOMEM；
+  用默认 `*options=0`。diag726/727 的"上屏"都是假阳性（无设备）。
 
 ## 0.3 历史推导过程（613→627，含被后续实验否证的中间结论；当前结论见 0.0–0.2）
 
