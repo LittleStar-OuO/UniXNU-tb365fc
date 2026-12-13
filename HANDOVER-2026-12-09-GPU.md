@@ -1544,6 +1544,35 @@ v9 hstat（0x200000）ff=32768；v9 hstat（b110000）zero=32768
   flush 标志、v9 是 job-type 字段（vendor 真机 0x5B00/0x5300 已验证），属架构差异非 bug。
   （diag726 补上了此前缺的 JS_FLUSH_ID_NEXT 写：base+0x30。）
 
+**★★★ 原厂 kbase 反汇编（`mali_kbase_mt6835.ko`，not stripped）——直接回答「原厂 GPU 提交怎么做」。**
+- **来源**：Android vendor 分区提取的 `mali_kbase_mt6835.ko`（2.1MB，**未 strip**，带完整符号表），
+  `aarch64-linux-gnu-objdump` 直接反汇编。这是原厂联发科 iPadOS/Android 用的 Mali kbase 驱动。
+- **`kbase_job_hw_submit`（0x624b8）逐寄存器确认**（slot n，base=0x1840+n*0x80，`w27=slot<<7`）：
+  - `0x1840/0x1844` = JS_HEAD_NEXT_LO/HI（写 job->jc）
+  - `0x1850/0x1854` = JS_AFFINITY_NEXT_LO/HI（写 shader_present 掩码）
+  - `0x1858` = JS_CONFIG_NEXT
+  - `0x1860` = JS_COMMAND_NEXT = START
+  - `0x1870` = **JS_FLUSH_ID_NEXT**（写 job->flush_id，`[x22+432]`）
+- **JS_CONFIG 位**（0x1858，由 orr 构造）：`0x300`=START_FLUSH_CLEAN_INVALIDATE(bit8-9)、
+  `0x3000`=END_FLUSH_CLEAN_INVALIDATE(bit12-13)、**`0x4000`=ENABLE_FLUSH_REDUCTION(bit14)**、
+  `0x800`=JOB_CHAIN(bit11)、`0x80000`=THREAD_PRI(bit19)。**不含 START_MMU(bit10)**。
+- **flush id 来源**：`kbase_backend_get_current_flush_id`（0x6484c）读 `[gpu+0x38]` =
+  **GPU_LATEST_FLUSH_ID**，作为 job->flush_id。**JS_FLUSH_ID_NEXT 仅在 HW_FEATURE_FLUSH_REDUCTION
+  置位时写**（`[x19+9240]` bit0）。
+- **⇒ 结论**：厂商原厂就是「bit14 开 + 写 GPU_LATEST_FLUSH_ID 作为 flush id」——**与 diag727 一致**。
+  diag697（bit14 无 id）、diag699（关 bit14）都不是原厂配置。diag726 的"上屏"是假阳性（设备
+  OutOfMemory 未创建），diag727 用可靠分配 + 此配置才是首次真正复现原厂提交。
+- **GPU 型号**：本板 G57（gpu_id 0x90930010）= kbase 的 **tNAx** 模型；特性表 `base_hw_features_tNAx`
+  （0x13d00）= 特性 ID 列表 {0,1,4,5,9,11}；issues 表 `base_hw_issues_tNAx_r0p0/r0p1`。
+- **后续可挖**（都在这个 not-stripped .ko 里）：`kbase_job_done`（0x62ea8）、`kbase_job_irq_handler`
+  （0x544d8）、`kbase_jd_done_worker`（0x436b0）、`kbasep_kinstr_jm_atom_hw_submit`（0x4c140）——
+  若 diag727 仍黑，可从 `kbase_job_done` 看原厂如何判定 job 完成/异常、以及 tiler 相关处理。
+
+**diag726 假阳性更正**：diag726 日志的 `dswap xfer=18`/变化 dscan **不是我们的 GPU**——
+所有设备创建 `OutOfMemory(Host)`（`device ready=0`），画面来自非 GPU 路径。根因是 diag725 引入的
+`inTaskWithPhysicalMask`（40-bit mask）分配随开机碎片成败，diag725 侥幸成功、diag726 失败。
+**diag727 已回退到 diag713-724 的可靠 `kIOMemoryKernelUserShared` 分配**，只保留 flush-id 改动。
+
 ## 0.3 历史推导过程（613→627，含被后续实验否证的中间结论；当前结论见 0.0–0.2）
 
 在 `renderCommandEncoderWithDescriptor` 里把显示面 pass 强制 `loadAction=Clear, clearColor=(0,1,0,1)`
