@@ -1939,6 +1939,17 @@ device ready = 6                 ← 设备全创建
   （某种颜色/滤镜函数）对应 SPIR-V 里哪段；对比 `qc-air-slice.mtlb` 的原始 AIR 语义。这是出画面的最后一道关卡。
 - **复位正常**：diag740 于 19:16:30 启动、19:27:22 自动回 fastboot（~11 min），未破坏。
 
+**★★ diag740 补充定位：全屏合成 draw 确实在 GPU 上跑了（不是没提交），但输出黑——坐实是「片元着色器翻译算错」。**
+- m2v 层：4 个全屏 pass（id=1/2/3/10，各 `draws=2`，scissor 1600×2560）。v9 层：`v9 draw go`/`v9 scissor` 日志**上限 8 条**
+  （`v9GoTotal<8`、`v9ScLogged<8`），前 8 条都是小模糊目标（16×16/512×16/256×8/128×4/64×2），但**不能据此判定全屏 draw 没跑**。
+- 关键反证：`v9 comp stage=5 bin=23296/17536/9216`（stage 5 = fragment 作业，bin 数达 2 万+）——**这正是全屏合成在 GPU 上分箱执行**，
+  不是被丢弃。⇒ 全屏合成 draw 执行了、分了很多 bin，但写出的 id=10 仍是 `ff000000`。
+- **⇒ 最终定性：不是「draw 没提交」，而是「片元着色器 `fixed_frag_lph_cph` 在正确特化下把采到的壁纸算成了黑」。**
+  这是 metal2vulkan 的 SPIR-V 翻译缺陷（某个 image function / 颜色 opcode / 精度路径）。要真正定位需反汇编该 pipeline 的 SPIR-V
+  与 `qc-air-slice.mtlb` 原始 AIR 对比（可在 metal2vulkan 侧对 `fixed_frag_lph_cph` 加 SPIR-V dump，或按其 FAST-PATHS 台账查
+  该 opcode 的降级路径）。**这不是 PanVK 显示层、也不是调度/性能问题，是翻译正确性。**
+- **复位/安全**：diag740 19:16:30 启动、19:27:22 自动回 fastboot；插件已 revert（malimetal `af6e0bb`）并重编；Android a 槽完好。
+
 ## 0.3 历史推导过程（613→627，含被后续实验否证的中间结论；当前结论见 0.0–0.2）
 
 在 `renderCommandEncoderWithDescriptor` 里把显示面 pass 强制 `loadAction=Clear, clearColor=(0,1,0,1)`
