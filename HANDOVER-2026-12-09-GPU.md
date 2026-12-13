@@ -1798,6 +1798,22 @@ device ready = 6                 ← 设备全创建
 - **进度定性**：GPU 渲染管线（diag733）+ 显示 swap 接受（diag736）都已打通；**剩余是「渲染出的像素为什么是黑」+「拷贝太慢」**。
   这两个是合成内容/性能问题，不再是设备创建或送显链路的阻塞。
 
+**★★★ diag736 深挖：黑帧的真因是 backboardd 卡死（GPU 提交 2.7s 太慢），不是渲染逻辑黑。**
+- **时间线**：4 个 commit 全在 **t=132–134s**（启动早期），之后 uptime 到 632s **再无任何 GPU 提交**。
+  每个 commit `rp1 dr2 kpx4000`（仅 1 pass / 2 draw / 4000 像素）；K3 是 `bl1`（blit）`ctc=2704278us`（2.7s）。
+- **`shim STUCK pid=56`**（backboardd 的渲染服务器）卡在 `libsystem_kernel(等待) → CoreFoundation → backboardd`。
+  ⇒ **backboardd 在第一次合成/等待后被 2.7s 的 GPU 提交卡死**，渲染循环停摆 → 只出 2–3 帧 → 黑屏。
+  所以「黑」不是 CA 合成逻辑错，而是 **backboardd 来不及画完就卡住**（`gpu=0us`、`kpx4000` 说明这是启动 logo/清屏级别的极简帧）。
+- **慢的分解**：`status: J surface cache n=8 bytes=137101312 us=13511 max=5979`（每次提交对 8 个表面整幅
+  `dc civac`，单面 6ms、累计 13.5s）；`vkpipe n=26 total=1887ms cache miss 52`（管线创建一次性）。
+  `ctc=2.7s` 主要在 GPU 提交/同步路径（`md qsub waits=0 signals=1`，fence 同步），不是 surface flush 单独。
+- **⇒ 当前头号问题 = 性能**：GPU 提交/同步 2.7s/帧 → backboardd 卡死 → 黑屏。修好性能（降到 ~16ms/帧）后
+  backboardd 才能完成合成、画面才会出。方向：① 降 `flushSurfaces` 开销（只 flush 写目标/脏区，不整幅 137MB）；
+  ② 查 GPU 提交 2.7s 的构成（fence wait、同步、每帧状态重建）；③ 参考 mapple `VMLayer.m` 的 drawable 复用
+  （3 drawable、displaySync 控制）减少每帧等待。
+- **参考 mapple_gpu_mali `VMLayer.m`**：`TSMTL_DRAWABLES`（默认 3 drawable）+ `TSMTL_DISPLAY_SYNC=0` 可让
+  `nextDrawable` 不阻塞等 vblank、drawable 更快回收——正是 backboardd 卡在 `nextDrawable/commit` 的对症参考。
+
 - **原厂 tiler heap 是 GROW_ON_GPF（按需增长）**：`mali_kbase_mt6835.ko` 字符串含
   `BASE_MEM_GROW_ON_GPF`、`KBASE_JD_TILER_HEAP_CHUNK_ALLOC`、`GPU allocation attempted with
   BASE_MEM_GROW_ON_GPF but extension == 0`，符号 `mali_mmu_page_fault_grow`/`kbase_mem_grow_gpu_mapping`。
