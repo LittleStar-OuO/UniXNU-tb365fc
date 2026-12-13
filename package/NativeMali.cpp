@@ -413,6 +413,14 @@ bool submitAndWait(volatile uint32_t *g, uint64_t headVa, uint32_t shader,
     const uint32_t base = 0x1840u + (uint32_t)slot * 0x80u;
     const uint32_t doneBit = 1u << (uint32_t)slot;
     const uint32_t faultBit = 1u << (16u + (uint32_t)slot);
+    // diag726: when JS_CONFIG_ENABLE_FLUSH_REDUCTION (bit 14) is set, the
+    // hardware-verified reference (Dracen-W/Mali-G52 NativeMaliJobSlot::submit,
+    // panfrost_job.c:242-252) always writes JS_FLUSH_ID_NEXT with a value that
+    // differs from the previous one; the reduction only takes effect when the
+    // id changes. We set bit 14 (the vendor's 0x5B00 capture has it) but never
+    // wrote an id, so diag697's bit14-on run could skip the flush. Write an
+    // incrementing id (base+0x30 = JS_FLUSH_ID_NEXT for this slot base).
+    static uint32_t flushIdSeq;
     w32(g, 0x1004, 0xffffffff);
     w32(g, base + 0x20, 0);
     w32(g, base + 0x10, shader);
@@ -420,6 +428,7 @@ bool submitAndWait(volatile uint32_t *g, uint64_t headVa, uint32_t shader,
     w32(g, base + 0x00, (uint32_t)headVa);
     w32(g, base + 0x04, (uint32_t)(headVa >> 32));
     w32(g, base + 0x18, jscfg);
+    w32(g, base + 0x30, ++flushIdSeq);
     w32(g, base + 0x20, 1);
 
     uint32_t raw = 0;
@@ -1051,12 +1060,13 @@ struct MaliDevice {
         // diag693 tried JS_CONFIG_START_MMU (bit 15) on the vtc chain: the
         // chain then completed with an exception word of 0 (diag682-692: 1)
         // and still binned nothing, so the proven value stays.
-        // diag699: 0x85000 = THREAD_PRI(8) | 0x5000, and 0x5000 = END_FLUSH_CLEAN | ENABLE_FLUSH_REDUCTION
-        // (bit 14). The reference iOS driver (Mali-G52, hardware-verified) always writes
-        // JS_FLUSH_ID_NEXT whenever that bit is set; we never wrote one, so the GPU can skip the
-        // start/end cache clean+invalidate and the vertex stage reads stale (zero) vertex data:
-        // degenerate triangles, nothing binned. Clear bit 14 so every job flushes fully.
-        const uint32_t jscfg = 0x81000u | (((uint32_t)type & 0xfu) << 8);
+        // diag726: restore the vendor's exact MALLOC_VERTEX config, 0x5000 =
+        // END_FLUSH_CLEAN(bit12) | ENABLE_FLUSH_REDUCTION(bit14), matching the
+        // on-device capture (0x5B00 for type 0xB), and now write JS_FLUSH_ID_NEXT
+        // (see submitAndWait). diag697 had bit14 on but no flush id; diag699
+        // cleared bit14 instead. This is the first run with the vendor's bit14
+        // plus the flush id the reference requires.
+        const uint32_t jscfg = 0x5000u | (((uint32_t)type & 0xfu) << 8);
         const bool done = submitAndWait(gpu, headVa, shader, jscfg, raw, jsst,
                                         slot);
         static unsigned d2rLogged;
