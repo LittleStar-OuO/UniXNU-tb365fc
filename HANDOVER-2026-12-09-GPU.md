@@ -1821,6 +1821,40 @@ device ready = 6                 ← 设备全创建
   （ICD `f2688173`，mesa-git 提交 `ab51a3a`），让 mmap 可靠成功；kernel 不变（diag728 的可靠分配 +
   flush-id）。若 4 MiB 仍 ENOMEM，再降到 2 MiB；若 4 MiB 能建设备但 tiler 因太小不分块，则实现 growable。
 
+**★★★★★ diag737：找到并修复「黑屏 + 2.6s/帧」的共同真因——PanVK 谎报 host 内存不可导入。**
+- **黑屏与慢是同一个根因**：diag736 的 55 条 `no-copy buffer refused: Unsupported{HostMemory,
+  NotRepresentable}` 说明 metal2vulkan 的 host-memory 能力查询认为设备不能导入宿主页。于是**每一块
+  CA 表面、乃至 GopFramebuffer 的扫描输出缓冲本身**（`0x109c80000`，16 MiB）都被降级为 shadow 拷贝：
+  - **黑屏**：GPU blit 写进 shadow，永远到不了面板真实内存 → 面板读到的仍是黑；
+  - **2.6s commit**：`refreshLazyCopies` 每帧 memcpy 16 MiB（`commit 2646946us`，而 `GPU wait` 仅
+    60 ms、`d2r raw=2` 说明 GPU 作业瞬时完成）。所以慢在 CPU 侧的 shadow 拷贝，不在 GPU。
+- **真因（PanVK 侧）**：`panvk_GetPhysicalDeviceExternalBufferProperties`
+  （`panvk_physical_device.c:1613`）只把 `OPAQUE_FD`+`DMA_BUF` 报为可导入，**漏了
+  `HOST_ALLOCATION_EXT`**。可是扩展本身早已 advertise（`panvk_vX_physical_device.c` 的
+  `.EXT_external_memory_host = true`）、导入链路也早已实现（`panvk_AllocateMemory` →
+  `pan_kmod_bo_import_host` → `native_mali_import_host` → 内核 `kMaliAbiMethodBoImport` 钉页并映射进
+  GPU VA 窗口）、`panvk_GetMemoryHostPointerPropertiesEXT` 也回 `0xff`。**只有能力查询在说谎。**
+- **为何一直没修**：malimetal 的 `mesa-patches/0005-panvk-host-allocation-external-buffer.patch`（buffer）
+  与 `0009-panvk-host-allocation-external-image.patch`（image）**早已存在，但从没打进构建树**——和
+  GopFramebuffer submodule 被重置是同一类「改动丢失」。diag736 因此仍跑在没有 host 导入的 ICD 上。
+- **修复**（mesa-git 提交 `62c3290` buffer、`e3faea4` image）：在 buffer 与 image 两个 external-properties
+  查询里，把 `HOST_ALLOCATION_EXT` 报为 **IMPORTABLE（非 EXPORTABLE、非 DEDICATED_ONLY）**；image 侧
+  仅接受 linear 2D 布局（`VK_IMAGE_TILING_LINEAR` 或 `DRM_FORMAT_MOD_LINEAR` + 显式 plane layout）。
+  **纯用户态 ICD 改动，内核零改动、复位流程不受影响。**
+- **diag737 实测（只有 buffer 修复）**：
+  ```
+  no-copy refused: 0                      （diag736 为 55）
+  d2ih ok × 8 表面真实导入            （va=1110000/30b0000/… 真实页）
+  gop per frame: import 127us, copy+wait 27615us   （diag736 copy+wait 2779553us —— 快 100 倍）
+  wb #5 copy id=9 nz=52822 rgb=52807      （id=9 渲染出真实内容，不再是全黑）
+  dswap sub=3 acc=3 rej=0                 （显示 swap 接受）
+  ```
+  ⇒ **性能与「渲染出内容」都大幅前进**：gop 拷贝从 2.7s 降到 27ms，`id=9` 有真实像素。
+- **diag737 残留**：`id=10`（BGRA 显示面 `42475241`）仍 `ff000000`，backboardd 主线程卡在
+  `metal2vulkan_runtime::device::create::Device::system_default_with`（每轮重建设备？），帧仍稀疏
+  （K1–K5，t=130–266s，约 1 帧/130s），commit 仍 ~2s。**因为 diag737 只带 buffer 修复**：
+  CA 要把内容**画进**一块 host 导入的显示纹理，还需要 image 侧的 host 导入（`e3faea4`）→ **diag738**。
+
 ## 0.3 历史推导过程（613→627，含被后续实验否证的中间结论；当前结论见 0.0–0.2）
 
 在 `renderCommandEncoderWithDescriptor` 里把显示面 pass 强制 `loadAction=Clear, clearColor=(0,1,0,1)`
