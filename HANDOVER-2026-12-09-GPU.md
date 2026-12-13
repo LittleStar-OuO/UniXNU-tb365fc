@@ -1950,6 +1950,18 @@ device ready = 6                 ← 设备全创建
   该 opcode 的降级路径）。**这不是 PanVK 显示层、也不是调度/性能问题，是翻译正确性。**
 - **复位/安全**：diag740 19:16:30 启动、19:27:22 自动回 fastboot；插件已 revert（malimetal `af6e0bb`）并重编；Android a 槽完好。
 
+**★★ diag740 后追加：黑屏头号新嫌疑锁定「10-bit 壁纸纹理的 GPU 采样路径（BGR10_XR = R32_UINT + 位解包）」。**
+- 被采样的壁纸 `J120.HEIC` 是 **`fmt=500` = Metal `BGR10_XR`（10-bit 扩展范围）**。
+- metal2vulkan 对 `BGR10_XR` 的处理（`crates/metal2vulkan/src/metal/format/mod.rs:232-306`）：**不映射成原生 10-bit 格式，而是当作
+  `R32_UINT` 原始字**，在着色器里按 `(code-384)/510` 解包 10-10-10 位。即 GPU 采样的是 `R32_UINT` 纹理 + 片元里位运算解包。
+- **CPU 回读 `nz=403`（R32_UINT 原始字有内容），但若 GPU 上这个 R32_UINT 纹理视图/位解包在某处出错，采样就返回 0 → 合成黑**。
+  这与「全屏合成在 GPU 上跑了（bin 2 万+）却输出黑」完全吻合：不是没画，是采样到的 10-bit 纹理在 GPU 侧算成 0。
+- **下一步（最直接）**：验证 GPU 采样 `BGR10_XR`(R32_UINT) 是否正确——① 可让 CA 走 8-bit 壁纸（若某路径能把壁纸降到 BGRA8）做 A/B；
+  ② 或在 metal2vulkan 对该采样加 SPIR-V/纹理描述符 dump；③ 对比 host 端 `metal2vulkan` CLI 编译 `fixed_frag_lph_cph`
+  （需按 AIR 函数常量**索引** 0..N 传 `--constant N:TYPE:VAL`，插件日志给的是 `fc_*` 名不是索引，需从 AIR 元数据取 name→index 映射）。
+- **host 端已备**：`metal2vulkan` CLI 能读 `qc-air-slice.mtlb`（含全部 56 函数含 `fixed_frag_lph_cph`），`vk12-floor` profile 可编译；
+  卡在函数常量索引映射。`ipsw/qc-air-slice.mtlb` 是完整 QC uber-shader AIR，可用于 host 复现。
+
 ## 0.3 历史推导过程（613→627，含被后续实验否证的中间结论；当前结论见 0.0–0.2）
 
 在 `renderCommandEncoderWithDescriptor` 里把显示面 pass 强制 `loadAction=Clear, clearColor=(0,1,0,1)`
