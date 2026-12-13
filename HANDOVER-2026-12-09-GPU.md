@@ -1777,6 +1777,27 @@ v9 vabuf 210000: 00000000 3f800000 00000000 3f800000 ... ← VS 真实输出的�
   更新**，否则每次 `unixnu build`/`fetch` 都会重置回 pinned commit，改动静默丢失。
 - **diag736**：submodule pointer 已更新到 `687a2f5`，重编 archive + kernel，验证 `dswap acc` 是否增长。
 
+**★★★★ diag736 结果：stride 修复生效——`dswap` 从 100% 拒绝变为 100% 接受！显示层核心阻塞解除。**
+```
+dswap sub=3 acc=3 rej=0 rs=0    ← 3 帧全接受（之前 rej=28000+ rs=4）
+drej = 0                         ← 零拒绝
+gop: scanout mapped ... the GPU copies the frames
+gop: 1 frames, 0 failed          ← GPU 成功拷贝 1 帧到 scanout！
+device ready = 6                 ← 设备全创建
+```
+- **显示链路现已打通**：`validateSwap` 接受 → GPU hand-off 拷贝到 scanout，不再被 stride 拒绝。
+- **但帧内容仍是黑**，且极慢：
+  - `pass-target id=9 1600x2560 fmt=42475241('BGRA') row=6400`（**行宽正确**！）但 `wb #3 get id=9 nz=66065 rgb=0 mid=ff000000` —— **渲染结果全不透明黑**。
+  - `pass-target id=1/2 fmt=26424741('&BGA') row=1600`，wb 全零。
+  - `gop frame 1: px0=00000000 nz=0/64` —— 拷进 scanout 的帧全黑。
+  - **每帧极慢**：`gop per frame: copy+wait 2779553us（2.8s）、commit 2646946us、total 3.5s/帧` ⇒ 10 分钟只 1-3 帧。
+- **⇒ 两个新的具体卡点**（都在 stride 之后）：
+  1. **渲染内容是黑**（回到 diag668-672 的「draw 输出不透明黑」）——GPU 的 fragment 输出黑，不是 stride/swap 问题。
+     `id=9` 是正确 row=6400 BGRA 表面、draws=2、rtmask=1、first_tiler=1，但结果 `ff000000`。
+  2. **GPU 拷贝极慢**（2.8s/帧）——可能每次拷贝全 16MB + import/cache 维护开销，或 GPU 提交同步。
+- **进度定性**：GPU 渲染管线（diag733）+ 显示 swap 接受（diag736）都已打通；**剩余是「渲染出的像素为什么是黑」+「拷贝太慢」**。
+  这两个是合成内容/性能问题，不再是设备创建或送显链路的阻塞。
+
 - **原厂 tiler heap 是 GROW_ON_GPF（按需增长）**：`mali_kbase_mt6835.ko` 字符串含
   `BASE_MEM_GROW_ON_GPF`、`KBASE_JD_TILER_HEAP_CHUNK_ALLOC`、`GPU allocation attempted with
   BASE_MEM_GROW_ON_GPF but extension == 0`，符号 `mali_mmu_page_fault_grow`/`kbase_mem_grow_gpu_mapping`。
