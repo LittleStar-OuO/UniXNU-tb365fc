@@ -1568,14 +1568,13 @@ IOReturn NativeMaliUserClient::clientMemoryForType(UInt32 type,
     IOOptionBits *options, IOMemoryDescriptor **memory)
 {
     if (options) {
-        // diag725: map the client's view of a BO the way the hardware-verified
-        // reference does (kIOMapAnywhere | kIOMapWriteCombineCache). With the
-        // reference-style allocation (inTaskWithPhysicalMask, no kernel shadow)
-        // this maps the same wired pages the GPU page table points at, so the
-        // GPU's writes are visible to the client and vice versa. diag720 tried
-        // WriteCombineCache alone, but on top of the kIOMemoryKernelUserShared
-        // shadow allocation it could not help; the allocation was the problem.
-        *options = kIOMapAnywhere | kIOMapWriteCombineCache;
+        // diag728: back to *options = 0, the state that created devices
+        // reliably (diag713-724). diag725/726/727 set kIOMapWriteCombineCache,
+        // and diag726/727 then failed to mmap the 8 MiB tiler heap with
+        // "Cannot allocate memory" (IOConnectMapMemory64 ENOMEM) - every client
+        // device came up OutOfMemory. The write-combine attribute makes the
+        // 8 MiB mapping unreliable on this board; the plain default maps it.
+        *options = 0;
     }
     if (!memory) {
         return kIOReturnBadArgument;
