@@ -2071,6 +2071,21 @@ device ready = 6                 ← 设备全创建
 - **更深可参考**：该仓的 `0005/0012` submit、`0035` job dependency、`0041` fence signal 与我们自研内核逐项对应，可作为后续
   自研内核 vs kbase 的差异对照表（它跑在 stock kbase 上；我们自研 driver 需自己设 JS_CONFIG 缓存位，正是本处）。
 
+**★★ diag747 结果：END_FLUSH_CLEAN_INVALIDATE 也无效——壁纸仍黑。结合参考仓文档，锁定「v9 storage-image 写 + compute→fragment 可见性」是未验证的坑。**
+- diag747（END 加 bit13 invalidate）后 `dscan bright` 仍 4121，`wb id=10 ff000000`，`wb id=9 nz=52822`（源有内容）。转换仍全尺寸执行。
+  ⇒ **END invalidate 也不是原因**。
+- **参考仓 `docs/v9-compute-dispatch-validated.md` / `compute-progress.md` 的决定性情报**：
+  - v9 compute **写 storage buffer** 已验证正确（SPIR-V→ISA→执行→读回，3 次一致）。**所以 v9 compute 本身能正确写回内存。**
+  - **明确 UNTESTED**：「workgroup shared memory, **barriers, atomics**, multiple descriptor sets」「workloads larger than a single
+    storage buffer」「compute queue concurrency」。**storage image 写入 + barrier + 多 descriptor 正是我们 YCbCr convert 的用法，全是他们没验证的区域。**
+  - 我们的 mesa-git v9 compute dispatch 已用正确 `COMPUTE_JOB/PAYLOAD`（与参考 `0011` 一致，行 191-240），所以**打包格式没问题**。
+- **⇒ 最终精确结论**：黑屏 = **v9 JM 上「compute 写 storage image（Rgba16f）→ barrier → fragment 采样该 image」这条跨阶段/带格式写入路径
+  在硬件上不可见**（参考仓也没测过这条）。compute 写 storage buffer 行，写 storage image 不行/不 flush。
+- **下一步（有据可依）**：① 对照参考仓是否用 `VK_IMAGE_TILING_LINEAR`/特殊 storage image 配置；② 让 metal2vulkan 的 YCbCr convert
+  **改写 storage buffer 而非 storage image**（storage buffer 已验证可用！），再由 fragment 从 buffer 采样（texel buffer）；
+  ③ 或加显式 `vkCmdPipelineBarrier(STORAGE_WRITE→SHADER_READ)` 后的 CACHE_FLUSH job（参考 0035/0041）。
+  **方向②（convert 写 buffer 而非 image）最可能绕开这个 v9 未验证的 image 写入坑，且 storage buffer 已被同硬件验证可行。**
+
 ## 0.3 历史推导过程（613→627，含被后续实验否证的中间结论；当前结论见 0.0–0.2）
 
 在 `renderCommandEncoderWithDescriptor` 里把显示面 pass 强制 `loadAction=Clear, clearColor=(0,1,0,1)`
