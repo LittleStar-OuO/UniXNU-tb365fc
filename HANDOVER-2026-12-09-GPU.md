@@ -1568,6 +1568,24 @@ v9 hstat（0x200000）ff=32768；v9 hstat（b110000）zero=32768
   （0x544d8）、`kbase_jd_done_worker`（0x436b0）、`kbasep_kinstr_jm_atom_hw_submit`（0x4c140）——
   若 diag727 仍黑，可从 `kbase_job_done` 看原厂如何判定 job 完成/异常、以及 tiler 相关处理。
 
+**★★★ 反汇编推翻「JS_CONFIG bits 8-11 = job type」的旧结论（高置信）。**
+- **旧结论**（本文件 0.34 与 diag682-693）：厂商真机抓到 0x5300/0x5B00，推断 bits 8-11 是 job-type
+  字段（CACHE_FLUSH=3、MALLOC_VERTEX=0xB）。我们因此用 `jscfg = 0x5000 | type<<8`。
+- **反汇编实际**：`kbase_job_hw_submit` 的 config(0x1858) 由 **per-atom 指针 `[atom+72]+0x29f54`
+  的常量** 逐步 OR 出：`0x300`(bit8-9 START_FLUSH_CLEAN_INVALIDATE)、`0x3000`(bit12-13
+  END_FLUSH_CLEAN_INVALIDATE)、`0x4000`(bit14 ENABLE_FLUSH_REDUCTION)、`0x800`(bit11 JOB_CHAIN，
+  链式时)、`0x80000`(bit19 THREAD_PRI)。**bits 8-11 是 flush/chain 标志，不是 job type**；
+  job type 在**作业头 word4 bits 1-7**（我们已正确设置）。`atom->core_req`([x22+284] &0x7) 只用于
+  affinity/coherence 判定，**不进 config**。
+- **为何 type<<8 看似对**：`0xB<<8 = 0x800+0x300` 恰好 = JOB_CHAIN+START_FLUSH，所以
+  **MALLOC_VERTEX(11) 碰巧得到 0x5B00（正确）**；但 **compute(4) → 0x400 = bit10 = START_MMU**
+  （厂商在 tNAx 上不设，需 HW_ISSUE_10649）——正是 diag693 `ch=0` 异常的那个位；fragment(9) →
+  0x900 = bit8+bit11，缺 bit9、误设 chain。**⇒ `type<<8` 是逆向误判，只在 type 11 上偶然正确。**
+- **修正方向（diag728 待做）**：jscfg 改为纯标志：`0x5000 | (chained?0x800:0) | (start?0x300:0)`，
+  去掉 `type<<8`。MALLOC_VERTEX 链式下 = 0x5B00（不变）；compute 不再误设 bit10。
+- **config base 的常量**（`[atom+72]+0x29f54`）尚未完全解出，可能是 `as_nr | thread_pri`；
+  需时再追（我们的 as=0，thread_pri 可选）。
+
 **diag726 假阳性更正**：diag726 日志的 `dswap xfer=18`/变化 dscan **不是我们的 GPU**——
 所有设备创建 `OutOfMemory(Host)`（`device ready=0`），画面来自非 GPU 路径。根因是 diag725 引入的
 `inTaskWithPhysicalMask`（40-bit mask）分配随开机碎片成败，diag725 侥幸成功、diag726 失败。
