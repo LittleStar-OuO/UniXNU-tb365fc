@@ -243,11 +243,52 @@ bool allocGpuMem(GpuMem &m, size_t len)
 // A BO's pages need not be physically contiguous: the GPU's page tables map it
 // 4 KiB at a time, so real workloads (a 24 MiB render target, a tiler heap) fit
 // a fragmented physical pool that a contiguous allocation of that size cannot.
+// diag725: clean+invalidate a BO's real pages to the point of coherency by
+// PHYSICAL address, the way the hardware-verified reference (Dracen-W/Mali-G52
+// NativeMaliXnuBuffers::flushSpansPhysical) does. A virtual-address flush
+// (diag708) only reaches the CPU's view of whatever mapping it was given; the
+// non-coherent GPU reads the wired pages themselves, so the clean has to name
+// them by PA. getPhysicalSegment() is per-segment; flush each contiguous run.
+void flushGpuMemPhysical(GpuMem &m, size_t len)
+{
+    IOByteCount segLen = 0;
+    for (size_t off = 0; off < len;) {
+        const uint64_t pa =
+            m.desc->getPhysicalSegment(off, &segLen, kIOMemoryMapperNone);
+        size_t run = segLen & ~(size_t)0xfff;
+        if (run > len - off) {
+            run = len - off;
+        }
+        if (!pa || run == 0) {
+            return;
+        }
+        for (size_t done = 0; done < run; done += 0x400000) {
+            const size_t chunk = (run - done) > 0x400000 ? 0x400000 : (run - done);
+            flush_dcache64((addr64_t)(pa + done), (unsigned)chunk, 1);
+        }
+        off += run;
+    }
+}
+
 bool allocGpuMemPages(GpuMem &m, size_t len)
 {
-    IOBufferMemoryDescriptor *buf = IOBufferMemoryDescriptor::withOptions(
-        (IOOptionBits)kIOMemoryKernelUserShared | (IOOptionBits)kIODirectionInOut,
-        len, 0x1000);
+    // diag725: allocate the BO the way the hardware-verified reference does
+    // (NativeMaliXnuBuffers::allocBounded): wired pages in kernel_task with
+    // kIOMemoryMapperNone and NO kIOMemoryKernelUserShared. getBytesNoCopy()
+    // then maps the same physical pages the GPU page table and the client's
+    // IOConnectMapMemory64 use, so a kernel bzero lands where the GPU reads -
+    // there is no private kernel shadow (the diag705/711 "view split"). Fall
+    // back to the shared allocation if the wired request fails, so BO allocation
+    // can never fail outright.
+    IOBufferMemoryDescriptor *buf = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
+        kernel_task,
+        (IOOptionBits)kIODirectionInOut | (IOOptionBits)kIOMemoryMapperNone,
+        len, 0xFFFFFFFFFF000ULL);
+    if (!buf) {
+        buf = IOBufferMemoryDescriptor::withOptions(
+            (IOOptionBits)kIOMemoryKernelUserShared | (IOOptionBits)kIODirectionInOut,
+            len, 0x1000);
+    }
     m.desc = buf;
     if (!m.desc) {
         return false;
@@ -695,14 +736,12 @@ struct MaliDevice {
             if (bo[i].mem.cpu) {
                 bzero(bo[i].mem.cpu, bytes);
                 bo[i].mem.desc->performOperation(kIOMemoryIncoherentIOFlush, 0, bytes);
-                // diag708: performOperation's flush does not reach PoC for this
-                // descriptor; the reference driver uses the EL1 cache ops
-                // directly. clean (write back) then invalidate the zeroed BO to
-                // PoC so the user/GPU mapping sees the zeros.
-                // (diag714's whole-BO magic fill is removed: it scribbled the
-                // vertex arrays panvk fills, so it must not stay.)
-                clean_dcache64((addr64_t)(uintptr_t)bo[i].mem.cpu, (unsigned)bytes, 0);
-                flush_dcache64((addr64_t)(uintptr_t)bo[i].mem.cpu, (unsigned)bytes, 0);
+                // diag725: with the reference-style allocation (inTaskWithPhysicalMask,
+                // no kIOMemoryKernelUserShared) getBytesNoCopy() is the wired page
+                // itself, so the bzero above reaches the pages the GPU reads. Flush
+                // them to PoC by PHYSICAL address, as the reference does; the old
+                // virtual-address clean (diag708) only covered the CPU mapping.
+                flushGpuMemPhysical(bo[i].mem, bytes);
             }
             // diag706: diag705 proved the kernel's getBytesNoCopy() view and the
             // user/GPU view of this BO are different memory (the kernel zeroed
@@ -1523,12 +1562,14 @@ IOReturn NativeMaliUserClient::clientMemoryForType(UInt32 type,
     IOOptionBits *options, IOMemoryDescriptor **memory)
 {
     if (options) {
-        // diag724: reverted diag720's kIOMapWriteCombineCache. It did not fix
-        // the view split and diag721-723 (which carried it) then hung before
-        // the auto-bcb reset; the plain default (0) was the last state that
-        // reset reliably (diag713). Revisit only with a verified shared-mapping
-        // descriptor, not an option bit.
-        *options = 0;
+        // diag725: map the client's view of a BO the way the hardware-verified
+        // reference does (kIOMapAnywhere | kIOMapWriteCombineCache). With the
+        // reference-style allocation (inTaskWithPhysicalMask, no kernel shadow)
+        // this maps the same wired pages the GPU page table points at, so the
+        // GPU's writes are visible to the client and vice versa. diag720 tried
+        // WriteCombineCache alone, but on top of the kIOMemoryKernelUserShared
+        // shadow allocation it could not help; the allocation was the problem.
+        *options = kIOMapAnywhere | kIOMapWriteCombineCache;
     }
     if (!memory) {
         return kIOReturnBadArgument;

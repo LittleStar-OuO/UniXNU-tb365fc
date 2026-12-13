@@ -1465,6 +1465,32 @@ diag723  已回退 diag722（删除逐页 ml_io_map），恢复 diag721 行为�
 - **渲染仍未解**：heap 仍整片 ff00ff00（回退只恢复复位，不解决渲染）。映射分离的根因仍在，需
   按参考实现构造正确的共享 descriptor（下一步方向）。
 
+**diag725：按硬件验证参考（Dracen-W/Mali-G52）重做 BO 分配——去掉内核 shadow。**
+- **参照来源**：`Dracen-W/Mali-G52`（同栈 Metal→metal2vulkan→PanVK→自研 XNU NativeMali，G52 上
+  完整 iOS UI 渲染跑通）。关键文件 `xnu/NativeMaliXnuSupport.cpp` 的
+  `NativeMaliXnuBuffers::allocBounded` + `flushSpansPhysical`，`xnu/NativeMaliGpuService.cpp` 的
+  `clientMemoryForType`。
+- **参考的 BO 分配**：`IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
+  kIODirectionInOut|kIOMemoryMapperNone, bytes, (1<<40-1)&~4095)`——**没有**
+  `kIOMemoryKernelUserShared`。这样 `getBytesNoCopy()` 映射的就是 GPU 页表与客户端
+  `IOConnectMapMemory64` 同一批 wired 物理页，内核 bzero 落到 GPU 真正读的地方，无 kernel shadow
+  （即 diag705/711 的「视图分裂」根因）。清零后按**物理地址** `flush_dcache64(pa,n,1)` 刷到 PoC；
+  客户端 `clientMemoryForType` 返回同一 descriptor + `kIOMapAnywhere|kIOMapWriteCombineCache`。
+- **我们的差异（diag725 修复）**：`allocGpuMemPages` 原用
+  `withOptions(kIOMemoryKernelUserShared,...)` → `getBytesNoCopy` 是 kernel shadow；diag708 的
+  clean/flush 用的是**虚拟地址**（只刷 CPU 映射）。改为参考的 `inTaskWithPhysicalMask(...)`
+  （失败回退旧分配，保证不 OOM）+ 新增 `flushGpuMemPhysical()` 按 PA 刷 PoC；`clientMemoryForType`
+  改 `kIOMapAnywhere|kIOMapWriteCombineCache`。**不新增 per-BO map()/ml_io_map**，所以不触发
+  diag722 的 pmap 风暴、不破坏复位。
+- **PTE 已核对一致**：参考 `encodeLeaf` 的 leaf 标志 `kTypeBlock|kHapRead|kHapWrite|kShareOuter`
+  = `0x2c1`，与我们内核 `mapRangePages` 写的 `0x2c1` **完全相同**，页表编码不是问题。
+- **判据**：`v9 heapcmp` 的 `host`（内核侧应已不再存在，只有 GPU/用户视图）与 `v9 hstat`
+  是否从「整片 ff00ff00」变为「0（bzero 真正落盘）/真实 tile 数据」；`v9 vabuf 210000` 是否
+  从 ff00ff00 变成 VS 真实输出的顶点 packet；surface 是否出现非黑内容。若 heap 变 0 但仍黑，
+  则映射已修、断点回到 tiler 消费/VS 执行层。
+- **diag725 内核已构建**：`kernel.macho` sha256 `6ed9250a…`（archive=0、kernel=0）。**复位链路不变**
+  （`auto-bcb-delay=600` 保留）。
+
 ## 0.3 历史推导过程（613→627，含被后续实验否证的中间结论；当前结论见 0.0–0.2）
 
 在 `renderCommandEncoderWithDescriptor` 里把显示面 pass 强制 `loadAction=Clear, clearColor=(0,1,0,1)`
