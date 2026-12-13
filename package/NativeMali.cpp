@@ -1725,6 +1725,27 @@ IOReturn NativeMaliUserClient::sBoImport(OSObject *target, void *,
         in->bytes > (256ULL << 20)) {
         return kIOReturnBadArgument;
     }
+    // diag744 diagnostic A/B: boot-arg mali-no-host-import=1 makes every host import fail, so the Metal
+    // plug-in falls back to the copy path (as before diag737) - the reliable way to test whether the
+    // host-imported two-plane YCbCr wallpaper surface (J120.HEIC) reads stale/zero bytes on the GPU
+    // while a copied surface renders. Read once; harmless when absent.
+    {
+        static int noHostImport = -1;
+        if (noHostImport < 0) {
+            int on = 0;
+            PE_parse_boot_argn("mali-no-host-import", &on, sizeof on);
+            noHostImport = on == 1;
+        }
+        if (noHostImport) {
+            static unsigned told;
+            if (told < 8) {
+                told++;
+                kprintf("d2ih skip (mali-no-host-import) addr=%llx bytes=%llu\n",
+                        (unsigned long long)in->addr, (unsigned long long)in->bytes);
+            }
+            return kIOReturnNotReady;
+        }
+    }
     IOMemoryDescriptor *desc = IOMemoryDescriptor::withAddressRange(
         (mach_vm_address_t)in->addr, (mach_vm_size_t)in->bytes,
         kIODirectionInOut, client->task);
