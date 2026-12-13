@@ -2097,6 +2097,19 @@ device ready = 6                 ← 设备全创建
 - **下一步（明确）**：实现 **convert 写 storage buffer**（参考仓验证可行），或把 `samp tex` 探针对 YCbCr 改 8 字节先取可信读数再定。
   （按用户要求，本轮起重大突破只本地 git 存档，不推 GitHub。）
 
+**★★★★★ diag749 决定性读数（8 字节 texel 读转换图）：YCbCr convert 在 v9 上把 80% 有内容的源转成 2.4% 有内容的黑图。**
+- `samp tex 3416x3416 fmt=500 nz=200/8250`（**2.4% 非零**，rgb=200）= 转换后图像**几乎全黑**。
+  对照源 surface `wb #5 copy id=9 nz=52822/65858`（**80% 非零**，有真实壁纸内容）。
+- ⇒ **铁证**：convert 逻辑对（CPU 17 测试过）、全尺寸执行、屏障有，但 **v9 GPU 上把有内容的输入写成几乎全黑的 storage image**。
+  2.4% 非零 = 只有少数 texel 写对/边缘，绝大部分写成 0。
+- **⇒ 黑屏根因锁定**：**v9 compute 写 R16G16B16A16_SFLOAT storage image 大面积产出 0**（格式/descriptor/写路径在 v9 上不可靠）。
+  这是纯 GPU 栈（metal2vulkan convert + PanVK v9 storage image）问题，与显示/内核/复位无关。
+- **修复方向（按可行性）**：
+  - **A（最可能）**：convert 输出改 **R32G32B32A32_SFLOAT**（Rgba32f，Vulkan 核心存储格式，v9 必支持）或改 **storage buffer**——
+    参考仓证明 v9 compute 写 storage buffer 可行。改 metal2vulkan `image_formats`/`ycbcr_convert` 的 Converted 输出格式，重建 bridge。
+  - **B**：查 v9 `pan_storage_texture_emit` 对 R16G16B16A16_SFLOAT 的 descriptor 是否写错（PAN_BIND_STORAGE_IMAGE 虽标了但 v9 后端可能不支持该 storage 格式）。
+  - **C**：走 PanVK 原生 `KHR_sampler_ycbcr_conversion`（硬件 YUV 单元，避开 compute），但 metal2vulkan 未用此路径，改动大。
+
 ## 0.3 历史推导过程（613→627，含被后续实验否证的中间结论；当前结论见 0.0–0.2）
 
 在 `renderCommandEncoderWithDescriptor` 里把显示面 pass 强制 `loadAction=Clear, clearColor=(0,1,0,1)`
