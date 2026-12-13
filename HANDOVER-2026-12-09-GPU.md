@@ -2006,6 +2006,19 @@ device ready = 6                 ← 设备全创建
 - **已确证的正向改进**（均保留）：host 导入（no-copy 55→0、gop 拷贝 2.7s→27ms）、行宽块对齐（4 图像失败→0）、GPU 提交（raw=2 瞬时）。
 - **复位/安全**：diag743 于 20:31:54 启动、20:42:50 自动回 fastboot；内核零改动，Android a 槽完好。
 
+**★★★★ diag744 决定性 A/B（内核 boot-arg `mali-no-host-import=1`）：host 导入【不是】黑屏根因——copy 模式壁纸同样黑。**
+- **A/B 可靠生效**：`d2ih skip=4, d2ih ok=0`（sBoImport 被 boot-arg 强制失败，4 个表面走 copy），`no-copy refused=55`（回到 diag736 的 copy 模式）。
+- **结果**：`dscan bright` 仍 **4121**（非壁纸），`wb id=10 ff000000` 仍黑，`wb id=9 ff000000`（J120 采样面也黑）。
+  ⇒ **copy 路径与 host 导入路径【同样黑】**，**彻底排除 host 导入/coherency 假设**。黑屏与表面导入方式无关。
+- **直接坐实**：黑屏 = **metal2vulkan 的 YCbCr 420→RGB 转换链本身**在 Mali-G57 v9 上产出黑（转换 compute 或转换后的采样）。
+  与 PanVK 显示层、内核、调度、host 导入、行宽全部无关。
+- **compute 证据**：`v9 dispatch count=13x10/4x20/2x10`（LOCAL_SIZE=8，是模糊降采样 kernel；J120 的 3416/8≈427×427 转换 dispatch 在
+  total≥8 才打印，日志上限 8 看不到）。所以无法从日志断定转换 dispatch 是否跑对，但两模式皆黑 ⇒ 转换产出黑。
+- **下一步（纯 metal2vulkan 深挖）**：① 在 `ycbcr_convert.rs`/`owned_kernel.rs` 的 YCbCrConvert 路径加转换结果回读（读 storage image
+  几个 texel，看是否 0）；② dump 该 compute 的 SPIR-V（host 端 `metal2vulkan` CLI 可编译 `qc-air-slice.mtlb`，但转换 kernel 是 metal2vulkan
+  自生成，不在 QC metallib 里，需从 `bind::ycbcr_convert_module` 生成处导出）；③ 对比 Apple 语义（`ycbcr.rs` 有详尽 M4/M3 实测）。
+- **复位/安全**：diag744 于 22:24:33 启动、22:35:26 自动回 fastboot；boot-arg 只读诊断，不碰复位；Android a 槽完好。
+
 ## 0.3 历史推导过程（613→627，含被后续实验否证的中间结论；当前结论见 0.0–0.2）
 
 在 `renderCommandEncoderWithDescriptor` 里把显示面 pass 强制 `loadAction=Clear, clearColor=(0,1,0,1)`
