@@ -1594,6 +1594,19 @@ IOReturn NativeMaliUserClient::clientMemoryForType(UInt32 type,
     if (!desc) {
         return kIOReturnNotReady;
     }
+    // diag732: probe the clientMemoryForType hand-off. The 8 MiB heap (and even
+    // a 1 MiB one, diag730/731) fails IOConnectMapMemory64 with ENOMEM on every
+    // client while the kernel BO alloc succeeds. Print the type/handle, the
+    // descriptor's length and physical-segment 0 so a failing map can be told
+    // from a bad descriptor. Read-only; no map()/ml_io_map here.
+    {
+        IOByteCount sl = 0;
+        const uint64_t pa0 = desc->getPhysicalSegment(0, &sl, kIOMemoryMapperNone);
+        kprintf("d2cm type=%x h=%d len=%llu pa0=%llx sl=%llu opt=%x\n",
+                (unsigned)type, h, (unsigned long long)desc->getLength(),
+                (unsigned long long)pa0, (unsigned long long)sl,
+                (unsigned)(options ? *options : 0xdead));
+    }
     // diag724: removed diag719's d2cm probe - its desc->map() built a kernel
     // mapping on every clientMemoryForType, the same per-BO mapping storm that
     // hung diag721-723.
