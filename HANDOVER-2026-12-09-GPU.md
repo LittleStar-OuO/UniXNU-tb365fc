@@ -2086,6 +2086,17 @@ device ready = 6                 ← 设备全创建
   ③ 或加显式 `vkCmdPipelineBarrier(STORAGE_WRITE→SHADER_READ)` 后的 CACHE_FLUSH job（参考 0035/0041）。
   **方向②（convert 写 buffer 而非 image）最可能绕开这个 v9 未验证的 image 写入坑，且 storage buffer 已被同硬件验证可行。**
 
+**diag748（M2V_DUMP_CONVERTED 探针）：探针工具本身对 YCbCr 转换图像不可靠，需注意。**
+- 加了 `M2V_DUMP_CONVERTED=1`（boot-arg `mali-dump-converted=1`）：让 YCbCr 的 get_bytes 走 `read_region` 读**转换后图像**。
+  但发现：① YCbCr 的 `planes = Storage::Image && two_planes::holds_planes`，`holds_planes` 是 **b3a8** 的判定，YCbCr 为 false
+  ⇒ YCbCr 的 get_bytes **本就走 read_region（读转换图）**，不是 raw words（之前 `samp tex nz=403` 我误判为 raw）。
+  ② 但 `samp tex` 探针按 `fmt==500` 用 **4 字节/texel** 读，而转换图是 **Rgba16f 8 字节** ⇒ 探针**读错尺寸**，`nz=403` 是假象，
+  不能作为「转换图黑」的证据。**要可信读回，探针对 YCbCr 须用 8 字节 texel，或加独立 GPU 回读。**
+- **结论不变**：黑屏 = v9 compute-convert（写 storage image）→ fragment 采样 这条未验证路径；工具限制使得"转换图到底黑不黑"仍
+  未能从设备日志可信判定，但 CPU 17 测试证明逻辑正确 ⇒ 只可能是 v9 GPU 写/可见性。
+- **下一步（明确）**：实现 **convert 写 storage buffer**（参考仓验证可行），或把 `samp tex` 探针对 YCbCr 改 8 字节先取可信读数再定。
+  （按用户要求，本轮起重大突破只本地 git 存档，不推 GitHub。）
+
 ## 0.3 历史推导过程（613→627，含被后续实验否证的中间结论；当前结论见 0.0–0.2）
 
 在 `renderCommandEncoderWithDescriptor` 里把显示面 pass 强制 `loadAction=Clear, clearColor=(0,1,0,1)`
