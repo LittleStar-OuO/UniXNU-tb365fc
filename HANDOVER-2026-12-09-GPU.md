@@ -1615,13 +1615,17 @@ diag725（WriteCombineCache + inTaskWithPhysicalMask）: cd tiler rc=0（侥幸�
   假阳性（无设备）。
 - **★★ diag729：4 MiB heap 也 mmap ENOMEM（`mmap size=4194304 failed`）**。⇒ **不是 heap 大小问题**。
   连 4 MiB 都 `Cannot allocate memory`。跨轮：724/725 成功、726/727/728/729 全失败，ICD/shim/boot args 均同。
-- **正在做的决定性隔离（diag724 重刷）**：把**已知良好的 diag724 镜像**（kernel e5b12bb，无 flushGpuMemPhysical、
-  无 flush-id）重新刷入，配当前 addon（同 ICD `1f9e17c0`）：
-  - 若 diag724 重刷**能建设备** ⇒ 回归在 **diag725-728 的 kernel 改动**（boAlloc 的 `flushGpuMemPhysical`
-    PA 刷 / submitAndWait 的 flush-id），尽管创建路径看似等价；
-  - 若 diag724 重刷**也失败** ⇒ 纯环境（设备开机内存状态漂移），与代码无关。
-  结果出来后据此定位。**boAlloc 创建路径的唯一实质差异**：diag724 用 `clean_dcache64(VA)+flush_dcache64(VA)`，
-  diag725+ 用 `flushGpuMemPhysical`（PA，循环 `getPhysicalSegment`）——若回归成立，diag730 回退此处。
+- **★★★ 关键区分（diag729 日志）：内核 BO 分配成功，`IOConnectMapMemory64` 失败。**
+  `d2bo ok bytes=4194304`（内核物理内存分配成功、PTE 已设）但紧随 `mmap ... failed: Cannot allocate memory`。
+  ⇒ **不是物理内存不足**（内核能分配），而是 **`IOConnectMapMemory64` 用户映射失败**。
+- **diag724 重刷实验无效**：重刷 diag724 镜像 + 当前 addon → 全部 `LoaderNotFound`（shim 未加载，
+  信任包不匹配），不是 OOM。⇒ 此实验不能区分内核回归 vs 环境；需配套 addon 才能测旧内核。
+- **代码对比确认**：diag725(e31e53a) vs diag726(753d174) 源码唯一差异是 submitAndWait 加
+  `w32(g, base+0x30, ++flushIdSeq)`（flush-id）+ jscfg `0x81000`→`0x5000`。**均在提交路径，不可能影响
+  设备创建时的 BO mmap**。⇒ diag725 成功 / diag726 失败 **不是此改动**，只能是开机内存/映射状态漂移。
+- **diag730：tiler heap 降到 1 MiB**（ICD `a36e3fe6`，mesa-git `645b63c`）。判据：若 1 MiB 能
+  `IOConnectMapMemory64` 成功（`cd tiler rc=0`、`device ready`）⇒ 是映射/内存上限，可按上限调大；
+  若 1 MiB 仍 ENOMEM ⇒ 与大小无关，是 `IOConnectMapMemory64` 本身的映射数/端口限制，需查 shim/kernel 映射路径。
 - **原厂 tiler heap 是 GROW_ON_GPF（按需增长）**：`mali_kbase_mt6835.ko` 字符串含
   `BASE_MEM_GROW_ON_GPF`、`KBASE_JD_TILER_HEAP_CHUNK_ALLOC`、`GPU allocation attempted with
   BASE_MEM_GROW_ON_GPF but extension == 0`，符号 `mali_mmu_page_fault_grow`/`kbase_mem_grow_gpu_mapping`。
