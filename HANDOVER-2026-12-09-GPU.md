@@ -2058,6 +2058,19 @@ device ready = 6                 ← 设备全创建
   该 storage image 几个 texel 到 host buffer 打印。若为 0 ⇒ staging/转换输入问题；若有色 ⇒ 合成采样/可见性问题。这是唯一能区分
   二者的方法，需重建 `libnative_metal_bridge.a`（`build-bridge-mali.sh`）。**或**直接在设备上对静态壁纸做 CPU YCbCr→BGRA 解码绕过。
 
+**★★★★ 关键参考发现（上网找同硬件开源项目）：`Noysz/panvk-g99-jm`（FourFectVK）——Mali-G57 MC2 / MTK / Valhall v9 / Job Manager 的成熟 panvk 移植。**
+- 与我们**同 GPU（Mali-G57 MC2）、同架构（Valhall v9）、同调度模式（JM）**。README 明确「cache and memory fixes are included」。
+  它的 patches 覆盖我们踩过的每一步：`0011-v9-jm-compute-dispatch`、`0012-v9-jm-queue-submit`、`0035-v9-job-dependency`、
+  `0041-v9-kbase-fence-signal` 等（`patches/` 下 40+ 个补丁）。
+- **对黑屏的直接启发**：它把 job 分 `vtc_jc`（vertex/tiler/**compute**，core_req 0x16）和 `frag_jc`（fragment，0x01）**分两次
+  submit_and_wait**，compute 完成后才跑 fragment；不额外手动 flush，靠 **job 的 END_FLUSH_CLEAN_INVALIDATE**（G52 参考
+  `NativeMaliJobSlot::configValue` 设 `(3<<12)`=bit12+bit13）。而我们的内核 `0x5000` 只有 **END_FLUSH_CLEAN（bit12，只 clean 不
+  invalidate）**——compute 写的 storage image 写回了但纹理缓存没 invalidate，fragment 采样到旧/零 ⇒ 黑。
+- **⇒ diag747 修复**（内核 boot-arg `mali-flush-invalidate=1`）：END 升级为 **CLEAN_INVALIDATE（加 bit13，0x2000）**，
+  与 type<<8（bits 8-11）不冲突。这是对齐硬件验证参考的直接修复，纯内核 jscfg 位。
+- **更深可参考**：该仓的 `0005/0012` submit、`0035` job dependency、`0041` fence signal 与我们自研内核逐项对应，可作为后续
+  自研内核 vs kbase 的差异对照表（它跑在 stock kbase 上；我们自研 driver 需自己设 JS_CONFIG 缓存位，正是本处）。
+
 ## 0.3 历史推导过程（613→627，含被后续实验否证的中间结论；当前结论见 0.0–0.2）
 
 在 `renderCommandEncoderWithDescriptor` 里把显示面 pass 强制 `loadAction=Clear, clearColor=(0,1,0,1)`
