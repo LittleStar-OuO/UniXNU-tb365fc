@@ -1570,10 +1570,17 @@ IOReturn NativeMaliUserClient::clientMemoryForType(UInt32 type,
     if (!core || !core->up) {
         return kIOReturnNotReady;
     }
-    // The Metal plug-in maps the scanout with MALI_MAP_SCANOUT (0x40000000);
-    // NGP's own type 1 is accepted too. The descriptor is the display's
-    // presenter memory (GopFramebuffer), writable for the GPU's frame copy.
-    if (type == 0x40000000u || type == 1) {
+    // diag733: the scanout is requested ONLY with MALI_MAP_SCANOUT (0x40000000,
+    // mali_uapi.h) - the Metal plug-in calls k.map(conn, MALI_MAP_SCANOUT, ...)
+    // and never uses type 1. The old `|| type == 1` alias collided with BO
+    // handle 1: BO handles are index+1, so the FIRST allocation (the tiler
+    // heap) is handle 1, and its mmap (type = handle = 1) was routed here to
+    // the scanout descriptor instead of the heap BO. That is the whole
+    // OutOfMemory story (display not ready -> native_gop_handoff_memory() null
+    // -> ENOMEM) and, when the display was ready, the reason the heap mapped
+    // the display surface and the render came out black. Only 0x40000000 is the
+    // scanout now.
+    if (type == 0x40000000u) {
         IOMemoryDescriptor *scanout = native_gop_handoff_memory();
         if (!scanout) {
             return kIOReturnNotReady;
