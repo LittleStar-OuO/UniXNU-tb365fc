@@ -1466,7 +1466,7 @@ diag723  已回退 diag722（删除逐页 ml_io_map），恢复 diag721 行为�
   按参考实现构造正确的共享 descriptor（下一步方向）。
 
 **diag725：按硬件验证参考（Dracen-W/Mali-G52）重做 BO 分配——去掉内核 shadow。**
-- **参照来源**：`Dracen-W/Mali-G52`（同栈 Metal→metal2vulkan→PanVK→自研 XNU NativeMali，G52 上
+- **参照来源**：`Dracen-W/Mali-G52` @ `b78af2e`（同栈 Metal→metal2vulkan→PanVK→自研 XNU NativeMali，G52 上
   完整 iOS UI 渲染跑通）。关键文件 `xnu/NativeMaliXnuSupport.cpp` 的
   `NativeMaliXnuBuffers::allocBounded` + `flushSpansPhysical`，`xnu/NativeMaliGpuService.cpp` 的
   `clientMemoryForType`。
