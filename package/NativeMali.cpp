@@ -1054,13 +1054,25 @@ struct MaliDevice {
         // writes a storage image the composite (fragment) samples; if flush reduction
         // wrongly skips the flush between them on this port, the fragment reads stale
         // zeros (the black wallpaper). 0x1000 keeps END_FLUSH_CLEAN, drops reduction.
-        static int noFlushReduction = -1;
+        // diag747: the reference (Mali-G52 NativeMaliJobSlot::configValue, hardware-
+        // verified) sets END_FLUSH_CLEAN_INVALIDATE = (3<<12) = 0x3000, i.e. bit12 (clean,
+        // write back) AND bit13 (invalidate, drop stale lines). Our 0x5000 sets only
+        // END_FLUSH_CLEAN (bit12): it writes the compute's storage-image lines back but
+        // never invalidates the texture cache the fragment samples through, so the
+        // composite reads the old/zero converted image - the black wallpaper. Boot-arg
+        // mali-flush-invalidate=1 upgrades END to CLEAN_INVALIDATE (bits 12-13, no clash
+        // with the type in bits 8-11).
+        static int noFlushReduction = -1, flushInvalidate = -1;
         if (noFlushReduction < 0) {
             int on = 0;
             PE_parse_boot_argn("mali-no-flush-reduction", &on, sizeof on);
             noFlushReduction = on == 1;
+            on = 0;
+            PE_parse_boot_argn("mali-flush-invalidate", &on, sizeof on);
+            flushInvalidate = on == 1;
         }
-        const uint32_t cfgBase = noFlushReduction ? 0x1000u : 0x5000u;
+        uint32_t cfgBase = noFlushReduction ? 0x1000u : 0x5000u;
+        if (flushInvalidate) cfgBase |= 0x2000u;   // END_FLUSH_CLEAN -> CLEAN_INVALIDATE (add bit13)
         const uint32_t jscfg = cfgBase | (((uint32_t)type & 0xfu) << 8);
         const bool done = submitAndWait(gpu, headVa, shader, jscfg, raw, jsst,
                                         slot);
