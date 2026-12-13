@@ -1489,7 +1489,13 @@ diag723  已回退 diag722（删除逐页 ml_io_map），恢复 diag721 行为�
   从 ff00ff00 变成 VS 真实输出的顶点 packet；surface 是否出现非黑内容。若 heap 变 0 但仍黑，
   则映射已修、断点回到 tiler 消费/VS 执行层。
 - **diag725 内核已构建**：`kernel.macho` sha256 `6ed9250a…`（archive=0、kernel=0）。**复位链路不变**
-  （`auto-bcb-delay=600` 保留）。
+  （`auto-bcb-delay=600` 保留）。已刷 b 槽，09:51:23 启动。
+- **提交层已逐项核对参考（无差异）**：job-slot 提交序列——我们的 `submitAndWait` 写
+  `base+0x00/0x04`（HEAD_NEXT）、`base+0x10`（AFFINITY_NEXT，值=SHADER_PRESENT_LO）、
+  `base+0x18`（CONFIG_NEXT）、`base+0x20`（COMMAND=1），与参考 `writeSequence`
+  （JS_HEAD_NEXT/JS_AFFINITY_NEXT=shaderPresent_/JS_CONFIG_NEXT/JS_COMMAND_NEXT=START）**顺序与
+  偏移完全一致**（slot 0=0x1840、slot 1=0x18c0，stride 0x80）。唯一差异是 jscfg bits 8-11：v7 是
+  flush 标志、v9 是 job-type 字段（vendor 真机 0x5B00/0x5300 已验证），属架构差异非 bug。
 
 ## 0.3 历史推导过程（613→627，含被后续实验否证的中间结论；当前结论见 0.0–0.2）
 
