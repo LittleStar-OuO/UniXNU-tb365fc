@@ -1626,6 +1626,22 @@ diag725（WriteCombineCache + inTaskWithPhysicalMask）: cd tiler rc=0（侥幸�
 - **diag730：tiler heap 降到 1 MiB**（ICD `a36e3fe6`，mesa-git `645b63c`）。判据：若 1 MiB 能
   `IOConnectMapMemory64` 成功（`cd tiler rc=0`、`device ready`）⇒ 是映射/内存上限，可按上限调大；
   若 1 MiB 仍 ENOMEM ⇒ 与大小无关，是 `IOConnectMapMemory64` 本身的映射数/端口限制，需查 shim/kernel 映射路径。
+- **★★★ diag730 结果：1 MiB 也 mmap ENOMEM（`mmap size=1048576 failed`）。⇒ 与大小无关。**
+  结合"内核 d2bo 分配成功"，锁定为 **`IOConnectMapMemory64` 对同一 BO 的映射机制问题**。
+- **★★★ 定位到回归：`flushGpuMemPhysical`（diag725 引入）破坏了 BO 的后续 mmap。**
+  三方对比：
+  | diag | 分配 | boAlloc 刷法 | 结果 |
+  |---|---|---|---|
+  | 724 | KernelUserShared | `clean_dcache64(VA)+flush_dcache64(VA)` | ✅ mmap 全成功 |
+  | 725 | inTaskWithPhysicalMask | `flushGpuMemPhysical`（`getPhysicalSegment` 循环） | ✅（不同分配容忍） |
+  | 728/730 | KernelUserShared | `flushGpuMemPhysical`（`getPhysicalSegment` 循环） | ❌ mmap ENOMEM |
+  **唯一共同变量**：`flushGpuMemPhysical` 在 **kIOMemoryKernelUserShared 的 descriptor** 上循环调
+  `getPhysicalSegment`，之后该 BO 的 `IOConnectMapMemory64` 就 ENOMEM。diag724 不调它 → 全成功；
+  diag725 用 inTaskWithPhysicalMask（descriptor 类型不同）→ 容忍；diag728/730 用 KernelUserShared + 调它 → 失败。
+  （注：先前"724/725 成功=侥幸"的判断错误——其实是 **flushGpuMemPhysical 的回归**。）
+- **diag731 修复**：boAlloc 刷法回退到 diag724 的 VA 版 `clean_dcache64/flush_dcache64`（不循环
+  `getPhysicalSegment`），删除 `flushGpuMemPhysical`；保留 KernelUserShared 分配、flush-id、`*options=0`。
+  ICD 仍 1 MiB（隔离变量），设备能起来后再把 heap 调回 8 MiB。
 - **原厂 tiler heap 是 GROW_ON_GPF（按需增长）**：`mali_kbase_mt6835.ko` 字符串含
   `BASE_MEM_GROW_ON_GPF`、`KBASE_JD_TILER_HEAP_CHUNK_ALLOC`、`GPU allocation attempted with
   BASE_MEM_GROW_ON_GPF but extension == 0`，符号 `mali_mmu_page_fault_grow`/`kbase_mem_grow_gpu_mapping`。
