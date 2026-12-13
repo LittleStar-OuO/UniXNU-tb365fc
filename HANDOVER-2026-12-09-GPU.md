@@ -2047,6 +2047,17 @@ device ready = 6                 ← 设备全创建
   （参考 kbase 的 CACHE_FLUSH job / flush_id），确保 convert 的 storage image 写入对 fragment 纹理采样可见。这是纯 ICD 改动。
   或（备选）在插件对静态壁纸做一次 CPU YCbCr→BGRA 解码缓存，绕过转换——但那是绕行，不是修根因。
 
+**★★ diag746（关 flush reduction）：壁纸仍黑——flush reduction 不是原因。**
+- 内核 boot-arg `mali-no-flush-reduction=1`（jscfg 0x5000→0x1000，清 ENABLE_FLUSH_REDUCTION bit14）后，`dscan bright` 仍 **4121**，
+  `wb id=10 ff000000` 仍黑，`wb id=9 J120 nz=52822`（源有内容）。`427x427` dispatch 仍执行。
+- ⇒ 排除 flush reduction。至此 YCbCr 转换的 **逻辑（CPU 17 测试过）、dispatch（427×427）、屏障记录（Barrier::everything）、
+  flush reduction（关掉仍黑）全部排除**，仍黑。剩下最可能：**转换读的 staging 字节是 0**（`cmd_copy_buffer` surface→staging
+  在 Mali v9 上没真正把数据拷进 private staging，或 compute 读到错的 staging 地址），或 **compute storage-image 写入对 fragment
+  纹理采样不可见（纹理缓存未 invalidate，且 flush reduction 关也不够，需显式 texture-cache invalidate）**。
+- **⇒ 决定性下一步（需 Rust bridge 重建）**：在 metal2vulkan `YCbCrConvert` 路径加 GPU 回读——转换后 `vkCmdCopyImageToBuffer`
+  该 storage image 几个 texel 到 host buffer 打印。若为 0 ⇒ staging/转换输入问题；若有色 ⇒ 合成采样/可见性问题。这是唯一能区分
+  二者的方法，需重建 `libnative_metal_bridge.a`（`build-bridge-mali.sh`）。**或**直接在设备上对静态壁纸做 CPU YCbCr→BGRA 解码绕过。
+
 ## 0.3 历史推导过程（613→627，含被后续实验否证的中间结论；当前结论见 0.0–0.2）
 
 在 `renderCommandEncoderWithDescriptor` 里把显示面 pass 强制 `loadAction=Clear, clearColor=(0,1,0,1)`
