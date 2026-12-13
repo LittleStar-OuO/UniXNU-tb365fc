@@ -1697,6 +1697,15 @@ v9 vabuf 210000: 00000000 3f800000 00000000 3f800000 ... ← VS 真实输出的�
   （583 轮已定位 `validateSwap reason=4`），与 GPU 渲染无关——GPU 侧现已真正出图。
 - **下一步**：① 把 tiler heap 从 1 MiB 调回 8 MiB（type=1 已修，真实 mmap 不再受 handle 冲突影响，
   8 MiB 应能映射，给 tiler 足够空间）；② 攻显示层 `validateSwap reason=4`（让渲染结果真正上屏）。
+- **显示层 `validateSwap reason=4` 的根因（583/584 已定位，diag733 复现）**：CA 提交的显示表面
+  `w=1600 h=2560 fmt='&BGA' stride=1600`，但**实际行宽是 width×4=6400**（`alloc=16449536=6400×2560+64KiB`）。
+  '&BGA' 对象把**像素宽当行宽**报告，原始 NativeLegacyDisplay 的 `native_legacy_surface_bounds`
+  因 `stride(1600) < width×4(6400)` 拒绝 → 45k+ 帧全 reason=4 → 面板不更新。
+  - **`validateSwap`/`surface_bounds` 在冻结的原始 NativeLegacyDisplay 二进制里**，不是我们的源码，
+    改源码无效。**正解**：让插件（Metal 侧）报告/创建**正确行宽 6400 的显示表面**，使原始驱动的检查通过。
+    这是插件 IOSurface 创建/行宽上报的修正，属插件层工作。
+- **diag734**：tiler heap 1 MiB → 8 MiB（ICD `6afaef2c`，mesa-git `0300594`），验证 type=1 修复后
+  8 MiB 也能映射、渲染仍正常，给 tiler 8 级 hierarchy 足够空间。
 
 - **原厂 tiler heap 是 GROW_ON_GPF（按需增长）**：`mali_kbase_mt6835.ko` 字符串含
   `BASE_MEM_GROW_ON_GPF`、`KBASE_JD_TILER_HEAP_CHUNK_ALLOC`、`GPU allocation attempted with
