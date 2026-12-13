@@ -1607,6 +1607,12 @@ diag725（WriteCombineCache + inTaskWithPhysicalMask）: cd tiler rc=0（侥幸�
   flush-id/jscfg。这是「可靠设备 + flush-id」的干净测试。
 - **教训（写死）**：`kIOMapWriteCombineCache` 在本板会让 ≥8 MiB 的 `IOConnectMapMemory64` 间歇 ENOMEM；
   用默认 `*options=0`。diag726/727 的"上屏"都是假阳性（无设备）。
+- **原厂 tiler heap 是 GROW_ON_GPF（按需增长）**：`mali_kbase_mt6835.ko` 字符串含
+  `BASE_MEM_GROW_ON_GPF`、`KBASE_JD_TILER_HEAP_CHUNK_ALLOC`、`GPU allocation attempted with
+  BASE_MEM_GROW_ON_GPF but extension == 0`。原厂 heap **不一次性映射大块**，而是按 page-fault 分块增长。
+  我们固定 8 MiB 一次性 mmap 是 ENOMEM 的深层原因。若 diag728（options=0）仍间歇失败，下一步：
+  缩小 tiler heap（4→2 MiB）或实现 growable（shim 已有 `PANFROST_BO_HEAP ≤8MiB` 真内存路径，
+  可把 heap 降到 2–4 MiB 换取 mmap 稳定）。
 
 ## 0.3 历史推导过程（613→627，含被后续实验否证的中间结论；当前结论见 0.0–0.2）
 
