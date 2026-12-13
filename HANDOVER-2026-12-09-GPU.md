@@ -1889,10 +1889,26 @@ device ready = 6                 ← 设备全创建
   - **每帧只执行 `rp1 dr2 kpx4000`**（1 pass/2 draw/4000 px），远小于全屏 4M px；`M4000` 是模糊降采样小目标。
     即 CA 建了整条图，但**实际提交的合成帧极小**，帧间还夹着 1.7s 的 `J scheduled wait`（`nmb_command_buffer_on_scheduled`
     迟到），帧率被压到 ~1 帧/130s。
-- **⇒ 修正后的头号方向**（按性价比）：① **打通 shader/pipeline 缓存**（把 28 个 pipeline 的翻译结果缓存住，
-  消除每轮 2.6s 重编译；并研究 CA 的 default.metallib 为何被拒、能否改用已提取的 QC uber shader 变体——handover 第 5 节 #1 已有材料）；
-  ② 查 `J scheduled wait 1.7s` 的构成（scheduled 回调为何迟到——是否与 `finish` 延迟投递、`gCountsSurfaceUse` 有关）；
-  ③ 帧内容仍是「启动黑清 + 2 draw」，需确认全屏合成 pass 是否被跳过/拒（`pass-end id=1 draws=2 clear=00000000`）。
+- **★★★ 更正（diag739 复核代码）：`kpx` 是「千像素」（`pixels>>10`，NativeBridgeMetalFrontend.mm:3998），不是像素！
+  `kpx4000` = 4000×1024 ≈ **410 万像素 ≈ 整屏 1600×2560**。所以 `rp1 dr2 kpx4000` 是「1 pass / 2 draw / **全屏**」，
+  是**真正的全屏 2-draw 合成**，不是极小帧。之前把它当「启动清屏小帧」是误读，作废。**
+- **★★★ 黑屏的真正定位（diag739 采样证据）**：
+  - 三个显示面 `id=1/2`（'&BGA' 压缩拼写，plugin 已把 row 归一为 6400）和 `id=9`（纯 BGRA row=6400）都
+    `pass-end ... draws=2 clear=00000000`——**全屏清黑 + 2 draw，输出不透明黑**。
+  - 合成 pass 采样 `samp tex 3416x3416 fmt=500 nz=403 rgb=403 lbl=J120.HEIC`（壁纸 HEIC **有内容**）+
+    `scissor 0,0 1600x2560` + 片段函数 `fixed_frag_lph_cph`（CA 的固定函数合成 uber-shader）。
+  - 另一路 `samp tex 600x600 fmt=80 nz=0 lbl=image-client-storage`（**空**，因 2400 行距 vs PanVK 64B 对齐被
+    shadow，见 diag738）喂 `id=1/2` 的 `pass-end draws=2 clear=0`——这是空中间层，不是主因。
+  - **⇒ 主因收敛到：metal2vulkan 对 CA 的 `fixed_frag_lph_cph` uber-shader 的翻译/函数常量特化产出黑输出**。
+    该 shader 的 `fc_*` 是 Metal 函数常量（`fc_image_function0=1 fc_image_function1=9 fc_has_image_0A=1
+    fc_color_inputs0/1=0 fc_has_premultiply=0` 等），由运行时特化。壁纸源（J120.HEIC）有内容、被采样，但合成结果黑
+    ⇒ 特化/opcode 选择把颜色通道关掉了。**这是 handover 第 5 节 #1（CA 管线库/uber 变体，HackiOS `ca-metallib.py`）
+    要解决的核心，不是 PanVK 显示层问题。**
+- **⇒ 修正后的头号方向**（按性价比）：① **修 metal2vulkan 对 CA `fixed_*_lph_*` uber-shader 的函数常量特化**
+  （`fc_image_function*` / `fc_color_inputs*` / `fc_has_premultiply`），让合成输出壁纸颜色而非黑；这是出画面的直接钥匙。
+  ② **打通 shader/pipeline 缓存**（28 pipeline 全 miss 2.6s；CA 的 default.metallib 二元归档被拒，研究改用已提取的 QC uber 变体）。
+  ③ 查 `J scheduled wait 1.7s`（scheduled 回调迟到）。④ 600×600 空源的行距 shadow（2400 vs 64B）——次要，可让 PanVK
+  对显式 plane 行距放宽，但只是小资产。
 - **复位正常**：diag739 于 18:49:06 启动、18:59:59 自动回 fastboot（~11 min，auto-bcb-delay=600），未破坏。
 
 ## 0.3 历史推导过程（613→627，含被后续实验否证的中间结论；当前结论见 0.0–0.2）
