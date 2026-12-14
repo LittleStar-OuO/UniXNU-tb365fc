@@ -2809,3 +2809,31 @@ SIGILL（iOS/XNU 对 EL0 的 CTR_EL0 读取会 trap；mesa 的 `cache_ops_aarch6
   1. backboardd 壁纸 fragment 作业真 fault（`d2sub fail ch=5b/48`，≥0x40）→ 合成采样源坏；
   2. v9 compute 写 storage image（convert）黑/fault（diag750-753 已定位，render-pass 写 OK、compute 写坏）。
 - **保留**：`mali-dbg-swap=1` 的 d8* 探针（12 条上限，开销小），后续诊断仍用。
+
+### 8.10 ★ iDroid #193/#556：壁纸/照片全尺寸黑的权威解法（内容黑的直接参照）
+
+**命中**：iDroid issue #193「Photos draws a photo black at full size, where the rt platform makes no
+texture over an IOSurface plane」，正文明确："the same texture is what a **photo wallpaper's preview**
+would need, so the wallpaper picker is likely to show black as well"——**正是我们的壁纸 J120.HEIC**。
+
+- **根因**：`newTextureWithDescriptor:iosurface:plane:` 对一个 IOSurface plane 建纹理，iDroid 的
+  rt 平台返回 nil（`rt-unbuilt-iosurface-texture`）→ 合成空 → 黑。这是 `reims-vgpu-vulkan` 的 gap。
+- **修复 PR #556 + 补丁**：
+  - `reims-vgpu/0015`：**YCBCR8_420_2P(500) 在 IOSurface 两平面上建 rt 两平面纹理**（luma+chroma），
+    按 surface 的 range(420v/420f) + matrix(BT.601/709/2020) 读——**不再 refuse**。
+  - `metal2vulkan/0025`：`plane_formats()` 把 `(8,false,Chroma420,YCbCrReads::Codes)` 改为
+    `Codes | Converted`，让 **500 的 Converted 读也按 `[R8Unorm, RG8Unorm]` 两平面处理**。
+  - `metal2vulkan/0018` + `reims-vgpu/0012`：两平面 YCbCr 声明 ShaderWrite/RenderTarget 时**只当平面
+    (sampled)，丢掉写/渲染位**——plane texture 没有可写 image。
+- **对我们的意义（战略级）**：iDroid 的架构是**两平面 YCbCr 一律做 plane texture（R8/RG8 采样），
+  永不 convert、永不写 storage image**。这**彻底绕开 v9 compute 写 storage image 的缺陷**（我们
+  diag750-753 的核心卡点）。而我们 fork（SEMANTICS 1698）**没有 `planes.rs`/`plane_formats`**，
+  只有旧的 `ShadowSource::Converted`（compute 转成 R16G16B16A16_SFLOAT 影子 image 写）——正是
+  v9 上失败的路。
+- **可选推进方向**（按代价排序）：
+  1. **最小**：把我们的 convert 从 compute imageStore 改成 **render-pass 写**（diag753 已证 render-pass
+     写能工作）——用全屏 quad 跑 convert，绕过 v9 compute 写缺陷。工程量小，但仍是 convert 不是 plane。
+  2. **中期**：移植上游 `planes.rs`/`plane_formats`（500→[R8Unorm,RG8Unorm]）让 500 走 plane texture，
+     compute convert 只用于真正需要转换的 10-bit 格式。这是我们 fork 落后 700 版本的最大缺口。
+  3. **对照**：先看 diag763（convert-clear 青 + 多帧）确认"合成链多帧全通、内容源唯一问题"，
+     再决定投入 1 还是 2。
