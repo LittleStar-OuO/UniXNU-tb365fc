@@ -2642,3 +2642,64 @@ SIGILL（iOS/XNU 对 EL0 的 CTR_EL0 读取会 trap；mesa 的 `cache_ops_aarch6
   `docs/reference/metal.md` 的 CA 管线库/变体、host 表面导入、线性附件、测量参数最有价值。
 - **ios-topaz**（MakrSas）及 ios-spes/ios-sapphire/ios-sweet：同族移植（Adreno/Redmi）。
 - **hackios-shiba-lab**（Pixel 8, Mali-G715）：Mali 侧 metallib→SPIR-V 工具链，Mali CSF 驱动仍在路线图。
+
+---
+
+## 8. 2026-12-14 GitHub 深挖（两个决定性参考项目）
+
+### 8.1 iDroid（tiann/iDroid）—— 同栈、跑真实 iOS 用户态
+
+- 已本地克隆：`E:\workspace\tmp\iDroid-ref`。它与我们**同一套 metal2vulkan 上游**（`sources.lock`:
+  steelbrain/metal2vulkan），但用**自研用户态 ikernel** 替换 XNU，把未修改的 iOS/iPadOS 用户态
+  （launchd、backboardd、SpringBoard）跑在 Android 上。故其显示/vsync 语义必然与 backboardd 兼容，
+  是我们最权威的"backboardd 到底要什么"的参照。
+- **关键结论一（推翻旧假设）**：现代 backboardd/QuartzCore **不靠 vsync client 队列**做帧节奏，
+  而靠 **swap 共享事件**。`kernel/iokit.cpp` selector 5 `SwapEnd` 带一个 ≥0x2d0 字节状态：
+  swap id + 4 层 IOSurface id 在 `0x98`；wait 事件值 `0x50+8*slot`、signal 事件值 `0x78+8*slot`、
+  wait 端口 `0x2a8+4*slot`、signal 端口 `0x2bc+4*slot`（5 slot）。注释原文：
+  "measured: its third frame waits for the first surface's event to reach the value its first swap
+  named"。⇒ 我们 diag756/757 观察到 `vsyncWanted()=0`（+5592 队列空）**很可能本来就是正常的**，
+  不是根因；真正要保证的是**display 扫出后 signal swap 的 signal 事件**（"a phone's framebuffer
+  driver does both in the kernel"）。我们是**真实 XNU + 真实 IOMobileFramebufferLegacy family**，
+  `completeCurrentSwap()`(slot 295) 是 family 二进制实现——需确认它是否 signal 了这些事件。
+- **关键结论二（症状同源）**：iDroid KNOWN-ISSUES 记录 PowerVR/Mali 上"camera image pipeline 的
+  compute kernel 让驱动 fault → 一旦 fault 显示停止呈现、backboardd 中止"（补丁 0026）。我们 diag757
+  `d2sub fail pid=56 raw=10000 jsst=5`（backboardd 的 slot0 fragment 作业 fault）与此同源。
+- **关键结论三（YCbCr 500 两平面）**：iDroid 补丁 **0025** 把 `YCBCR8_420_2P`(500) 按
+  `[R8Unorm, RG8Unorm]` 两平面处理——**正是我们壁纸 `J120.HEIC '420f' fmt=500`**。补丁 **0042**
+  修 YCbCr 整数转换绿通道符号 bug（Adreno 830）。补丁 **0036** 给"渲染到 RGB8_420_2P"用**私有
+  RGBA32Float 镜像 + pass 前后 load/store**——与 diag753（render pass 清青色能显示、compute
+  imageStore 黑）完全吻合，是绕过 v9 compute-write 缺陷的**已验证替代路线**。
+- **版本差距（战略级）**：我们 fork 是 SEMANTICS 1698 / RUNTIME 1211；iDroid 已到 **2435 / 2603**，
+  落后约 700 个语义版本、44 个上游补丁，覆盖 YCbCr-2P/render-into-2P/volatile-image-memory-model/
+  null-descriptor 等**全部命中我们的卡点域**。
+
+### 8.2 FourFectVK / panvk-g99-jm（Noysz）—— 同款 Mali-G57 MC2 / v9 / JM
+
+- 已本地克隆：`E:\workspace\tmp\panvk-g99-jm-ref`。**完全同硬件**（Mali-G57 MC2, Valhall v9,
+  Job Manager），基于 Mesa PanVK。76 个 v9 功能补丁 + 验证证据。直接命中的：
+  - **0075** null combined-image-sampler 描述符写错子描述符（robustness2 nullDescriptor）——
+    对应 iDroid #103/#541（无 `VK_EXT_robustness2::nullDescriptor` 时需 guarded 访问）。
+  - **0076/0077** fault-report / fault-pointer-audit——正好对应我们的 `d2sub fail` 诊断。
+  - **0071** v9 texel-buffer OOB（RBA2）；**0073/0074** pool BO cache / JM shared batch scratch。
+- 我们的 mesa-patches 只有 12 个（全是 Darwin/host 相关），基线是 **AOSP Mesa 26.1-devel**（上游
+  已含 v9 JM）。Noysz 补丁针对更早的 upstream rebase（52a7497a），不能整包移植，但**思路与具体
+  改动可直接借鉴**（尤其 0075 描述符、0076 fault 报告）。
+
+### 8.3 diag750-757 横向对比（合并 iDroid 发现后的新判断）
+
+| diag | 手段 | display surface `wb id=9` | `gop frame nz` | d2sub fail |
+| --- | --- | --- | --- | --- |
+| 750 | Rgba32f convert | 全黑 `nz=0` | 0 | 3 |
+| 751 | linear storage | 黑(mid=ff000000, rgb=0) | 0 | 2 |
+| 752 | transfer-clear 红 | 黑(mid=ff000000, rgb=0) | 0 | 2 |
+| 753 | clear 青(=2) | **全青 `nz=66065 rgb=66065 mid=ff00ffff`** | **0** | 2 |
+
+- **决定性**：diag753 青色确实写进了合成器输出面（`wb id=9` 全青），但 `gop frame`（GPU blit 从
+  同一地址 0x106c00000 读）仍是 `nz=0`。⇒ 断点不止"compute 写 storage image"一处，**GOP blit
+  读取 surface 也是黑**。两种可能：(a) 合成面 `id=9` 与 gop offer 的 `swap.address` 不是同一
+  物理内存；(b) GPU blit 从该 surface 读时 cache/映射不一致（surfaceWriteBack 用 CPU getBytes 看到
+  青，blit 用 GPU 读看不到）。**下一步先确认 id=9 与 swap.address 的物理地址是否一致**，再定
+  blit 同步/映射问题。
+- `d2sub fail` 在 750-757 **全部出现**（2-3 次），是 backboardd 壁纸解码（ImageIO J120.HEIC）的
+  fragment 作业 fault，与"是否出青"不相关，但可能是"合成器状态异常/画面空"的诱因，需单列排查。
