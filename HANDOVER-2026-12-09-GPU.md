@@ -2855,3 +2855,19 @@ would need, so the wallpaper picker is likely to show black as well"——**正�
   convert 的动机（避免 v9 上不可靠的采样/写路径）。
 - **下一步**：①先查为何没有 fmt=500 采样（壁纸层是否被 CA 跳过/降级）；②若合成附件写本身坏，
   用"合成 pass 清纯色"实验（类似 diag753 但作用在 '&BGA' 附件）区分"写坏"vs"采样坏"。
+### 8.12 ★★ 屏幕实拍确认（diag764 mali-red-clear=1，2026-12-14 16:53）：显示写链全通，黑在 fragment 采样
+
+- **实拍（Iriun Webcam）**：屏幕大块**红色** + 顶部 3 块红条，其余被黑覆盖。
+- **意义（里程碑）**：`mali-red-clear=1` 强制 surface 尺寸≥1024 的合成 pass `loadAction=Clear` 红 +
+  `storeAction=Store`，红色**确实上屏** ⇒ **整条写链完全打通**：合成 render pass 附件写 → IOSurface
+  → swap → GOP blit → 面板。此前的"多帧流转"（diag762 修复）+ 现在的"合成写"都已被证工作。
+- **黑的位置精确锁定**：红色被后续 draws 用**黑**覆盖（不是没有 draw，是 draw 输出黑）。结合
+  diag763 `samp tex 630x270 fmt=1 nz=463`（纹理 CPU 侧**有内容**）⇒ **纹理有内容，但 GPU fragment
+  shader 采样得到黑**。这是**通用纹理采样**问题（sampled image descriptor / sampler / layout / tiling），
+  不是 YCbCr 特定、不是合成写、不是多帧。
+- **下一步诊断方向**：
+  1. 确认合成 fragment 采样的具体纹理：是壁纸 fmt=500（YCbCr convert 的 storage image）还是 UI fmt=1；
+     若两者都黑 → 通用采样坏；若只 fmt=500 黑 → YCbCr 特定（对应 iDroid plane-texture）。
+  2. 查 v9 sampled-image descriptor 构造（pan_storage/sampled_texture_emit）、sampler descriptor、
+     纹理 layout 是否与 GPU 期望一致（可能的 tiling/format 错配）。
+  3. iDroid plane-texture 路线（移植 planes.rs）仍是 YCbCr 的根本解，但通用采样若也坏需先修采样。
