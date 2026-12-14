@@ -2884,3 +2884,19 @@ would need, so the wallpaper picker is likely to show black as well"——**正�
 - `samp tex 630x270 fmt=1 nz=463`（UI 纹理 CPU 侧有内容）却输出黑 ⇒ **v9 sampled-image 采样/descriptor**
   问题：纹理内存有内容，fragment 采样得到 0。这是下一步核心（v9 sampled texture descriptor / layout /
   sampler / tiling）。iDroid 的 plane-texture 是 YCbCr 侧的解法，但若通用 fmt=1 采样也黑，先修采样。
+
+### 8.14 ★★ diag765 实拍：skip-format=500 后屏幕显示蓝紫渐变（非黑）——只有 YCbCr(500) 壁纸黑
+
+- **实拍（Iriun Webcam，17:14-17:15 连拍）**：屏幕稳定显示**蓝紫色渐变**（iPadOS 锁屏/启动背景色），
+  不再是纯黑。中间缺口是相机/物理反光。
+- **配置**：`mali-red-clear=1` + `mali-skip-format=500`（跳过所有采样 fmt=500 YCbCr 壁纸的 draw）。
+- **含义（决定性）**：跳过壁纸 YCbCr 采样后，**其余合成内容（蓝色背景、锁屏层）正常显示**。⇒
+  1. ✅ 合成 pass 采样 **fmt≠500** 的纹理**工作**（蓝色背景不是黑的）；
+  2. ✅ 合成输出到显示面**工作**（蓝紫上屏）；
+  3. ❌ **只有 fmt=500 YCbCr 壁纸**是黑的——它的 convert/采样是唯一坏点。
+- **这精确验证 iDroid plane-texture 路线**：把 YCbCr(500) 从 compute-convert（v9 坏）改成
+  **plane texture `[R8Unorm,RG8Unorm]` 直接采样**，壁纸就能显示。对应 metal2vulkan 补丁 0025
+  （`plane_formats` 让 500 的 Converted 读按两平面）+ 我们 fork 需移植 `planes.rs`。
+- **注**：本轮与 red-clear 同时开，蓝紫盖过了红（说明合成内容确实在红 clear 之上绘制成功）。
+- **下一步**：移植上游 `planes.rs`/`plane_formats` 让 fmt=500 走 plane texture（这是最后一道关）；
+  或先验证：单独 skip-format=500（不带 red-clear）下 home screen 是否完整显示（图标/文字）。
