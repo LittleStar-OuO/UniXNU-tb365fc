@@ -2142,11 +2142,24 @@ IOReturn NativeMaliUserClient::sGop(OSObject *target, void *,
         return kIOReturnSuccess;
     }
     if (in->op == 3) {          // complete
+        // diag762: log COMPLETE entry and its result so a broken hand-off chain is visible.
+        {
+            unsigned dbg=0;PE_parse_boot_argn("mali-dbg-swap",&dbg,sizeof(dbg));
+            static unsigned gopC;
+            if(dbg==1 && gopC<12) {++gopC;kprintf("d8sgop n=%u op=3 arg=%llu st=%u\n",
+                gopC,(unsigned long long)in->arg,in->status);}
+        }
         struct { uint64_t sequence; uint32_t status, reserved; } complete = {
             in->arg, in->status, 0
         };
-        return native_gop_handoff_call(3, client->task, &complete,
+        IOReturn rr=native_gop_handoff_call(3, client->task, &complete,
             sizeof(complete), nullptr, 0);
+        {
+            unsigned dbg=0;PE_parse_boot_argn("mali-dbg-swap",&dbg,sizeof(dbg));
+            static unsigned gopCr;
+            if(dbg==1 && gopCr<12) {++gopCr;kprintf("d8sgopr n=%u ret=%x\n",gopCr,(unsigned)rr);}
+        }
+        return rr;
     }
     return kIOReturnUnsupported;
 }
