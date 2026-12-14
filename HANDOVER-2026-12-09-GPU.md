@@ -3326,3 +3326,12 @@ would need, so the wallpaper picker is likely to show black as well"——**正�
   posix_memalign 65536 对齐、内容全绿、VkImportMemoryHostPointerInfoEXT 绑 Image）→ 采样出绿色？
   （CA 的 600x600 "nocopy" 图层与 YCbCr 壁纸就是 host-import 图像，这是与已通过的最小测试最大的差异）
 - 注意：vkDrawSelfTest 的 instance 创建现在尝试启用 VK_EXT_external_memory_host，失败则回退不启用。
+
+### 8.45 diag787：host-import 自测打 "host: no vkGetMemoryHostPointerPropertiesEXT"（取不到函数指针）
+
+- draw/tex 自测仍 PASS；host 版：backboardd/SpringBoard 都打 `probe gfx: host: no vkGetMemoryHostPointerPropertiesEXT`。
+- 可能原因：该函数在此驱动里要从 gipa(instance) 取（不是 gdpa(device)），或 instance 启用
+  "VK_EXT_external_memory_host" 失败后走了回退（未打日志，无从确认）。源码里确实有
+  panvk_GetMemoryHostPointerPropertiesEXT（panvk_device_memory.c:551）与 EXT_external_memory_host 声明。
+- 下一步：自测里改用 gipa(instance, "vkGetMemoryHostPointerPropertiesEXT")，并记录 instance 带扩展创建
+  的返回码；确认扩展在 vkEnumerateInstanceExtensionProperties 里。
