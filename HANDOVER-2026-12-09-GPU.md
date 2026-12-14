@@ -3255,3 +3255,14 @@ would need, so the wallpaper picker is likely to show black as well"——**正�
   mk780 重打 trust bundle / addon / payload。
 - 目的：如果最小三角都出不了像素 ⇒ 与本栈基础 v9 fragment draw 路径有关（可脱离 CA 复现/迭代）；
   若 PASS ⇒ CA 的合成另有原因。
+
+### 8.38 diag780：probe 的 gfx 测试没进日志 —— 添头里的 bin/libvulkan_panfrost.dylib 是 11-07 的旧 ICD（无 native_mali_log 符号）
+
+- diag780（带 gfx 测试的新 probe）日志里没有任何 "probe gfx"/"probe: start" 行。
+- 排查：addon 的 `bin/libvulkan_panfrost.dylib` 来自 `gpu/out/libvulkan_panfrost.dylib`（19.4MB，11-07 旧文件，
+  不含 native_mali_log 符号；新 ICD 在 NativeMaliMetal.bundle/libvulkan_panfrost_icd.dylib）。
+  探针 dlopen 的是 bin/…dylib → dlsym("native_mali_log") 为 NULL → 无法写进 sheng 日志。
+- 另：dexec 观察 ngpu-init 的 fork 子进程 st=127（execl probe 和 /bin/sh 都失败），probe 是否真跑过存疑；
+  dexec 只记 64 条就停。
+- diag781：把 gpu/out/libvulkan_panfrost.dylib 换成当前 ICD（备份 .bak-20261215）重打 addon，看
+  probe 这次能否打出 "probe gfx: in/out/other/failed"。
