@@ -2915,3 +2915,19 @@ would need, so the wallpaper picker is likely to show black as well"——**正�
   + 补丁 0025。
 - 备选（更小但仍是 compute 路径）：convert 改 render-pass 写（diag753 证 render-pass 写能工作），
   但 fragment 仍需采样两平面——若直接采样两平面可行则无需 convert。
+
+### 8.16 ★★ diag766 干净里程碑：纯 skip-format=500（无 red-clear）→ 蓝紫背景持续显示
+
+- 实拍（17:31 连拍）：**纯 skip-format=500**（不带 red-clear）下，屏幕稳定显示**蓝紫渐变**——
+  证明蓝紫是**真实的 iPadOS 合成背景层**（不是 red-clear 露出的红），非壁纸合成内容确实上屏。
+- 至此完整确认显示链与合成链：
+  - ✅ 多帧流转（diag762 dispatch 修复）
+  - ✅ 合成 render pass 写显示面（diag764 红）
+  - ✅ 合成采样 fmt≠500 纹理（diag765/766 蓝紫背景、fmt=1 UI nz>0）
+  - ✅ swap → GOP blit → 扫描 → 面板
+  - ❌ **仅 fmt=500 YCbCr 壁纸** convert/采样坏（skip 掉后其余全显示）
+- **最后一道关 = fmt=500 壁纸**。蓝紫无图标/文字可能因：仍在锁屏、或图标层（图标多为 fmt=80/fmt=1）
+  也未合成（待复位日志看 samp tex 与 wb）。若图标层也黑，则不止 500——需再查；若只是壁纸缺，方向已定。
+- **下一步**：等 diag766 复位日志确认蓝紫是"背景层显示+图标层黑"还是"完整锁屏"；然后专攻 fmt=500：
+  ① convert 改 render-pass 写（fragment 采样两平面，diag765 证 fragment 采样工作）；
+  ② 或移植 plane-texture 直接采样（iDroid 0025/planes.rs）。
