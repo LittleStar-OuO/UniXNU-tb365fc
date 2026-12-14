@@ -2777,3 +2777,22 @@ SIGILL（iOS/XNU 对 EL0 的 CTR_EL0 读取会 trap；mesa 的 `cache_ops_aarch6
 - **diag761**：在 `completeSwap` 入口加 `d8cs` 探针（打印传入 seq、kernseq、offered/delivered、
   match、status），直接看守卫为何失败。gpuComplete args 仍用 IOMalloc（内核无普通 struct 的全局
   operator new，`new Args` 有链接/panic 风险，已改 IOMalloc/IOFree）。
+- **diag761 结果**：`d8cs` 0 条、`d8gc`/`d8fin` 0 条 → **`completeSwap` 根本没被调用**，但插件侧
+  `complete 38us` 说明 `k.call(MALI_GOP, COMPLETE)` 执行了。⇒ 断点在 MALI_GOP selector 14 的
+  **IOExternalMethodDispatch 闸门**，早于 sGop。
+
+### 8.8 根因锁定（diag762，铁证）+ 修复
+
+- **`package/NativeMali.cpp`** 的 `kMaliExtra[]` 里 MALI_GOP(selector 14) 的
+  `checkStructureOutputSize = sizeof(MaliGopOut)`(=48)。而插件 COMPLETE 调用
+  `k.call(conn, MALI_GOP, &in, sizeof in, nullptr, nullptr)` → structureOutputSize=**0**。
+- XNU `IOUserClient::externalMethod`（iokit/Kernel/IOUserClient.cpp:6484）：
+  `count = dispatch->checkStructureOutputSize; if (count != kIOUCVariableStructureSize && count != structureOutputSize) return kIOReturnBadArgument;`
+  → `48 != 0` → **直接返回 kIOReturnBadArgument，sGop 根本不执行**。
+- ⇒ MODE(0)/WAIT(2) 传了 48 字节 out buffer（`mali_gop_out`），通过；**COMPLETE(3) 不传 out，被拒**。
+  这就是 frame 1 之后 `completeSwap` 从未被调用、`transferred` 永卡、`gop: 1 frames` 的确切原因。
+- **修复**：`kMaliExtra[]` 的 MALI_GOP `checkStructureOutputSize` 改为 `kIOUCVariableStructureSize`，
+  由 `sGop` 内部按 op 各自检查输出大小（它已对 MODE/WAIT 检查 `structureOutputSize < sizeof(...)`）。
+- **验证（diag762 重建）**：预期 `d8sgop`(op3 到达)→`d8cs`(completeSwap)→`d8gc`→`d8fin`→
+  `transferred` 清 → `dswap xfer>0` → **`gop frames>1`（首次多帧流转）**。这是本项目首次可能突破
+  "只过 1 帧"的墙。
