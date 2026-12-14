@@ -2796,3 +2796,16 @@ SIGILL（iOS/XNU 对 EL0 的 CTR_EL0 读取会 trap；mesa 的 `cache_ops_aarch6
 - **验证（diag762 重建）**：预期 `d8sgop`(op3 到达)→`d8cs`(completeSwap)→`d8gc`→`d8fin`→
   `transferred` 清 → `dswap xfer>0` → **`gop frames>1`（首次多帧流转）**。这是本项目首次可能突破
   "只过 1 帧"的墙。
+
+### 8.9 ★ 重大突破（diag762 验证通过，2026-12-14）：多帧流转打通
+
+- **`d8fin`/`d8gc` 各 12+ 条**（`st=0 rq=1 retired=1 xfer=1`）：completeSwap→gpuComplete→
+  finishGpuSwap 全链正常运行，`transferred` 每帧正确清除。
+- **`gop: 16 frames`**（此前所有 diag 永远只有 **1** 帧）、`dswap sub=15 acc=15 xfer=15`
+  （此前 xfer=0）。**dispatch 修复是本项目第一个真正突破"只过 1 帧"的修复。**
+- **帧内容仍全黑**：`gop frame N nz=0/64`、`wb id=1/2 '&BGA' nz=0 rgb=0`。`d2sub fail` 增至 7 次
+  （壁纸 fault，帧循环后每帧触发）。
+- **下一层问题（内容黑）**：帧已能到 GOP，但 GPU 合成的 surface 是黑的。两条子线：
+  1. backboardd 壁纸 fragment 作业真 fault（`d2sub fail ch=5b/48`，≥0x40）→ 合成采样源坏；
+  2. v9 compute 写 storage image（convert）黑/fault（diag750-753 已定位，render-pass 写 OK、compute 写坏）。
+- **保留**：`mali-dbg-swap=1` 的 d8* 探针（12 条上限，开销小），后续诊断仍用。
