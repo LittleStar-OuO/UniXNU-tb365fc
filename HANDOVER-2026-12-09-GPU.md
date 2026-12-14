@@ -2871,3 +2871,16 @@ would need, so the wallpaper picker is likely to show black as well"——**正�
   2. 查 v9 sampled-image descriptor 构造（pan_storage/sampled_texture_emit）、sampler descriptor、
      纹理 layout 是否与 GPU 期望一致（可能的 tiling/format 错配）。
   3. iDroid plane-texture 路线（移植 planes.rs）仍是 YCbCr 的根本解，但通用采样若也坏需先修采样。
+
+### 8.13 diag764 日志厘清：红确实到扫描输出，合成面能红；黑在 fragment 采样+计算
+
+- **`wb id=1/2 mid=ffff0000 nz=66065 rgb=66065`**：合成面 '&BGA' 是**红**（BGRA 0xffff0000 = R=ff 红），
+  CPU 读确认合成 pass 写红成功。
+- **`dscan` 两条**：一条早期 `px0=0`（黑，采样时刻早），一条 **`px0=ffff0000 nz=32768/32768`（全红）**
+  —— **内核扫描确实读到红**。⇒ 红真到扫描输出，屏幕红属实。
+- **`gop frame nz=0`**：GOP blit 路径读的是**早期黑帧**（GPU blit 慢/滞后），非最终态。
+- **结论**：显示链（合成写→swap→扫描/GOP→面板）**完全打通且能出红**。正常合成黑的原因收窄到
+  **fragment shader 采样纹理 + 计算 → 输出黑**（不是 clear、不是写、不是扫描、不是多帧）。
+- `samp tex 630x270 fmt=1 nz=463`（UI 纹理 CPU 侧有内容）却输出黑 ⇒ **v9 sampled-image 采样/descriptor**
+  问题：纹理内存有内容，fragment 采样得到 0。这是下一步核心（v9 sampled texture descriptor / layout /
+  sampler / tiling）。iDroid 的 plane-texture 是 YCbCr 侧的解法，但若通用 fmt=1 采样也黑，先修采样。
