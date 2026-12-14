@@ -3307,3 +3307,13 @@ would need, so the wallpaper picker is likely to show black as well"——**正�
   `probe gfx: tex: no physical device` —— 同进程里 vkDrawSelfTest 的 instance/device 还活着时，
   再 vkCreateInstance + vkEnumeratePhysicalDevices 返回 count=0。
 - diag785：vkSampleSelfTest 改为复用 vkDrawSelfTest 的 device/gdpa（签名 vkSampleSelfTest(device, gdpa)）。
+
+### 8.43 ★ diag785：采样版自测也通过（tex: in=2016 out=2016 other=0 failed=0）
+
+- 复用 device 后 textured 三角正确：采样 64x64 RGBA8 OPTIMAL 纹理经 combined image sampler → 三角内
+  恰为纹理绿、外为蓝。
+- ⇒ 最小 v9：draw ✓、texture() 采样（OPTIMAL 小图）✓、混合未测、双 attachment 未测、大图未测；
+  CA 合成仍有 fault。剩下差异候选：**host-import / linear（buffer-backed / IOSurface / YCbCr）纹理**、
+  混合、memoryless 第二 attachment、1600x2560 大目标、多 draw。
+- diag786：把自测纹理改成 VK_IMAGE_TILING_LINEAR（CA 的 600x600 "nocopy" 图层和 YCbCr 壁纸都是
+  host 导入/linear 一类的 backing）→ 看采样 linear 纹理是否就 fault。
