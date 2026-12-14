@@ -2746,3 +2746,19 @@ SIGILL（iOS/XNU 对 EL0 的 CTR_EL0 读取会 trap；mesa 的 `cache_ops_aarch6
   的 gpuRequest/retired/transferred 状态），定位"frame 1 后 transferred 为何不清"。若 d8fin 显示
   finishGpuSwap 正常清 transferred 但 kickOnce 仍不进 → 是 `kickSwapQueue` 的 rekick/transferred
   竞态；若 d8fin 根本没打印 → completeSwap→gpuComplete 回调没到。
+
+### 8.6 diag759 结果 + diag760 修复（2026-12-14，根因锁定）
+
+- **d8ent**：`n=1 xfer=0 val=1`（frame 1 正常）；`n=2/3 xfer=1 val=1`（frame 2/3：transferred 卡住，
+  pending swap 有效）。**`d8fin` 0 条**（`finishGpuSwap` 从未被调用）。
+- 排查 ABI：插件 `mali_gop_in{op,status,arg}` → Mali `gopCall` COMPLETE 正确构造
+  `{sequence=in.arg,status,reserved}` → 内核 `NGPComplete{sequence,status,reserved}` 布局一致，
+  sequence 往返正确。⇒ **不是 ABI 错位**。
+- **根因（diag760 修复）**：`gpuComplete`（display 驱动，被 `completeSwap` 在 Mali user-client 线程调用）
+  把**栈上的 `args`** 传给 `IOWorkLoop::runAction`。work loop 异步执行 action 时栈指针已失效 →
+  `finishGpuSwap` 从未运行（d8fin 0 条）→ `transferred` 永远 true → frame 2/3 永不转移
+  （`dswap xfer=0`、`gop: 1 frames`）。**修复**：args 改堆分配（`new Args`），action 内 `delete`，
+  并检查 `runAction` 返回值失败时同步回退。加 `d8gc` 探针（gpuComplete 入口）。
+- 待 diag760 验证：若 `d8fin` 出现 + `dswap xfer>0` + `gop frames>1` → 转移恢复；之后才轮到
+  "GOP 读到的帧是否非黑"（壁纸 fault ch=48/5b + convert 写 storage image 的问题）。
+- **注意**：`gpuComplete` 修复若成立，是**第一个真正让多帧流转起来的修复**——此前所有 diag 都只过 1 帧。
