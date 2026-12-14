@@ -3120,3 +3120,18 @@ would need, so the wallpaper picker is likely to show black as well"——**正�
   (cacacaca) → 合成黑。
 - **下一步**：把 dumpx 时间窗提前到**最早帧**（如 `mali-dump=1:5` 或改 DUMP_TIME 到 1:20s），抓 CA 初始化
   图层的 command buffer，看 600x600 首次由哪个 pass/dispatch/blit 写、是否落地。
+
+### 8.29 ★★ 方向转变：合成 draw 几何退化（clear 显示、draw 不画）
+
+- 合成 pass（`fixed_frag_lph_cph`/`fixed_vert_lph_spc`，1600x2560）第一个 draw：`pipe-c c0 f80 mask=15
+  bl=0`（**写显示面、无混合**）。bl=0 的 draw 若画会**覆盖** c0 的 clear（红）。但用户肉眼 red-clear
+  时**整屏红**（draw 没覆盖）⇒ **draw 没画任何像素**（几何退化/零面积/fragment 全 discard）。
+- 与所有事实吻合：
+  - clear（无几何）→ 显示（红）✅
+  - draw（几何退化）→ 不画 → 屏幕只剩 clear（黑/红）✅
+  - 600x600 `cacacaca` 未初始化（draw 没写它）✅
+  - 合成采样 600x600（黑/垃圾）→ 输出黑 ✅
+- **根因新方向 = v9 合成 draw 几何退化**（VS 产出退化/NaN/屏幕外位置，静默丢几何）。这正与
+  HANDOVER 早期记的"静默丢几何：VS position 退化"、Noysz"v9 position shader 退化静默剔除"一致。
+- **下一步**：查 `fixed_vert_lph_spc` 的 VS 输出位置（顶点坐标）——是否 NaN/退化。用 mali-dump 的
+  vertex 输出、或 GPU 探针读 VS 输出 varying/position。这是比采样/写更本质的方向。
