@@ -3290,3 +3290,13 @@ would need, so the wallpaper picker is likely to show black as well"——**正�
   vk_icdGetInstanceProcAddr 只在 19.6MB 的 ICD 里）。
 - diag783：vp 自测改用 dlsym(gIcdHandle,"vkGetInstanceProcAddr")（并保留 vk_icdGetInstanceProcAddr
   fallback）；vkSelfTestLog 的 native_mali_log 加 RTLD_DEFAULT fallback。
+
+### 8.41 ★ diag783：插件内最小 v9 draw+readback 测试通过（in=2016 out=2016 other=0 failed=0）
+
+- 用 shim 的 vkGetInstanceProcAddr 后，backboardd 与 SpringBoard 各打出
+  `probe gfx: in=2016 out=2016 other=0 failed=0` —— 64x64 RGBA8 clear+三角+copy 回读
+  **逐像素全对**（三角内红 2016 点、外蓝 2016 点、other=0）。
+- ⇒ **本栈 v9 的普通 fragment draw（单 draw、无采样、无混合、OPTIMAL 小图）能正确出像素**。
+  CA 合成与它的差异面（采样 / 混合 / 双 attachment / memoryless / 大图 / 多 draw）才是问题所在。
+- diag784：自测加**采样版**（vkSampleSelfTest：64x64 RGBA8 纹理经 combined image sampler
+  在 FS 里 texture()，三角内应=纹理绿 0xff00ff00、外=蓝）→ 直接检验"采样"这个与 fault 相关的面。
