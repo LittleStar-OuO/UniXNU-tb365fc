@@ -2054,6 +2054,38 @@ IOReturn NativeMaliUserClient::sSubmit(OSObject *target, void *,
                                                     off, pw[0], pw[1], pw[2], pw[3]);
                                             pw += 4;
                                         }
+                                        // A polygon list with no word set after the tiler job
+                                        // means the tiler binned nothing.
+                                        const size_t prem =
+                                            client->core->dev.cpuForVaRemain(poly);
+                                        const size_t scan =
+                                            0x40000 < prem ? 0x40000 : prem;
+                                        unsigned nz = 0;
+                                        size_t firstNz = 0;
+                                        for (size_t k = 0; k + 4 <= scan; k += 4) {
+                                            if (pw[k / 4] != 0) {
+                                                if (!nz) firstNz = k;
+                                                nz++;
+                                            }
+                                        }
+                                        kprintf("d2pz nz=%u of %u first=%llx\n", nz,
+                                                (unsigned)(scan / 4),
+                                                (unsigned long long)(poly + firstNz));
+                                    }
+                                    // The heap descriptor the tiler context points at:
+                                    // size, base, bottom, top.
+                                    const uint64_t heap =
+                                        ((uint64_t)tw[7] << 32) | tw[6];
+                                    uint8_t *h = client->core->dev.cpuForVa(heap);
+                                    if (h) {
+                                        const uint32_t *hw =
+                                            reinterpret_cast<const uint32_t *>(h);
+                                        kprintf("d2dh %08x %08x %08x %08x %08x %08x %08x %08x\n",
+                                                hw[0], hw[1], hw[2], hw[3], hw[4],
+                                                hw[5], hw[6], hw[7]);
+                                    } else if (heap) {
+                                        kprintf("d2dh unmapped %llx\n",
+                                                (unsigned long long)heap);
                                     }
                                 } else if (tiler) {
                                     kprintf("d2dt unmapped\n");

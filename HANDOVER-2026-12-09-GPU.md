@@ -3157,3 +3157,27 @@ would need, so the wallpaper picker is likely to show black as well"——**正�
 - **下一步 diag774**：boot arg `mali-skip-draws=1,2,2`（跳过每 cb pass1 的第 2 个 draw = 采样 600x600 的
   PBGRABsovXm_TimgA2Xhf_Isrc），看 fault 是否消失；同核 kernel dump 再加 d2rw（RT 描述符 fbd+0x80）、
   d2sp（sample locations）、d2pl/d2pw（polygon list 内容）。fault 消失 ⇒ 该 draw 的采样资源引起。
+
+### 8.31 diag774（2026-12-15 凌晨）：skip-draws=1,2,2 让合成 pass 不再 fault；剩余 2 次 fault 的 FBD/DCD 都正常
+
+- 启动参数 `mali-skip-draws=1,2,2`（跳过每个 cb pass1 的第 2 个 draw = 采样 600x600 的
+  `PBGRABsovXm_TimgA2Xhf_Isrc`）**生效**：早期 draws=2 的合成 pass 变成 draws=1，**不再 fault**
+  （d2sub fail 整跑从 8 次降到 2 次）。
+- 剩余 2 次 fault：pass#5 (draws=4, `PBGRABsovXm_TcimA2Xhf_IsrcM1`, 采样 600x600,
+  `fc_memoryless_index0=2`) ch=5b；pass#14 (draws=15, `PBGRABsovXm_TlrpA2Xhf_Isrc_Iclr`) ch=48。
+  ⇒ 采样 draw 与 fault 强相关（跳掉采样 draw 的 pass 不 fault；仍有采样 draw 的 pass 还会 fault）。
+- 新 dump（首个 fault 的 FBD, ptr=0xc9d000, v=0xc9d005, rts=2）：
+  - word0=1 → pre_frame_0=Always（该 pass 有 pre-frame clear shader），word6-7 dcds=0xc9e900（非 0）。
+  - d2dd（DCD@0xc9e900, 128B）: minz=0/maxz=1.0, depth/stencil=0xc9e8c0, blend count=2 blend=0xc9e800,
+    fau_count=2, resources=0xc9e884, shader=0xc69c80, fau=0xc9ea80 —— 字段自洽（与 Noysz fa_draw 布局一致）。
+  - sample_locations=0xc10000 → `00800080 ...`; RT0 w0=0x04000000 w1=0x060a8299 wb=0x044b0000
+    row=0x1900(6400) surf=0xfa0000(16384000=1600*2560*4 ✓); RT1 w0=0x04000400 w1=0x860a8098
+    (memoryless 无 wb)。
+  - tctx: polygon list(低48)=0x3d6480, heap desc=0xc9d120; **d2pw: 0x3d6480 前 0x80 字节全 0**。
+  - 注意 0x3d6480 + ~0x29b80 = 0x400000（正好 heap 2MiB top，说明 tiler 确实按 1600x2560 的
+    polygon list 大小（hierarchy mask 0xff）从顶部分配了这块）。
+- 解释线索：red-clear 的屏幕红来自 **fault 停止之后** 的 pass（diag764: 最后一次 fail 行 1689，
+  红 dscan 从 2513 起），且那些 pass 不 fault 却也盖不掉红色 ⇒ "draw 不上屏" 未必由 fault 引起；
+  v9 的 pre-frame（clear）shader 能出像素（红），但普通 draw 不覆盖。
+- **下一步 diag775**：内核 fault dump 增加 d2pz（polygon list 0x40000 字节范围非零计数/首个非零地址）
+  与 d2dh（heap desc: size/base/bottom/top）看 tiler 是否真的 bin 了图元（polygon list 是否为空）。
