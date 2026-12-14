@@ -3092,3 +3092,18 @@ would need, so the wallpaper picker is likely to show black as well"——**正�
   非 dispatch，可能从未被写，永远黑）。
 - **必须换手段**：用 `mali-dump=FIRST:COUNT`（前端全量 dump，不受探针上限）精确看**合成 pass 的每个
   draw 采样的纹理、其亮度网格、attachment**，确认合成 draw 到底采样什么、那个纹理真实内容。
+
+### 8.27 diag770 mali-dumpx 全量 dump：合成只采样 1 个 600x600 纹理（黑），且该纹理在捕获帧内未被任何 pass/dispatch 写
+
+- 合成主 pass（cb 1/4/6/8 pass 1，1600x2560）：`c0 f80 load2(Clear black 0,0,0,0) store1;
+  c1 f80 memoryless`。**2 draws**：draw1 `PBGRAXm_A2Xhf`(纯色背景)、draw2 `PBGRABsovXm_TimgA2Xhf_Isrc`
+  (采样 image 合成)。
+- **draw2 唯一采样纹理 = fragment texture 3: `600x600 f80 image-client-storage`（nocopy）**，而它 `nz=0`（黑）。
+- **600x600 在捕获帧内：无 pass-target、无 600/75/37 dispatch** ⇒ 它不是 render pass / compute 写的
+  （或由别进程/超出捕获范围写）。它是合成唯一的彩色内容源，黑 → 合成黑。
+- CA 还跑 blur/downsample 管线（`downsample_*_frag`、`narrow_blur_*_frag`，`_Isrc`），ok=1。
+- **核心待解**：600x600 image-client-storage 由谁写、为何黑。`nocopy`=GPU 纹理非 IOSurface 拷贝。
+  可能：(a) 由别的进程/上下文写（非 backboardd 捕获范围）；(b) 由 blit/copy 写（非 pass/dispatch，
+  dumpx 未覆盖）；(c) v9 上某种写不落地。
+- **下一步**：查 600x600 的来源——是哪个进程/如何创建的（`nocopy` 来源），以及是否有 blit/copy 写它。
+  或换更直接：确认"一个确实被写过的纹理被合成采样能否显示"（用一个已知写入的纹理替换 600x600 验证）。
