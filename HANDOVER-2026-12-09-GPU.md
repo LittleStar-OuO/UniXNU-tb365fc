@@ -3033,3 +3033,20 @@ would need, so the wallpaper picker is likely to show black as well"——**正�
   上限影响**的手段：在 convert dispatch 后、合成前，用**内核/前端**直接读 storage image 特定像素
   （而非采样探针），或看 gop frame 在 convert-clear 下是否含青（若 gop 读的扫描输出有青但屏幕无 → 显示路径；
   若 gop 也黑 → 合成没采样）。
+
+### 8.23 ★★ diag768 铁证：convert 的 storage image id=9 是青的，但显示面/gop/扫描全黑
+
+- **`wb id=9 mid=ff00ffff rgb=66065`（全青）**：convert-clear 成功把 convert 的 storage image 清成青色。
+- **但 `id=1/2`（显示面）`mid=00000000 rgb=0`（黑）、`gop frame nz=0`（扫描输出黑）、`dscan bright=0`、
+  屏幕黑**（视觉+ gop/dscan，不受探针上限影响）。
+- **铁证结论**：**convert 输出（storage image, 青）与合成/显示完全脱节**——合成 pass 不把 id=9 的青色
+  合成进显示面。这不是"采样黑"，是**合成根本不使用 convert 的 storage image**（或采样它得黑且不可见）。
+- **这与 iDroid plane-texture 路线完全吻合**：不应 convert 到 storage image 再采样；应让合成**直接采样
+  YCbCr 两平面**（R8/RG8），彻底不经 storage image / compute convert。
+- **可靠事实链（全部视觉/计数，非探针）**：
+  1. red-clear → 整屏红（显示面 render-pass 写 OK）
+  2. convert-clear → id=9 青、但显示面黑（convert storage image 与合成脱节）
+  3. 正常 → 黑
+- **最终修复方向（唯一）**：移植 plane-texture——`metal2vulkan` 让 YCbCr(500) 采样直接读两平面
+  `[R8Unorm,RG8Unorm]`（参照上游 planes.rs + 补丁 0025），runtime 不再 convert 到 storage image。
+  这是打通壁纸+所有 YCbCr 内容的根本解。
