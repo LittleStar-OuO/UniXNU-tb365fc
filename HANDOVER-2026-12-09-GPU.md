@@ -2703,3 +2703,30 @@ SIGILL（iOS/XNU 对 EL0 的 CTR_EL0 读取会 trap；mesa 的 `cache_ops_aarch6
   blit 同步/映射问题。
 - `d2sub fail` 在 750-757 **全部出现**（2-3 次），是 backboardd 壁纸解码（ImageIO J120.HEIC）的
   fragment 作业 fault，与"是否出青"不相关，但可能是"合成器状态异常/画面空"的诱因，需单列排查。
+
+### 8.4 Noysz panvk-g99-jm 的 job-status 语义纠正（同硬件 G57/v9/JM，2026-12-14 核对）
+
+读了 Noysz 的 `docs/raw-jm-progress.md`、`docs/historical-superseded.md`、`docs/porting-log.md`，
+纠正三个我们此前的误读，**全部影响对 diag753/757 日志的判断**：
+
+1. **`exception_status`/job header word0 编码**（r54p1 UAPI `mali_base_jm_kernel.h`）：
+   `0x00`=未开始，`0x01`=DONE(成功)，`0x03`=STOPPED，`0x04`=TERMINATED，`0x08`=ACTIVE，
+   **`>=0x40`=真 fault**（`RANGE_HW_FAULT_OR_SW_ERROR_START=0x40`）。**"非零=错误"是错的**。
+   用此规则解码我们 diag753：
+   - `d2r slot=1 ty=11 raw=2 st1=5 ch=1` → MALLOC_VERTEX(ty=11) DONE，`ch=1`=成功 ✅
+   - `d2sub ok raw=1 jsst=5` → fragment 链 raw=1(doneBit)=DONE ✅
+   - `d2sub fail pid=56 raw=10000 jsst=5 st0=5 st1=5 ch=5b` → `raw` bit16=slot0 faultBit；
+     **`ch=5b >= 0x40` = 真 fault** ❌ ⇒ **backboardd(pid56) 壁纸(J120.HEIC)的 fragment 作业确是真
+     GPU fault**，不是误报。`jsst=5`(JS_STATUS 寄存器) 是另一码事（`0x5` 不在异常表，raw doneBit 已置）。
+   - ⇒ 黑屏的深层诱因之一：**合成采样的壁纸纹理，其自身的 fragment 作业 fault → 产出垃圾/黑 →
+     合成输出黑**。这与"是否出青"(diag753 是绕过 compute 的 clear 控制实验)不矛盾。
+2. **`d2hp pre/post heap 全零` 不是 bug**：tiler heap 是 GPU 私有、`ALLOC_ON_FAULT`，CPU 读全零是
+   **正常**的；Noysz 证明同样的"UNREADABLE/全零"在成功渲染的 run 里也出现。**不要再追这条**。
+   （diag753 `d2hp heap 00000000` 全是假线索，与 Noysz historical-superseded #1 完全一致。）
+3. **v9 的静默丢几何**：Noysz 记录 v9 上 tiler 从 heap 分配 vertex packet，若 position shader 退化/NaN
+   则被静默剔除、**不报 fault**。我们若见"作业 DONE 但画面空"，除 fault 外还要查 VS position 产出。
+   其 `type=11`(MALLOC_VERTEX)/`type=9`(FRAGMENT) 与我们 `d2cj ty=9`/`d2r ty=11` 对得上。
+
+**对 diag758 的意义**：d8swap 仍要看（surface 身份 + swap 是否带共享事件），但**真 fault（ch=5b）是
+更硬的根因线**——壁纸 fragment 作业在 v9 上 fault，需查该作业的 DCD/descriptor/资源绑定为何触发
+`>=0x40` 的硬件错误（可能对应 PanVK 描述符 0075 null-slot、texel-buffer OOB 0071 等）。
