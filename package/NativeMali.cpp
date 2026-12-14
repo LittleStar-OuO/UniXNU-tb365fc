@@ -1968,6 +1968,100 @@ IOReturn NativeMaliUserClient::sSubmit(OSObject *target, void *,
                                     kprintf("d2cfa %d off=%x\n", j, off + k);
                             }
                         }
+                        if (ty == 9) {
+                            // v9 Fragment Job payload word2: Framebuffer pointer bitfield
+                            // (bit0 type, bit1 zs crc, bits2-5 rt_count-1, bits6+ ptr>>6).
+                            const uint64_t fbv =
+                                *reinterpret_cast<const uint64_t *>(p + 0x28);
+                            const uint64_t fbd = fbv & ~0x3full;
+                            kprintf("d2fb ptr=%llx v=%llx zs=%u rts=%u\n",
+                                    (unsigned long long)fbd,
+                                    (unsigned long long)fbv,
+                                    (unsigned)((fbv >> 1) & 1),
+                                    (unsigned)(((fbv >> 2) & 0xf) + 1));
+                            uint8_t *f = client->core->dev.cpuForVa(fbd);
+                            if (f) {
+                                const uint32_t *w =
+                                    reinterpret_cast<const uint32_t *>(f);
+                                for (int off = 0; off < 0x40; off += 16) {
+                                    kprintf("d2fw %02x %08x %08x %08x %08x\n",
+                                            off, w[0], w[1], w[2], w[3]);
+                                    w += 4;
+                                }
+                                // Render target descriptors follow the 128-byte FRAMEBUFFER
+                                // aggregate; the sample positions array sits at word 4.
+                                const uint64_t spl =
+                                    *reinterpret_cast<const uint64_t *>(f + 16);
+                                uint8_t *sp = client->core->dev.cpuForVa(spl);
+                                if (sp) {
+                                    const uint32_t *sw =
+                                        reinterpret_cast<const uint32_t *>(sp);
+                                    kprintf("d2sp %08x %08x %08x %08x\n",
+                                            sw[0], sw[1], sw[2], sw[3]);
+                                } else if (spl) {
+                                    kprintf("d2sp unmapped %llx\n",
+                                            (unsigned long long)spl);
+                                }
+                                uint8_t *r = client->core->dev.cpuForVa(fbd + 0x80);
+                                if (r) {
+                                    const uint32_t *rw =
+                                        reinterpret_cast<const uint32_t *>(r);
+                                    for (int off = 0; off < 0x80; off += 16) {
+                                        kprintf("d2rw %02x %08x %08x %08x %08x\n",
+                                                off, rw[0], rw[1], rw[2], rw[3]);
+                                        rw += 4;
+                                    }
+                                }
+                                const uint64_t dcds =
+                                    *reinterpret_cast<const uint64_t *>(f + 24);
+                                const uint64_t tiler =
+                                    *reinterpret_cast<const uint64_t *>(f + 56);
+                                kprintf("d2fd dcds=%llx tiler=%llx\n",
+                                        (unsigned long long)dcds,
+                                        (unsigned long long)tiler);
+                                uint8_t *d = client->core->dev.cpuForVa(dcds);
+                                if (d) {
+                                    const uint32_t *dw =
+                                        reinterpret_cast<const uint32_t *>(d);
+                                    for (int off = 0; off < 0x80; off += 16) {
+                                        kprintf("d2dd %02x %08x %08x %08x %08x\n",
+                                                off, dw[0], dw[1], dw[2], dw[3]);
+                                        dw += 4;
+                                    }
+                                } else if (dcds) {
+                                    kprintf("d2dd unmapped\n");
+                                }
+                                uint8_t *t = client->core->dev.cpuForVa(tiler);
+                                if (t) {
+                                    const uint32_t *tw =
+                                        reinterpret_cast<const uint32_t *>(t);
+                                    kprintf("d2dt %08x %08x %08x %08x %08x %08x %08x %08x\n",
+                                            tw[0], tw[1], tw[2], tw[3], tw[4],
+                                            tw[5], tw[6], tw[7]);
+                                    // The tiler writes the polygon list pointer back into the
+                                    // context (low 48 bits; flags in the top bits).
+                                    const uint64_t poly =
+                                        (((uint64_t)tw[1] << 32) | tw[0]) &
+                                        0xffffffffffffull;
+                                    kprintf("d2pl %llx\n",
+                                            (unsigned long long)poly);
+                                    uint8_t *pl = client->core->dev.cpuForVa(poly);
+                                    if (pl) {
+                                        const uint32_t *pw =
+                                            reinterpret_cast<const uint32_t *>(pl);
+                                        for (int off = 0; off < 0x80; off += 16) {
+                                            kprintf("d2pw %02x %08x %08x %08x %08x\n",
+                                                    off, pw[0], pw[1], pw[2], pw[3]);
+                                            pw += 4;
+                                        }
+                                    }
+                                } else if (tiler) {
+                                    kprintf("d2dt unmapped\n");
+                                }
+                            } else {
+                                kprintf("d2fw unmapped\n");
+                            }
+                        }
                         va = next;
                     }
                 }

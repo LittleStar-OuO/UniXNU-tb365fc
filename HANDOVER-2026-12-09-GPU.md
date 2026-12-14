@@ -3135,3 +3135,25 @@ would need, so the wallpaper picker is likely to show black as well"——**正�
   HANDOVER 早期记的"静默丢几何：VS position 退化"、Noysz"v9 position shader 退化静默剔除"一致。
 - **下一步**：查 `fixed_vert_lph_spc` 的 VS 输出位置（顶点坐标）——是否 NaN/退化。用 mali-dump 的
   vertex 输出、或 GPU 探针读 VS 输出 varying/position。这是比采样/写更本质的方向。
+
+### 8.30 diag773（2026-12-15）：faulting fragment job 的 FBD/tctx 正常；fault 更可能在别处
+
+- **状态码表**（`Mali-G52-ref/third_party/linux-panfrost/.../panfrost_device.h`）：
+  `0x48 = JOB_BUS_FAULT`，`0x5b = IMPRECISE_FAULT`（其余 0x40 JOB_CONFIG_FAULT … 0x5a ADDR_RANGE_FAULT）。
+  ⇒ 合成 pass 的 fragment 作业是**总线级 fault**，不是"几何静默丢弃"（dumpx 顶点坐标 500,980→1100,980 正常）。
+- **v9 Framebuffer 指针是位域**（`v9.xml` Framebuffer pointer）：bit0=type, bit1=ZS CRC, bits2-5=RT数-1,
+  bits6+=ptr>>6。`0x02500005` → ptr=0x02500000, rt_count=2 —— 之前当"未对齐指针"是误读，正常。
+- diag773 kernel dump（sSubmit fault 路径）新增 d2fb/d2fw/d2fd/d2dd/d2dt，实测（首次 fault 时）：
+  - `d2fb ptr=2500000 v=2500005 zs=0 rts=2`
+  - FBD params: word0=0（各 frame shader mode=Never）, word4-5 sample_locations=0x00c10000,
+    word6-7 **frame_shader_dcds=0**, word8=0x09ff063f (1600x2560), word10=0x09ff063f (bounds 全屏),
+    word11=0x02085080 (1x, tile log2=8→256, RT count 2, cbuf alloc 2048), word12=0x00010000 (默认 Z D24),
+    word14-15 tiler=0x02500140。
+  - d2dt (tctx @0x2500140): `003d6480 00ff0000 000400ff 09ff063f ... 02500120` →
+    polygon list 低48位=0x3d6480（在 heap 0x200000.. 内；高位 flags=0xff，正常，Noysz："tiler updates the
+    polygon list pointer (flags in the top bits)"），hierarchy mask 0xff，FB w/h ✓，heap=0x2500120。
+  - ⇒ **FBD/tctx 字段表面都正常**（结构、大小、边界、指针均在已映射范围）。
+- 每次 fault 仍紧跟合成 pass（draws=2 / 偶尔 draws=5，tiler 作业 ch=1 OK），fault 8 次/整跑（ch=48 首次，之后 5b）。
+- **下一步 diag774**：boot arg `mali-skip-draws=1,2,2`（跳过每 cb pass1 的第 2 个 draw = 采样 600x600 的
+  PBGRABsovXm_TimgA2Xhf_Isrc），看 fault 是否消失；同核 kernel dump 再加 d2rw（RT 描述符 fbd+0x80）、
+  d2sp（sample locations）、d2pl/d2pw（polygon list 内容）。fault 消失 ⇒ 该 draw 的采样资源引起。
