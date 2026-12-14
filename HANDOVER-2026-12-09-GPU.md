@@ -2837,3 +2837,21 @@ would need, so the wallpaper picker is likely to show black as well"——**正�
      compute convert 只用于真正需要转换的 10-bit 格式。这是我们 fork 落后 700 版本的最大缺口。
   3. **对照**：先看 diag763（convert-clear 青 + 多帧）确认"合成链多帧全通、内容源唯一问题"，
      再决定投入 1 还是 2。
+
+### 8.11 diag763 结果（convert-clear 青 + 多帧）：问题不在 convert 写入，在合成采样/输出
+
+- 帧流转正常：`dswap sub=15 xfer=15`、`gop: 6+ frames`（多帧稳定）。
+- **convert-clear 青生效**：`wb id=9(ARGB) mid=ff00ffff rgb=66065`、`id=10 200x320 青`——convert 的
+  storage image 是**青的**（不是黑）。
+- **但最终显示面 `id=1/2`('&BGA') 仍黑**（`nz=0/10 rgb=0`），`dscan bright=0` 全黑。
+- **合成采样的纹理**：`samp tex 1600x2560 id=1/2 framebuffer-surface nz=0`（黑）+
+  `samp tex 630x270 fmt=1 nz=463`、`531x55 fmt=1 nz=853`（**UI 元素有内容**）+ `632x339 fmt=80 copy`。
+  **完全没有 `samp tex fmt=500`（壁纸 J120.HEIC）** —— 合成 pass 不采样壁纸，也不采样 convert 的
+  青色 id=9。
+- 合成管线在跑（`R76` 渲染 pass、`D331` draws、`fixed_frag_lph_cph` ok=1），但输出黑。
+- **收窄结论**：内容黑不是"convert 写坏"（青证明能写），而是 **(a) 合成 pass 采样 YCbCr fmt=500 的
+  路径坏/被跳过**（没有 fmt=500 采样记录）+ **(b) 合成输出附件写黑**（连有内容的 fmt=1 UI 采样后
+  输出仍黑）。这是 metal2vulkan/PanVK 的合成采样→附件写这一段，对应 iDroid 用 plane texture 取代
+  convert 的动机（避免 v9 上不可靠的采样/写路径）。
+- **下一步**：①先查为何没有 fmt=500 采样（壁纸层是否被 CA 跳过/降级）；②若合成附件写本身坏，
+  用"合成 pass 清纯色"实验（类似 diag753 但作用在 '&BGA' 附件）区分"写坏"vs"采样坏"。
