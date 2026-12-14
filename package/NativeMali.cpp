@@ -2071,6 +2071,19 @@ IOReturn NativeMaliUserClient::sSubmit(OSObject *target, void *,
                                         kprintf("d2pz nz=%u of %u first=%llx\n", nz,
                                                 (unsigned)(scan / 4),
                                                 (unsigned long long)(poly + firstNz));
+                                        if (nz) {
+                                            uint8_t *pn =
+                                                client->core->dev.cpuForVa(poly + firstNz);
+                                            if (pn) {
+                                                const uint32_t *pnw =
+                                                    reinterpret_cast<const uint32_t *>(pn);
+                                                for (int off = 0; off < 0x100; off += 16) {
+                                                    kprintf("d2pn %02x %08x %08x %08x %08x\n",
+                                                            off, pnw[0], pnw[1], pnw[2], pnw[3]);
+                                                    pnw += 4;
+                                                }
+                                            }
+                                        }
                                     }
                                     // The heap descriptor the tiler context points at:
                                     // size, base, bottom, top.

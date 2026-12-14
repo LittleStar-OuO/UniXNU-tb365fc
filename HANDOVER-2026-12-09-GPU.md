@@ -3181,3 +3181,18 @@ would need, so the wallpaper picker is likely to show black as well"——**正�
   v9 的 pre-frame（clear）shader 能出像素（红），但普通 draw 不覆盖。
 - **下一步 diag775**：内核 fault dump 增加 d2pz（polygon list 0x40000 字节范围非零计数/首个非零地址）
   与 d2dh（heap desc: size/base/bottom/top）看 tiler 是否真的 bin 了图元（polygon list 是否为空）。
+
+### 8.32 diag775（2026-12-15）：tiler 确实 bin 了图元（polygon list 非零 740 字），heap 状态正常
+
+- 同一启动参数（skip-draws=1,2,2）：fault 仍是 2 次（这次都是 ch=48）。
+- `d2pz nz=740 of 65536 first=3fe0f0`：polygon list 起点 0x3d6480 起 0x40000 字节范围里
+  **740 个非零字**（2960 B），首个非零在 0x3fe0f0（相对 poly +0x27c70，属层级 tile 头中段）。
+  ⇒ **tiler 有写出东西**（不是空列表）。
+- `d2dh 00000329 00800000 00200000 00000000 00212400 00000000 003cab80 00000000`：
+  heap size 0x800000 base 0x200000 bottom 0x212400 top 0x3cab80。
+- 本 pass 的 FBD/DCD 结构仍与 774 相同（pre_frame=Always, dcds=0x24d1900, minz0/maxz1,
+  blend2@0x24d1800, fau_count=2 res 0x24d1884 shader 0xc69c80 fau 0x24d1a80）; RT0 wb=0x28b0000
+  stride 0x1900 surf 0xfa0000; RT1 memoryless。
+- 对照 Noysz G57 正常渲染的 pandecode：Tiler Context.Polygon List 亦为 0xff00…（高 16 位 0x00ff + 低 48
+  位地址），与我们的 0x00ff0000003d6480 同构；Hierarchy Mask 255 一致。
+- **下一步 diag776**：dump polygon list 首个非零区（d2pn，0x100 字节）看 tile 条目内容/指针。
