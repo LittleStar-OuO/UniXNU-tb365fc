@@ -2047,8 +2047,9 @@ IOReturn NativeMaliUserClient::sSubmit(OSObject *target, void *,
                                             (unsigned long long)poly);
                                     uint8_t *pl = client->core->dev.cpuForVa(poly);
                                     if (pl) {
-                                        const uint32_t *pw =
+                                        const uint32_t *pw0 =
                                             reinterpret_cast<const uint32_t *>(pl);
+                                        const uint32_t *pw = pw0;
                                         for (int off = 0; off < 0x80; off += 16) {
                                             kprintf("d2pw %02x %08x %08x %08x %08x\n",
                                                     off, pw[0], pw[1], pw[2], pw[3]);
@@ -2063,7 +2064,7 @@ IOReturn NativeMaliUserClient::sSubmit(OSObject *target, void *,
                                         unsigned nz = 0;
                                         size_t firstNz = 0;
                                         for (size_t k = 0; k + 4 <= scan; k += 4) {
-                                            if (pw[k / 4] != 0) {
+                                            if (pw0[k / 4] != 0) {
                                                 if (!nz) firstNz = k;
                                                 nz++;
                                             }

@@ -3212,3 +3212,12 @@ would need, so the wallpaper picker is likely to show black as well"——**正�
   相对 heap top 0x400000 的有符号偏移，得到 0x3f7d80..0x3f7d94 等区间，均在 polygon list 内。
 - **下一步 diag777**：d2pt 用 0x400000+signextend(v) 探测并 d2pq dump 这些候选地址内容；
   d2pn 扩到 0x200 字节。
+
+### 8.34 diag777：d2pn 扩到 0x200 字节（两段 11 对的连续序列），d2pt 探针因 firstNz 偏移 bug 探到了零行
+
+- d2pn 0x200: 记录是成对的 (x+0x14, x)，x 从 0x7d80 起每对 −0x80 连续降到 0x7300（共 22 对），
+  内存里分两段（0x80..0xd7 与 0x148..0x19f，中间 0x70 字节为 0）：11 对 + 空隙 + 11 对。
+  （像指针/区间表，两段各 11 对）
+- **bug**：d2pn/d2pt 的基址用 poly+firstNz，而 firstNz 是在已前移 0x80 的 pw 上算的 → 实际
+  dump 起始 = 真首个非零 −0x80；d2pt 取到的是前面的零行 → cand=0x400000 全 0（无信息）。
+- diag778：修正扫描指针（pw0）后重探 0x400000+signextend(v)。
