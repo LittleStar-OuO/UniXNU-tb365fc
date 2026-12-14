@@ -2151,6 +2151,17 @@ device ready = 6                 ← 设备全创建
   **B 的 texel-buffer 变体最保险**（完全绕开 image 写），但改动最大。
 - **安全**：diag752 于 11:21 启动、11:31:53 自动回 fastboot；内核未改（只 bridge/plugin），复位正常。本地存档，未推 GitHub。
 
+**★★★★★ diag753 决定性突破（clear-only 青色）：GPU 合成链路完全打通！compute 写 storage image 才是 convert 唯一短板；另有独立的「送显表面≠合成表面」问题。**
+- 方法（eigenflux 助手建议）：`M2V_CONVERT_CLEAR=2` = 把 converted image **清成青色（`vkCmdClearColorImage`，PanVK 里走 `vk_meta_clear_color_image` = render pass）后跳过 compute**，让 image 是纯青色。
+- **结果（铁证）**：`wb id=9/id=10 ... mid=ff00ffff rgb=66065`（**全屏青色**）！
+  ⇒ ① **storage image 的 clear（render pass 写）在 v9 上生效**；② **composite 采样的就是这块 converted image（绑定正确）**；
+  ③ **convert→composite→id=9/id=10 表面的整条 GPU 合成链路是通的**。
+- **⇒ 黑屏真因精确定位**：不是 image 写全废（clear 能写），而是 **compute `imageStore` 写 storage image 在 v9 上不行**（只 2.4% 或 fault）。
+  **render pass 写 image 行、compute 写不行** —— 这给修复指明方向：convert 从 compute 改成 **render pass（全屏 quad fragment shader）**，或 SSBO+copy（copy 也走非-compute 路径）。
+- **另一独立问题（新）**：dscan 的 scanout 缓冲 `v=fffffff9d1e25000`：swap 前=绿测试图案(`px0=ff00ff00`)、swap 后=黑(`px0=00000000`)；
+  而合成的 id=9/id=10 是青色。**⇒ swap 送显的表面不是合成的青色表面**（送的是另一个黑的），这是**送显链路的独立问题**，需查 swap 送的是哪个 surface id。
+- **安全**：diag753 于 11:43:41 启动、11:54:36 自动回 fastboot；内核未改，复位正常。本地存档，未推 GitHub。
+
 ## 0.3 历史推导过程（613→627，含被后续实验否证的中间结论；当前结论见 0.0-0.2）
 
 ## 0.3 历史推导过程（613→627，含被后续实验否证的中间结论；当前结论见 0.0-0.2）
