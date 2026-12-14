@@ -3280,3 +3280,13 @@ would need, so the wallpaper picker is likely to show black as well"——**正�
      （res_table → TEXTURE 描述符：地址/瓦片/格式），首查取样 host-import(d2ih) 纹理是否描述符/映射有误。
   3. 若最小 draw 可以：问题在 CA 合成特有路径（多 draw/混合/memoryless/大表面），用 skip-format /
      skip-pipeline 二分。
+
+### 8.40 diag782：插件内自测确实在跑（4 个进程都打出 "probe gfx: no gipa"），gIcdHandle 是 91KB shim 不是 ICD
+
+- diag782（插件内嵌 vkDrawSelfTest）：日志出现 `probe gfx: no gipa`（backboardd/SpringBoard/
+  CollectionsPoster/PhotosPosterProvider 各一条）→ 自测线程被拉起并执行 ✓，日志通路（mlog）也通 ✓。
+- `no gipa` 原因：openDevice 里 dlopen 的 `icd` = `<bundle>/libvulkan_panfrost.dylib` 是 91KB shim，
+  导出的是 `vkGetInstanceProcAddr`/`vkGetDeviceProcAddr`（不是 `vk_icdGetInstanceProcAddr`；
+  vk_icdGetInstanceProcAddr 只在 19.6MB 的 ICD 里）。
+- diag783：vp 自测改用 dlsym(gIcdHandle,"vkGetInstanceProcAddr")（并保留 vk_icdGetInstanceProcAddr
+  fallback）；vkSelfTestLog 的 native_mali_log 加 RTLD_DEFAULT fallback。
