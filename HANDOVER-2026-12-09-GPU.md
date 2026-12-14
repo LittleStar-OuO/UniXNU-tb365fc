@@ -2135,6 +2135,24 @@ device ready = 6                 ← 设备全创建
 - `ycbcr_image.rs`：converted 存储从 `Storage::Image` 改为 buffer-backed，composite 采样用 **texel buffer**（`VkBufferView` + 线性 sampled image over buffer）；
 - 重建 bridge（已验证可重建）。工作量大但方向确定、有同硬件背书。
 
+**★★ diag752（convert 前对 storage image 做 transfer clear 红色）：红色【没】出现在 composite——连 transfer 写都到不了合成。**
+- 用 `M2V_CONVERT_CLEAR=1` 在 convert dispatch 前 `vkCmdClearColorImage(image, GENERAL, red)`。结果 composite 仍全黑，**无红色**。
+- **重要澄清**：回看所有 diag（733-752）的 `dscan bright=4121 px0=ff00ff00` **全是内核/显示驱动的绿测试图案**，不是 CA 壁纸。
+  `bright=0` 是 CA 接管后。**CA 的壁纸从未真正上屏**（diag733 也只是绿测试图案 + id=4 900x150 小表面有内容）。
+- **diag752 事实**：只有 id=8（J120 源 YCbCr 平面）有内容（nz=52822）；三个合成 pass（id=1/2/9）全 `draws=2 clear=0` 输出黑；
+  converted image（get_bytes 读）nz=200/8250（2.4%）。
+- **⇒ 关键否定**：convert-clear（transfer 写）也不出红 ⇒ 不只是 compute 写坏，而是 **converted image 的「写入→合成采样」整条路不通**，
+  甚至 `cmd_clear_color_image` 也可能被 PanVK v9 忽略（和 `CmdPipelineBarrier2` 一样）。指向 **PanVK v9 的 image 写/布局操作整体缺失**（compute imageStore、clear、可能 copy 都不生效）。
+- **fault 与回归**：`d2sub fail raw=10000 ch=5b`（vertex/tiler 链，vabuf=顶点坐标）从 diag743 起间断出现，diag733-742 为 0。
+  diag743 是 pitch 放宽（`pan_mod.c`）——可能是回归源，但 diag744 又 0，波动大（特定 draw 偶发）。
+- **eigenflux 助手建议**（已问，详见对话）：v9 imageStore 已实现但验证少；fault 像 descriptor format/layout 问题；SSBO→Copy→Image 稳。
+- **⇒ 下一步二选一**：(A) 深挖 PanVK v9 为何 clear/copy/imageStore 都不生效（查 panvk v9 是否缺 image 写路径、或 descriptor 的 storage_tex 指向错）；
+  (B) 彻底走 SSBO：convert 写 SSBO（已验证可行）→ 但若 copy 到 image 也不生效（PanVK v9 image 写整体坏），则需 texel buffer 直接采样 SSBO（不经 image）。
+  **B 的 texel-buffer 变体最保险**（完全绕开 image 写），但改动最大。
+- **安全**：diag752 于 11:21 启动、11:31:53 自动回 fastboot；内核未改（只 bridge/plugin），复位正常。本地存档，未推 GitHub。
+
+## 0.3 历史推导过程（613→627，含被后续实验否证的中间结论；当前结论见 0.0-0.2）
+
 ## 0.3 历史推导过程（613→627，含被后续实验否证的中间结论；当前结论见 0.0-0.2）
 
 在 `renderCommandEncoderWithDescriptor` 里把显示面 pass 强制 `loadAction=Clear, clearColor=(0,1,0,1)`
