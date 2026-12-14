@@ -3107,3 +3107,16 @@ would need, so the wallpaper picker is likely to show black as well"——**正�
   dumpx 未覆盖）；(c) v9 上某种写不落地。
 - **下一步**：查 600x600 的来源——是哪个进程/如何创建的（`nocopy` 来源），以及是否有 blit/copy 写它。
   或换更直接：确认"一个确实被写过的纹理被合成采样能否显示"（用一个已知写入的纹理替换 600x600 验证）。
+
+### 8.28 关键：dump tex 600x600 中间读到 cacacaca（未初始化内存填充，非真实 UI）
+
+- `dump tex f80 600x600 y=284 nocopy read=ok nz=6389/19456 first=cacacaca`：dump tex 与 samp tex **同一
+  GPU copy 读法**，但 dump 读**中间 y=284**、samp 读**顶部 y=0**。中间有内容、顶部黑。
+- **但 `first=cacacaca`（0xCA 填充）= 典型未初始化 GPU 内存模式**，不是真实 UI 内容。⇒ 600x600 纹理
+  **没被正确写入**，里面是未初始化垃圾。
+- ⇒ **CA 图层纹理（600x600 等）在本捕获窗口内没被正确写**（无 pass-target、无 dispatch）。要么在更早的
+  command buffer 写（超出 dumpx 120:190s 窗口），要么由别的进程/途径写，要么 v9 上写不落地。
+- **可靠事实链**：合成采样+显示+面板全工作（red-clear 全红）；合成唯一彩色源 600x600 是未初始化内存
+  (cacacaca) → 合成黑。
+- **下一步**：把 dumpx 时间窗提前到**最早帧**（如 `mali-dump=1:5` 或改 DUMP_TIME 到 1:20s），抓 CA 初始化
+  图层的 command buffer，看 600x600 首次由哪个 pass/dispatch/blit 写、是否落地。
