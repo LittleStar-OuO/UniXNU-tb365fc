@@ -2077,10 +2077,41 @@ IOReturn NativeMaliUserClient::sSubmit(OSObject *target, void *,
                                             if (pn) {
                                                 const uint32_t *pnw =
                                                     reinterpret_cast<const uint32_t *>(pn);
-                                                for (int off = 0; off < 0x100; off += 16) {
+                                                uint32_t rec0[4] = {0, 0, 0, 0};
+                                                for (int off = 0; off < 0x200; off += 16) {
+                                                    if (off == 0) {
+                                                        rec0[0] = pnw[0];
+                                                        rec0[1] = pnw[1];
+                                                        rec0[2] = pnw[2];
+                                                        rec0[3] = pnw[3];
+                                                    }
                                                     kprintf("d2pn %02x %08x %08x %08x %08x\n",
                                                             off, pnw[0], pnw[1], pnw[2], pnw[3]);
                                                     pnw += 4;
+                                                }
+                                                // The first records hold 32-bit values that read
+                                                // like addresses relative to the heap top
+                                                // (0x400000): sign-extend and probe them.
+                                                for (int q = 0; q < 4; q++) {
+                                                    const int64_t cand =
+                                                        0x400000 + (int64_t)(int32_t)rec0[q];
+                                                    uint8_t *c =
+                                                        client->core->dev.cpuForVa(
+                                                            (uint64_t)cand);
+                                                    kprintf("d2pt %d v=%08x cand=%llx map=%d\n",
+                                                            q, rec0[q],
+                                                            (unsigned long long)cand,
+                                                            c ? 1 : 0);
+                                                    if (c) {
+                                                        const uint32_t *cw =
+                                                            reinterpret_cast<const uint32_t *>(c);
+                                                        for (int off = 0; off < 0x40; off += 16) {
+                                                            kprintf("d2pq %d %02x %08x %08x %08x %08x\n",
+                                                                    q, off, cw[0], cw[1],
+                                                                    cw[2], cw[3]);
+                                                            cw += 4;
+                                                        }
+                                                    }
                                                 }
                                             }
                                         }

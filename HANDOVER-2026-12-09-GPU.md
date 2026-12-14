@@ -3196,3 +3196,19 @@ would need, so the wallpaper picker is likely to show black as well"——**正�
 - 对照 Noysz G57 正常渲染的 pandecode：Tiler Context.Polygon List 亦为 0xff00…（高 16 位 0x00ff + 低 48
   位地址），与我们的 0x00ff0000003d6480 同构；Hierarchy Mask 255 一致。
 - **下一步 diag776**：dump polygon list 首个非零区（d2pn，0x100 字节）看 tile 条目内容/指针。
+
+### 8.33 diag776：polygon list 非零区是 16 字节记录（类指针值），已做候选地址探测（777）
+
+- 复现 775：d2pz nz=740 first=3fe0f0（注：扫描起点因 pw 前移落在 poly+0x80，实际首个非零在
+  **0x3fe170**=poly+0x27cf0）；fault 2 次都 ch=48；d2dh 同 775。
+- d2pn（0x3fe170 起）记录（16 字节/行，4 个 32-bit）：
+  ```
+  ffff7d94 ffff7d80 ffff7d14 ffff7d00
+  ffff7c94 ffff7c80 ffff7c14 ffff7c00
+  ...每行整体 -0x100...
+  ffff7894 ffff7880 00000000 00000000
+  ```
+  = 每行 2 组 (a, a+0x14) 样式的带符号值，整体规律（步长 0x14/0x6c 交替）；若视为
+  相对 heap top 0x400000 的有符号偏移，得到 0x3f7d80..0x3f7d94 等区间，均在 polygon list 内。
+- **下一步 diag777**：d2pt 用 0x400000+signextend(v) 探测并 d2pq dump 这些候选地址内容；
+  d2pn 扩到 0x200 字节。
