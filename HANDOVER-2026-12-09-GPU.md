@@ -2981,3 +2981,24 @@ would need, so the wallpaper picker is likely to show black as well"——**正�
   问题，作用在 CA 的 image-client-storage 上），不是 fragment 采样坏。
 - **下一步**：追 600x600 fmt=80 image-client-storage 纹理**由哪个 pass 写入**，那个 pass 为何没写进去
   （render target? storage? 是否也是 compute/某种写不落地）。这才是真正的"内容黑"源头。
+
+### 8.20 ★★ 统一根因：v9 compute 写 storage image 全局失败（壁纸 + CA 图层同因）
+
+- `600x600 fmt=80 image-client-storage` 纹理：`samp tex nz=0`(CPU 读黑) + 日志出现 **11 次 "storage"**
+  (作为 storage image 绑定) ⇒ **CA 通过 storage image 写它**，且 `v9 dispatch count=427x427x1` 是
+  CA 图层渲染的 compute dispatch。
+- 所有 pass-target 都是 1600x2560 显示面，**没有 600x600 pass-target** ⇒ image-client-storage 不是
+  render target 写的，是 **compute/storage image 写的**。
+- **统一结论**：CA 图层(→image-client-storage) 和 壁纸(fmt=500 convert) **都是 compute 写 storage image**，
+  在 v9 上都**写不落地**（数据不落 image，CPU 读 nz=0、fragment 采样黑）。这解释了：
+  - 正常合成：draw 采样黑 storage image → 黑屏；
+  - red-clear：红底 + 采样黑(bl 混合) → 整屏红（肉眼确认）。
+- **因此根本修复 = 修 v9 上 compute 写 storage image 不落地**（而非只修壁纸）。这是全局性问题：
+  修好后壁纸 + 所有 CA 图层 UI 都能显示。
+- **排查方向**（v9 storage image 写）：
+  1. `pan_storage_texture_emit` 的 v9 descriptor（format/tiling/texel_interleave）是否与 GPU 期望一致；
+  2. storage image 的 tiling：diag751 试 linear-storage 但 fault（可能 fault 在别的作业）；
+  3. 是否 v9 需要特定的 storage 写 barrier/flush（diag767 flush-invalidate 无效）；
+  4. 对照 Noysz 0071(texel buffer OOB)/0075(null desc) 是否同类 descriptor 问题。
+- **验证方法**：一个最小 storage image 写测试（compute 写已知值到 storage image，CPU 读回），
+  在 v9 上单独确认写是否落地——隔离于 iPadOS 全栈。
