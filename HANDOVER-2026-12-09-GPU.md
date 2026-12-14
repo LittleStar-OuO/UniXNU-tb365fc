@@ -3221,3 +3221,14 @@ would need, so the wallpaper picker is likely to show black as well"——**正�
 - **bug**：d2pn/d2pt 的基址用 poly+firstNz，而 firstNz 是在已前移 0x80 的 pw 上算的 → 实际
   dump 起始 = 真首个非零 −0x80；d2pt 取到的是前面的零行 → cand=0x400000 全 0（无信息）。
 - diag778：修正扫描指针（pw0）后重探 0x400000+signextend(v)。
+
+### 8.35 diag778：修正基址后探针：0x400000+signextend(v) 指向的内存全 0（假设不成立）
+
+- d2pn 修正后（起点 0x3fe170）看清：**每 0xc8 字节一块，块内 11 对 (x+0x14, x)**，块间 0x70 零；
+  x 跨块连续递减 0x80（0x7d80→0x7300→…→0x6d80，共 33 对）。
+- d2pt：cand=0x3f7d94/0x3f7d80/0x3f7d14/0x3f7d00 均 mapped 但 **内容全 0**。
+  ⇒ "相对 0x400000 的负偏移地址"解释不成立。
+- **下一步 diag779**：kernel 记录最近一次 vtc 提交的 head_va（lastVtcHead）；fragment fault 时走该链，
+  找最后一个 MALLOC_VERTEX 作业（ty=11），dump 其 DRAW（+0x80..0x100）与 POSITION/VARYING
+  shader env（+0x100..0x180）——即 tile list 应指向的 draw DCD，核对指针（resources/shader/fau/
+  blend/zsd）与 FS 采样相关字段。

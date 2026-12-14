@@ -1841,6 +1841,10 @@ IOReturn NativeMaliUserClient::sSubmit(OSObject *target, void *,
         return kIOReturnBadArgument;
     }
     uint32_t raw = 0, jsst = 0;
+    static uint64_t lastVtcHead;
+    if (!(in->flags & 1u)) {
+        lastVtcHead = in->head_va;
+    }
     // diag718: read the 8 MiB tiler heap BO (va 0x200000) through its real-page
     // map before and after the submit. Pre-submit ff = mapping problem;
     // pre-submit zero then post-submit ff = the GPU (tiler) wrote it.
@@ -2140,6 +2144,43 @@ IOReturn NativeMaliUserClient::sSubmit(OSObject *target, void *,
                             }
                         }
                         va = next;
+                    }
+                    // The vertex/tiler chain that preceded this fragment submit: its
+                    // last MALLOC_VERTEX job carries the DRAW (the DCD the tile lists
+                    // point at). Dump the DRAW and the POSITION/VARYING environments.
+                    {
+                        uint64_t va2 = lastVtcHead;
+                        uint8_t *lastMv = nullptr;
+                        uint64_t lastMvVa = 0;
+                        int nj = 0;
+                        for (; nj < 64 && va2; nj++) {
+                            uint8_t *q = client->core->dev.cpuForVa(va2);
+                            if (!q) {
+                                break;
+                            }
+                            const uint32_t w4v =
+                                *reinterpret_cast<uint32_t *>(q + 16);
+                            const int ty2 = (int)((w4v >> 1) & 0x7f);
+                            if (ty2 == 11) {
+                                lastMv = q;
+                                lastMvVa = va2;
+                            }
+                            va2 = *reinterpret_cast<uint64_t *>(q + 0x18);
+                        }
+                        kprintf("d2vc n=%d last=%llx\n", nj,
+                                (unsigned long long)lastMvVa);
+                        if (lastMv) {
+                            const size_t rm =
+                                client->core->dev.cpuForVaRemain(lastMvVa);
+                            const int lim = (int)(0x180u < rm ? 0x180u : rm);
+                            const uint32_t *mw =
+                                reinterpret_cast<const uint32_t *>(lastMv);
+                            for (int off = 0x80; off + 16 <= lim; off += 16) {
+                                kprintf("d2vd %03x %08x %08x %08x %08x\n", off,
+                                        mw[off / 4], mw[off / 4 + 1],
+                                        mw[off / 4 + 2], mw[off / 4 + 3]);
+                            }
+                        }
                     }
                 }
                 d2subFail++;
