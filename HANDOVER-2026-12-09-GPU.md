@@ -3050,3 +3050,16 @@ would need, so the wallpaper picker is likely to show black as well"——**正�
 - **最终修复方向（唯一）**：移植 plane-texture——`metal2vulkan` 让 YCbCr(500) 采样直接读两平面
   `[R8Unorm,RG8Unorm]`（参照上游 planes.rs + 补丁 0025），runtime 不再 convert 到 storage image。
   这是打通壁纸+所有 YCbCr 内容的根本解。
+
+### 8.24 diag764 确证：红是纯 GPU 路径上屏（copy=0）；问题=合成采样的图层内容黑
+
+- diag764 red-clear：`copy=0`（CPU 拷贝 0 次）、`md sub ok=17`、`the GPU copies the frames` ⇒ **红色
+  纯 GPU 路径**（render-pass clear → GPU blit → 扫描 → 面板）真实上屏。**GPU 写→GPU 读→显示全链 v9 工作**
+  （至少对 render-pass clear 内容）。`samp tex id=1 nz=0`（GPU copy 读黑）是 clear 前读的时机问题。
+- **问题定位**：正常合成采样 CA 图层纹理，唯一的彩色图层 `600x600 fmt=80 BGRA nz=0`（**本身黑**）；
+  `630x270/531x55 fmt=1 A8Unorm` 只有 alpha（RGB=0）。⇒ 合成采样的彩色纹理**源头就是黑的**。
+- **仍未定**：fragment 采样纹理本身是否工作（唯一彩色纹理 600x600 本就黑，无法区分"采样坏"vs"源黑"）。
+- **下一个决定性实验（不改 lowering）**：`mali-red-clear` 阈值放宽到非-surface 的 600x600 图层 pass
+  （去 surface 要求、降 width 阈值），强制 CA 图层 pass clear 红。若合成把 600x600 的红采进显示面 →
+  图层 render-pass 写+采样都工作（源内容黑是 CA 输入问题）；若仍黑 → 非-surface 纹理写或采样坏。
+- 探针偏差已记（samp tex 16上限/512宽、pass-target 仅 surface），后续以**视觉 + copy/md sub 计数**为准。
