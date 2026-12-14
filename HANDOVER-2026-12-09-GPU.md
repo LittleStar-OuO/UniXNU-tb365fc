@@ -3266,3 +3266,17 @@ would need, so the wallpaper picker is likely to show black as well"——**正�
   dexec 只记 64 条就停。
 - diag781：把 gpu/out/libvulkan_panfrost.dylib 换成当前 ICD（备份 .bak-20261215）重打 addon，看
   probe 这次能否打出 "probe gfx: in/out/other/failed"。
+
+### 8.39 diag781：换新 ICD 后 probe 仍无输出 ⇒ on-device probe 路径在这套 IO 里不跑
+
+- 日志仍无 "probe gfx"/任何 probe 行（d2sub fail 2 次正常）。结合 8.38 的 ngpu-init 子进程
+  exit 127 与 launchd plist 替换未生效（dexec keybagd 仍是 /usr/libexec/keybagd），结论：这条路
+  当前不可用，最小 draw 测试需要换宿主（如 Metal 插件内、或其它必跑的进程）。
+- 会话末态：全部改动已本地 git 提交（未 push）；a 槽未动、自动复位流程未动；设备回到 a 槽 Android。
+- **给下一步的方案**
+  1. 最小 draw+readback 测试挪进 NativeMaliMetal 前端（或在 panvk 初始化加一次性自检），用
+     native_mali_log 出 "probe gfx in/out/other" —— 判断"本栈 v9 普通 draw 能否出像素"这一分水岭。
+  2. 若最小 draw 也不行：按 diag779 的 DRAW/res_table 逐项对照 panvk 的 v9 纹理描述符
+     （res_table → TEXTURE 描述符：地址/瓦片/格式），首查取样 host-import(d2ih) 纹理是否描述符/映射有误。
+  3. 若最小 draw 可以：问题在 CA 合成特有路径（多 draw/混合/memoryless/大表面），用 skip-format /
+     skip-pipeline 二分。
