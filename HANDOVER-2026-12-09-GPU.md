@@ -3317,3 +3317,12 @@ would need, so the wallpaper picker is likely to show black as well"——**正�
   混合、memoryless 第二 attachment、1600x2560 大目标、多 draw。
 - diag786：把自测纹理改成 VK_IMAGE_TILING_LINEAR（CA 的 600x600 "nocopy" 图层和 YCbCr 壁纸都是
   host 导入/linear 一类的 backing）→ 看采样 linear 纹理是否就 fault。
+
+### 8.44 diag786：LINEAR 纹理采样也通过；diag787 测 host-import 纹理
+
+- diag786：`probe gfx: tex: in=2016 out=2016 other=0 failed=0`（纹理改 VK_IMAGE_TILING_LINEAR 后仍全对）。
+  ⇒ draw ✓ / OPTIMAL 采样 ✓ / LINEAR 采样 ✓ / （fail 数仍 2，自测无附加 fault）
+- diag787：自测再加 **VK_EXT_external_memory_host 导入的 host 内存纹理**（64x64 RGBA8 线性、
+  posix_memalign 65536 对齐、内容全绿、VkImportMemoryHostPointerInfoEXT 绑 Image）→ 采样出绿色？
+  （CA 的 600x600 "nocopy" 图层与 YCbCr 壁纸就是 host-import 图像，这是与已通过的最小测试最大的差异）
+- 注意：vkDrawSelfTest 的 instance 创建现在尝试启用 VK_EXT_external_memory_host，失败则回退不启用。
