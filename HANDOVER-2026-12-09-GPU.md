@@ -2900,3 +2900,18 @@ would need, so the wallpaper picker is likely to show black as well"——**正�
 - **注**：本轮与 red-clear 同时开，蓝紫盖过了红（说明合成内容确实在红 clear 之上绘制成功）。
 - **下一步**：移植上游 `planes.rs`/`plane_formats` 让 fmt=500 走 plane texture（这是最后一道关）；
   或先验证：单独 skip-format=500（不带 red-clear）下 home screen 是否完整显示（图标/文字）。
+
+### 8.15 diag765 日志确认：skip-format=500 生效，fmt=1 采样工作，唯一坏点=fmt=500
+
+- `samp tex fmt=500` = **0 条**（skip-format=500 生效，壁纸 YCbCr 采样被跳过）。
+- `samp tex 630x270 fmt=1 nz=463`、`531x55 fmt=1 nz=853`：**UI 纹理有内容且被采样**。
+- 实拍蓝紫 = 合成内容（蓝色背景层，fmt=1/80）成功覆盖 red-clear 的红 → **fragment 采样 fmt=1
+  纹理工作、合成输出工作**。
+- **结论（方向 100% 确定）**：唯一坏点是 **fmt=500 YCbCr 壁纸的 convert/采样**。所有其他路径
+  （合成写、多帧流转、fmt=1 采样、GOP、扫描）都工作。
+- **修复路线（iDroid 权威解法）**：让 fmt=500 走 **plane texture `[R8Unorm,RG8Unorm]` 直接采样**，
+  不经 compute-convert（v9 上 compute imageStore 坏）。我们 fork 的 `ycbcr.rs` 已有两平面基础设施，
+  需把采样路径从"convert 成影子 image"改为"直接采样两平面"。参照 metal2vulkan 上游 `planes.rs`
+  + 补丁 0025。
+- 备选（更小但仍是 compute 路径）：convert 改 render-pass 写（diag753 证 render-pass 写能工作），
+  但 fragment 仍需采样两平面——若直接采样两平面可行则无需 convert。
