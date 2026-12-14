@@ -2762,3 +2762,18 @@ SIGILL（iOS/XNU 对 EL0 的 CTR_EL0 读取会 trap；mesa 的 `cache_ops_aarch6
 - 待 diag760 验证：若 `d8fin` 出现 + `dswap xfer>0` + `gop frames>1` → 转移恢复；之后才轮到
   "GOP 读到的帧是否非黑"（壁纸 fault ch=48/5b + convert 写 storage image 的问题）。
 - **注意**：`gpuComplete` 修复若成立，是**第一个真正让多帧流转起来的修复**——此前所有 diag 都只过 1 帧。
+
+### 8.7 diag760 结果 + diag761（2026-12-14，推翻悬空假设）
+
+- **diag760**（`new Args` 堆分配 + d8gc）：**`d8gc` 0 条、`d8fin` 0 条**，仍 `dswap xfer=0`、
+  `gop: 1 frames`。⇒ **`gpuComplete` 根本没被调用**——不是 runAction 悬空问题，而是更上游：
+  `completeSwap` 没走到 `native_legacy_gpu_complete`。
+- 插件侧 `gop: 1 frames ... complete 50us` 证明插件**确实调了** `k.call(MALI_GOP, COMPLETE)`。
+  ⇒ 内核 `gopCall`→`handoffCall(3)`→`completeSwap` 在某处早退：要么 `completeSwap` 守卫
+  （`!swap.offered || !swap.delivered || swap.sequence!=sequence`）失败，要么 `gHandoff/online` 检查
+  失败（但 waitSwap 成功说明它们 OK）。**最可能 sequence 不匹配**。
+- 另一异常：diag760 `copy+wait 333865us`（334ms，diag753 曾 325ms，758/759 曾 20ms）——blit 的
+  `waitUntilCompleted` 偶发 300ms+，可能与壁纸 fault 同源，但非"只 1 帧"的直接原因（第 1 帧完成了）。
+- **diag761**：在 `completeSwap` 入口加 `d8cs` 探针（打印传入 seq、kernseq、offered/delivered、
+  match、status），直接看守卫为何失败。gpuComplete args 仍用 IOMalloc（内核无普通 struct 的全局
+  operator new，`new Args` 有链接/panic 风险，已改 IOMalloc/IOFree）。
