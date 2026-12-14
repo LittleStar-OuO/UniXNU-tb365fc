@@ -2947,3 +2947,19 @@ would need, so the wallpaper picker is likely to show black as well"——**正�
   compute→fragment 边界。
 - **diag767** = 正常壁纸（不 skip）+ `mali-flush-invalidate=1`。若壁纸显示 → 根因坐实、直接修好；
   若仍黑 → flush 位或时序另有问题（需在 compute 后单独插 CACHE_FLUSH job 或改 batch 边界）。
+
+### 8.18 diag767 决定性结论：flush-invalidate 生效(cfg=0x7000)但壁纸仍 rgb=0 全黑 ⇒ compute imageStore 本身无效
+
+- cfg 确认变化：`ty=4 cfg=7400`(compute，END_FLUSH=CLEAN+INVALIDATE bit12-13+reduction)、
+  `ty=11 cfg=7b00`(graphics)。flush-invalidate **确实生效**。
+- **但壁纸仍全黑**：`wb id=9 nz=66065 rgb=0 mid=ff000000`（RGB 全零，仅 alpha=ff）。
+- **决定性结论**：END_FLUSH 的 CLEAN+INVALIDATE **不足以**让 convert 的 storage image 对 fragment 可见。
+  ⇒ **v9 上 compute imageStore 写 storage image 根本无效**（数据不落 image，不是 cache 可见性问题）。
+  与 diag753 完全一致：**render-pass clear 能写同一 image、compute imageStore 不能**。
+- **因此**：不能靠 flush 位修复。必须**换写路径**：
+  - **路线 A（较小）**：convert 从 compute 改为 **render-pass**（全屏 quad fragment 采样两平面 → 写颜色
+    附件）。diag764 证 render-pass 附件写工作、diag765/766 证 fragment 采样工作。**这是首选**。
+  - **路线 B（权威但大）**：移植 iDroid plane-texture（fmt=500 直接采样 `[R8Unorm,RG8Unorm]`，永不
+    convert）。需加 ShadowSource 变体 + 采样 lowering，工程大。
+- **路线 A 关键**：把 `bind/ycbcr_convert.rs` 的 `ExecModel::GLCompute` 模块改成 fragment shader（全屏
+  quad），输出到 color attachment（Rgba16f 目标 image）而非 storage image。runtime 用 render pass 跑它。
