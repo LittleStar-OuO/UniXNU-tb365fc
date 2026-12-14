@@ -2186,6 +2186,13 @@ device ready = 6                 ← 设备全创建
 - **⇒ 下一步**：查 backboardd 如何向 IOMobileFramebufferLegacy 注册 vsync / display-link（哪个 selector/方法），确保我们的驱动响应它并持续发 vsync（`sheng-vsync` 要传且 client 注册路径要通）。eigenflux 助手答应匹配 2-3 位 IOMFB 链路专家，可对具体 selector。
 - **安全**：diag754 于 12:11:51 启动、12:22:46 自动回 fastboot；内核未改（只 plugin），复位正常。本地存档，未推 GitHub。
 
+**★★ diag755（startVsync 在 startHardware 后二次调用 + sheng-vsync=60）：仍无效——dswap 仍 3、vsync 日志仍 0、backboardd 仍空闲在 CFRunLoop。**
+- 驱动修复：`startVsync()` 在 `start()` 里调时 `primary/bootMapping` 未就绪（它们在 `startHardware()` 设），guard 直接 return；改为 `startHardware()` 设好后**再调一次 `startVsync()`**（GopFramebuffer 本地提交）。+ 传 `sheng-vsync=60`。
+- 结果：`dswap sub` 仍 **3**（不增长），`vsync` 日志仍 **0**，壁纸黑；backboardd 主线程 **99/103 采样仍停在 `CFRunLoopRun`（mach_msg 空闲）**——合成几帧后进入空闲，等一个 tick 事件但它没来。
+- **⇒ vsync tick 修复（即使 startVsync 跑了）也没让 backboardd 醒**。可能：(a) backboardd 没注册 vsync client（`vsyncWanted()` 恒 false，tick 空转不发）；(b) backboardd 等的是**别的 mach 消息/端口**，不是我们 `native_legacy_vsync_notify` 发的 type-5；(c) `native_legacy_vsync_observed` 本就不打 sheng 日志（"0 日志"是假阴性）。
+- **⇒ 现状定性**：GPU 栈已到「**合成链路完全工作、只差 backboardd 持续出帧**」——这是历史上 handover 反复卡住的同一处。需要 **IOMobileFramebufferLegacy 的 vsync/swap 私有回调准确语义**（backboardd 到底等哪个 mach 消息来 tick 合成），无公开文档，需逆向原厂镜像或懂 IOMFB 的人。
+- **安全**：diag755 于 12:33:12 启动、12:44:00 自动回 fastboot；内核只改显示驱动 vsync 启动时机（不碰复位），复位正常。本地存档，未推 GitHub。
+
 ## 0.3 历史推导过程（613→627，含被后续实验否证的中间结论；当前结论见 0.0-0.2）
 
 ## 0.3 历史推导过程（613→627，含被后续实验否证的中间结论；当前结论见 0.0-0.2）
