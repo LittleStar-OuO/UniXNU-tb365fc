@@ -3015,3 +3015,21 @@ would need, so the wallpaper picker is likely to show black as well"——**正�
   diag753 单帧时代青色进了 wb id=9 但没上屏；现在多帧了，看青能否上屏：
   - 青上屏 → 采样 storage image **工作**，黑在 convert 的 **RGB 计算**（查 shader RGB 通道/matrix/plane 读）
   - 青不上屏 → **采样 storage image 本身坏**（v9 sampled-storage-image 路径）
+
+### 8.22 重要修正：samp tex 探针有上限（前16个≥512宽），"无 fmt=500"是假象
+
+- `NativeBridgeMetalFrontend.mm` 的 samp tex 探针：`static atomic lg<16` + `tw>=512` —— **只记录前 16 个
+  宽度≥512 的 fragment 纹理采样**。diag763/764/767 "无 fmt=500" 是**探针上限造成的假象**，不能据此
+  判"壁纸未采样"。diag753 有 fmt=500 记录只是采样顺序不同恰好进了前 16。
+- **可靠事实（视觉，非探针）**：
+  - red-clear → **整屏红**（显示面 render-pass 写 OK）
+  - convert-clear=2 青 → **不上屏**（diag768 视觉黑；storage image 来源的内容显示不出）
+  - 正常 → **黑**
+- **可靠结论**：**合成对 storage-image 来源的纹理（convert 输出）采样/显示坏**；纯 render-pass 写
+  （red-clear）好。这与 iDroid plane-texture 路线一致——避开 storage image。
+- **教训**：samp tex 探针数据有偏（16 上限 + 512 宽门限），后续判断以**视觉（用户肉眼）+ dispatch/submit
+  计数**为准，不单凭 samp tex。
+- **下一步**：需确认 convert 输出到底是 (a) RGB 计算黑，还是 (b) 合成采样 storage image 黑。用**不受探针
+  上限影响**的手段：在 convert dispatch 后、合成前，用**内核/前端**直接读 storage image 特定像素
+  （而非采样探针），或看 gop frame 在 convert-clear 下是否含青（若 gop 读的扫描输出有青但屏幕无 → 显示路径；
+  若 gop 也黑 → 合成没采样）。
