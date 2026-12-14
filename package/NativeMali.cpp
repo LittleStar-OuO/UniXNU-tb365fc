@@ -2194,7 +2194,11 @@ IOReturn NativeMaliUserClient::externalMethod(uint32_t selector,
     // against. The Vulkan path keeps our own selectors 1..7 below.
     static const IOExternalMethodDispatch kMaliExtra[] = {
         { NativeMaliUserClient::sLog, 0, sizeof(MaliLogIn), 0, 0 },
-        { NativeMaliUserClient::sGop, 0, sizeof(MaliGopIn), 0, sizeof(MaliGopOut) },
+        // diag762: the output size is variable per op — MODE/WAIT write MaliGopOut, COMPLETE writes nothing.
+        // A fixed sizeof(MaliGopOut) here made IOUserClient reject the COMPLETE call (structureOutputSize 0
+        // != 32) with kIOReturnBadArgument before sGop ran, so completeSwap never fired and `transferred`
+        // stayed set after frame 1. sGop checks each op's own output size, so the gate here must be variable.
+        { NativeMaliUserClient::sGop, 0, sizeof(MaliGopIn), 0, kIOUCVariableStructureSize },
     };
     // `target` is NULL on the userspace entry (callExternalMethod invokes the
     // two-argument form); the handlers need the client object itself.
