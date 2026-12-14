@@ -2162,6 +2162,21 @@ device ready = 6                 ← 设备全创建
   而合成的 id=9/id=10 是青色。**⇒ swap 送显的表面不是合成的青色表面**（送的是另一个黑的），这是**送显链路的独立问题**，需查 swap 送的是哪个 surface id。
 - **安全**：diag753 于 11:43:41 启动、11:54:36 自动回 fastboot；内核未改，复位正常。本地存档，未推 GitHub。
 
+**★★ diag753 送显时序分析：青色没上屏的真正原因是「backboardd 只 swap 3 次后停摆」，不是送显 bug。**
+- 时序（按日志行）：`gop frame 1 px0=00000000`（line 1453，gop 拷第 1 帧=黑）→ 多次 `dswap sub=3`（line 1666-2084，
+  **swap 计数始终=3，不再增长**）→ `pass-end id=9`（line 2154，合成）→ `wb id=9 mid=ff00ffff`（line 2237，青色）。
+- **⇒ 关键**：CA 只在**早期 swap 了 3 次（此时合成还没完成，内容是黑）**，之后合成出青色但**不再 swap**（sub 一直=3）。
+  gop 也只拷 1 帧（且 `GPU wait 303723us`=303ms 慢）。**⇒ 不是送显链路 bug，而是 backboardd 渲染循环在合成 3 帧后停摆**——
+  即 handover 反复出现的「backboardd 合成几帧后卡住」性能问题（gop/合成每帧 GPU wait 仍 ~300ms 级）。
+- **⇒ 完整问题分解（三个叠加）**：
+  1. **convert compute 写 storage image 坏**（2.4%/fault）→ 修：改 render pass 写（已证 render pass 写 image 可行）。
+  2. **backboardd 只 swap 3 次后停摆**（性能/同步，gop GPU wait 303ms）→ 这是「青色没上屏」的直接原因，也是历史大头。
+  3. 两者叠加 ⇒ 早期 3 帧黑（convert 坏）且之后不再合成（停摆）。
+- **⇒ 优先级修正**：**先解决 backboardd 停摆（性能）**比修 convert 更接近「画面出来」——因为即使 convert 坏，只要 backboardd 持续合成，
+  gop 就能持续拿到帧（至少能看到非黑/青色帧验证链路）；反之 convert 修好但只 3 帧也上不了屏。
+  停摆根因待查：gop presenter 的 `GPU wait 303ms`（等 GPU 队列积压？fence 慢？）、或 backboardd 侧提交慢。
+- **安全**：diag753 复位正常；本地存档，未推 GitHub。
+
 ## 0.3 历史推导过程（613→627，含被后续实验否证的中间结论；当前结论见 0.0-0.2）
 
 ## 0.3 历史推导过程（613→627，含被后续实验否证的中间结论；当前结论见 0.0-0.2）
