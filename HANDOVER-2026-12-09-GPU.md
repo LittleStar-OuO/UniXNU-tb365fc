@@ -3232,3 +3232,26 @@ would need, so the wallpaper picker is likely to show black as well"——**正�
   找最后一个 MALLOC_VERTEX 作业（ty=11），dump 其 DRAW（+0x80..0x100）与 POSITION/VARYING
   shader env（+0x100..0x180）——即 tile list 应指向的 draw DCD，核对指针（resources/shader/fau/
   blend/zsd）与 FS 采样相关字段。
+
+### 8.36 diag779：fault 时最后一个 MALLOC_VERTEX 作业的 DRAW（draw DCD）字段全部自洽
+
+- `d2vc n=4 last=c7e680`（vtc 链 4 个作业，最后 MVJ=c7e680）。
+- d2vd（DRAW @0x80..）: flags0=0x00000002，flags1=0x0001ffff（sample_mask ffff, rt_mask=1）；
+  vertex_array=0x211000(packet=1)，strides 80/64；minz=0 maxz=1.0；zsd=0xc7e5a0；
+  blend count=2 @0xc7e580；fau_count=4；resources=0xc7e544；shader=0xc69d40；
+  thread_storage=0xc7d100；fau=0xc7e628。
+  POSITION env: fau_count=13 res=0xc7e4c4 shader=0xc69d00 ths=0xc7d100 fau=0xc7e5c0。
+  VARYING env: fau_count=13 res=0xc7e4c4 shader=0xc69d20 ths=0xc7d100 fau=0xc7e5c0。
+- ⇒ draw DCD / FS env 无明显坏值（非零、地址在 desc 池范围、与 frame shader 的 0xc6/0xc7 区间一致）。
+
+### 8.37 diag780：最小 v9 draw+readback 测试（改 on-device probe，换回"能否出像素"的最基本判据）
+
+- 改 `gpu/probe/mali_vk_probe.c`：BO 测试后加图形测试 —— 64x64 RGBA8 图（OPTIMAL）、经典
+  VkRenderPass（load CLEAR 蓝、store）、无顶点缓冲三角（tri.vert/tri.frag 的 SPIR-V 用
+  glslangValidator -V -x 生成 tri_vert.inc/tri_frag.inc）、draw 3 → copy image→buffer → 逐像素核对
+  （x+y<63 红、>63 蓝、=63 跳过）；结果经 `dlsym(lib,"native_mali_log")` 写入 sheng log
+  （"probe gfx: in=%u out=%u other=%u failed=%d"）。
+- 用 clang-24 + ld64.lld 重新编译替换 `gpu/out/mali-vk-probe`（旧版备份 mali-vk-probe.bak-20261215），
+  mk780 重打 trust bundle / addon / payload。
+- 目的：如果最小三角都出不了像素 ⇒ 与本栈基础 v9 fragment draw 路径有关（可脱离 CA 复现/迭代）；
+  若 PASS ⇒ CA 的合成另有原因。
