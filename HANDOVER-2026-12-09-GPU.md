@@ -3300,3 +3300,10 @@ would need, so the wallpaper picker is likely to show black as well"——**正�
   CA 合成与它的差异面（采样 / 混合 / 双 attachment / memoryless / 大图 / 多 draw）才是问题所在。
 - diag784：自测加**采样版**（vkSampleSelfTest：64x64 RGBA8 纹理经 combined image sampler
   在 FS 里 texture()，三角内应=纹理绿 0xff00ff00、外=蓝）→ 直接检验"采样"这个与 fault 相关的面。
+
+### 8.42 diag784：采样版自测报 "tex: no physical device"（同进程第二个 instance 枚举不到设备）
+
+- 首个 draw 自测仍 PASS（in=2016 out=2016）。tex 版在 backboardd/SpringBoard 都打出
+  `probe gfx: tex: no physical device` —— 同进程里 vkDrawSelfTest 的 instance/device 还活着时，
+  再 vkCreateInstance + vkEnumeratePhysicalDevices 返回 count=0。
+- diag785：vkSampleSelfTest 改为复用 vkDrawSelfTest 的 device/gdpa（签名 vkSampleSelfTest(device, gdpa)）。
