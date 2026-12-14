@@ -2931,3 +2931,19 @@ would need, so the wallpaper picker is likely to show black as well"——**正�
 - **下一步**：等 diag766 复位日志确认蓝紫是"背景层显示+图标层黑"还是"完整锁屏"；然后专攻 fmt=500：
   ① convert 改 render-pass 写（fragment 采样两平面，diag765 证 fragment 采样工作）；
   ② 或移植 plane-texture 直接采样（iDroid 0025/planes.rs）。
+
+### 8.17 壁纸根因分析：compute→fragment 缺 END_FLUSH_CLEAN_INVALIDATE（diag767 重测）
+
+- diag753 job 类型：`ty=4 cfg=5400`(compute dispatch = 我们的 convert) ×12，`ty=11 cfg=5b00`
+  (MALLOC_VERTEX) ×9。**compute 用 cfg=0x5400 = base 0x5000(END_FLUSH_CLEAN bit12 + FLUSH_REDUCTION
+  bit14) + type4<<8**。
+- 关键：convert(compute) 写 storage image 后，END_FLUSH 只有 **CLEAN(bit12)**——写回 DRAM，但**不
+  invalidate texture cache**。fragment(合成) 采样该 image 时走 texture cache，读到**旧的零**（黑壁纸）。
+  这正是"compute 跑成功(d2sub ok)但 fragment 采样黑、而 render-pass clear 能显示(clear 不读 cache)"。
+- **修复**：END_FLUSH 用 **CLEAN_INVALIDATE（bits12-13 = 0b11，即 0x3000 基础，或 0x5000|0x2000=0x7000
+  含 reduction）**。NativeMali.cpp 已有 `mali-flush-invalidate=1`（cfgBase|=0x2000）。
+- **为何现在重测有意义**：diag747 试过 `mali-flush-invalidate=1` 但"ineffective"——那是**单帧时代**
+  （frame1 后卡死，flush 效果被掩盖）。**diag762 已修复多帧流转**，现在 flush 真正作用于每帧的
+  compute→fragment 边界。
+- **diag767** = 正常壁纸（不 skip）+ `mali-flush-invalidate=1`。若壁纸显示 → 根因坐实、直接修好；
+  若仍黑 → flush 位或时序另有问题（需在 compute 后单独插 CACHE_FLUSH job 或改 batch 边界）。
