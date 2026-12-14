@@ -3002,3 +3002,16 @@ would need, so the wallpaper picker is likely to show black as well"——**正�
   4. 对照 Noysz 0071(texel buffer OOB)/0075(null desc) 是否同类 descriptor 问题。
 - **验证方法**：一个最小 storage image 写测试（compute 写已知值到 storage image，CPU 读回），
   在 v9 上单独确认写是否落地——隔离于 iPadOS 全栈。
+
+### 8.21 进一步收窄（2026-12-14 晚）：convert 写 alpha=ff 但 RGB=0；600x600 非 compute/非 render-pass 写
+
+- `wb id=9 nz=66065 rgb=0 mid=ff000000`（ARGB8）：**alpha=ff 写了、RGB=0**。⇒ convert 的 storage
+  image 写**部分落地**（alpha 通道写了），但 **RGB 值为 0**（颜色计算/通道映射产出 0）。不是全不写。
+- dispatch 尺寸：427x427(=3416/8) = 壁纸 convert；**无 600x600 / 75x75 dispatch** ⇒ 600x600 CA 纹理
+  不是 compute dispatch 写的，也不是 render-pass target（无 600 pass-target）⇒ 可能 CPU 上传或大纹理子区域。
+- `pass-end id=1 draws=15 clear=ff0000ff`：真正画 UI 的 pass 有 15 draws，red-clear 强制红后整屏红
+  ⇒ **15 个 draw 都没盖住红**（采样黑/透明），肉眼证实。
+- **下一步 diag768**：重测 `mali-convert-clear=2`（convert storage image 清青）+ **多帧修复**（diag762）。
+  diag753 单帧时代青色进了 wb id=9 但没上屏；现在多帧了，看青能否上屏：
+  - 青上屏 → 采样 storage image **工作**，黑在 convert 的 **RGB 计算**（查 shader RGB 通道/matrix/plane 读）
+  - 青不上屏 → **采样 storage image 本身坏**（v9 sampled-storage-image 路径）
