@@ -2963,3 +2963,21 @@ would need, so the wallpaper picker is likely to show black as well"——**正�
     convert）。需加 ShadowSource 变体 + 采样 lowering，工程大。
 - **路线 A 关键**：把 `bind/ycbcr_convert.rs` 的 `ExecModel::GLCompute` 模块改成 fragment shader（全屏
   quad），输出到 color attachment（Rgba16f 目标 image）而非 storage image。runtime 用 render pass 跑它。
+
+### 8.19 ★ 用户肉眼纠正 + 日志精确重定位（2026-12-14 晚）：蓝紫是相机暗光噪点伪影，非真实画面
+
+- **用户肉眼确认**：diag766(skip-format=500) 屏幕是**纯黑**；diag764(red-clear) 是**整屏红**。
+- **纠正**：之前 diag765/766 我判读的"蓝紫背景"是 **Iriun 相机暗屏增益噪点伪影**（暗光下 CMOS 蓝紫噪声），
+  **不是真实显示**。以肉眼为准：**skip-format=500 后仍纯黑**。⇒ 问题**不只是 fmt=500**。
+- **日志精确重定位（diag764 pass @629）**：
+  - `pass-target id=1 load=2(Clear) store=1`，`pass-end clear=ff0000ff`（红 clear）。
+  - draw0：`pipe-c c0 mask=15 bl=0`（写显示面，纯色，无采样）。
+  - draw1：`pipe-c c0 mask=15 bl=1`（写显示面，**混合**），采样 **`samp tex 600x600 fmt=80 nz=0`**
+    （CA image-client-storage 纹理，**CPU 侧内存全零=黑**）。
+  - ⇒ red-clear 整屏红 = 红底 + draw1 采样黑纹理(bl=1 混合透明/黑)盖上去仍是红；正常 = draw0 纯色 +
+    draw1 采样黑 → 黑。**与肉眼完全吻合**。
+- **真因收窄到**：合成采样的 **CA 图层纹理本身内存是黑的**（`samp tex 600x600 fmt=80 nz=0`）——即
+  **CA 渲染图层的那个 GPU pass 没把内容写进纹理**（很可能就是同一个 v9 "storage/attachment 写不落地"
+  问题，作用在 CA 的 image-client-storage 上），不是 fragment 采样坏。
+- **下一步**：追 600x600 fmt=80 image-client-storage 纹理**由哪个 pass 写入**，那个 pass 为何没写进去
+  （render target? storage? 是否也是 compute/某种写不落地）。这才是真正的"内容黑"源头。
