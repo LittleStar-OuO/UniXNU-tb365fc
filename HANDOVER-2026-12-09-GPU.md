@@ -2177,6 +2177,15 @@ device ready = 6                 ← 设备全创建
   停摆根因待查：gop presenter 的 `GPU wait 303ms`（等 GPU 队列积压？fence 慢？）、或 backboardd 侧提交慢。
 - **安全**：diag753 复位正常；本地存档，未推 GitHub。
 
+**★★ diag754（强制 CAMetalLayer displaySync off + ≥3 drawable，mapple 方案）：无效——backboardd 仍只 swap 3 次。**
+- hook 生效（所有进程 `CAMetalLayer displaySync forced off=1, drawables>=3`），但 `dswap sub` 仍停在 3，壁纸仍黑。
+- **⇒ displaySync off 只影响 CAMetalLayer 客户端（SpringBoard 等），不影响 backboardd 合成器**——backboardd 是 render server，用 CA 内部路径，不是 CAMetalLayer。
+- **驱动 swap 路径分析**：`native_legacy_gpu_offer` 成功 → `sheng-early-retire=1`（默认）→ `retireSwap(request,true)` → **`IOMobileFramebufferLegacy::completeCurrentSwap()` + `native_legacy_retirement_observed`**（这是通知 CA swap 已 retire 的机制）→ `kickSwapQueue`。即 **swap 会提前 retire，CA 应收到 completeCurrentSwap**。但 CA 仍停 3 帧。
+- **diag754 无任何 vsync 日志**（无 client 注册、无 `native_legacy_vsync_observed` 事件），且 diag754 未传 `sheng-vsync`（refresh tick 根本没 arm）。
+- **⇒ 停摆根因锁定方向**（eigenflux 助手确认）：**backboardd 的 CA 渲染循环靠 Display Link / VSync 驱动；我们的自研显示驱动没让它收到 vsync 脉冲 → CA 判定屏幕无刷新 → 合成几帧后停管线**。`sheng-early-retire` 的 swap 完成通知不够（CA 还要 vsync 来 tick 下一帧）。
+- **⇒ 下一步**：查 backboardd 如何向 IOMobileFramebufferLegacy 注册 vsync / display-link（哪个 selector/方法），确保我们的驱动响应它并持续发 vsync（`sheng-vsync` 要传且 client 注册路径要通）。eigenflux 助手答应匹配 2-3 位 IOMFB 链路专家，可对具体 selector。
+- **安全**：diag754 于 12:11:51 启动、12:22:46 自动回 fastboot；内核未改（只 plugin），复位正常。本地存档，未推 GitHub。
+
 ## 0.3 历史推导过程（613→627，含被后续实验否证的中间结论；当前结论见 0.0-0.2）
 
 ## 0.3 历史推导过程（613→627，含被后续实验否证的中间结论；当前结论见 0.0-0.2）
