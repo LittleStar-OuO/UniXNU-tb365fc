@@ -3079,3 +3079,16 @@ would need, so the wallpaper picker is likely to show black as well"——**正�
   3. 正常 → 黑 ⇒ **CA 图层内容源黑**
 - **下一步**：查 CA 画图层时（600x600 等的 render pass）的 draw 采样什么、为何产出黑。若它采样壁纸
   convert（黑）→ 回到 convert 问题；若它自身 draw 黑 → 查 CA 图层的 fragment。
+
+### 8.26 纠正 diag769 误判：屏幕红仍是显示面 clear，600x600 图层未被 clear（非 render-pass target）
+
+- diag769 日志：`dscan px0=ffff0000 nz=32768/32768`（扫描全红）、`wb id=1/2 mid=ffff0000`（显示面红）
+  —— 红确实到扫描/屏幕。**但 `samp tex 600x600 nz=0`（仍黑）**。
+- ⇒ 600x600 等 CA 图层**不是 render-pass color attachment**（red-clear-layers 的 clear 不作用于它们，
+  否则会红）。它们由**别的途径写或根本没写**。屏幕红 = **仅显示面 id=1/2 被 clear 红 + 合成 draw
+  采样黑纹理混合后没盖住红**。**与 diag764 同**。
+- **诚实重置**：目前唯一确定——**red-clear 清显示面 → 屏幕红；合成 draw 采样黑纹理，不覆盖红**。
+  "合成采样图层工作"**未证实**（红是 clear 底，不是图层内容）。600x600 是死胡同（surf=0、非 pass-target、
+  非 dispatch，可能从未被写，永远黑）。
+- **必须换手段**：用 `mali-dump=FIRST:COUNT`（前端全量 dump，不受探针上限）精确看**合成 pass 的每个
+  draw 采样的纹理、其亮度网格、attachment**，确认合成 draw 到底采样什么、那个纹理真实内容。
