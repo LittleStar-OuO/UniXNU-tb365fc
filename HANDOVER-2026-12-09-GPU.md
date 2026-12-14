@@ -3063,3 +3063,19 @@ would need, so the wallpaper picker is likely to show black as well"——**正�
   （去 surface 要求、降 width 阈值），强制 CA 图层 pass clear 红。若合成把 600x600 的红采进显示面 →
   图层 render-pass 写+采样都工作（源内容黑是 CA 输入问题）；若仍黑 → 非-surface 纹理写或采样坏。
 - 探针偏差已记（samp tex 16上限/512宽、pass-target 仅 surface），后续以**视觉 + copy/md sub 计数**为准。
+
+### 8.25 ★★★ 决定性突破（diag769 red-clear-layers，用户肉眼确认整屏红）：合成采样/显示全链工作！
+
+- `mali-red-clear=1 mali-red-clear-layers=1` 强制**所有图层纹理（含非-surface 的 CA 图层 600x600）**
+  load-clear 红 + store。**屏幕整屏红**（用户肉眼 + 实拍确认）。
+- **彻底翻转结论**：合成采样图层纹理 → 混合 → 写显示面 → GOP → 面板 **全链 v9 工作**！
+  之前"黑"**不是**合成坏、**不是** v9 写坏、**不是**采样坏——而是 **CA 图层纹理的内容源本身是黑的**。
+  强制 clear 红就有内容，正常时 CA 画进图层的是黑。
+- **因此真正根因**：**CA 往图层里画的内容是黑的**。CA 渲染图层的输入（它采样的纹理/draw）产出黑。
+  最可能：CA 画图层时采样了壁纸（YCbCr convert，黑）或别的黑纹理，或 CA 的 draw 本身黑。
+- **可靠事实链（全部视觉/计数）**：
+  1. red-clear（仅 surface）→ 整屏红
+  2. red-clear-layers（含图层）→ 整屏红 ⇒ 图层 render-pass 写 + 合成采样 + 显示全工作
+  3. 正常 → 黑 ⇒ **CA 图层内容源黑**
+- **下一步**：查 CA 画图层时（600x600 等的 render pass）的 draw 采样什么、为何产出黑。若它采样壁纸
+  convert（黑）→ 回到 convert 问题；若它自身 draw 黑 → 查 CA 图层的 fragment。
