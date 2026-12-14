@@ -2193,7 +2193,13 @@ device ready = 6                 ← 设备全创建
 - **⇒ 现状定性**：GPU 栈已到「**合成链路完全工作、只差 backboardd 持续出帧**」——这是历史上 handover 反复卡住的同一处。需要 **IOMobileFramebufferLegacy 的 vsync/swap 私有回调准确语义**（backboardd 到底等哪个 mach 消息来 tick 合成），无公开文档，需逆向原厂镜像或懂 IOMFB 的人。
 - **安全**：diag755 于 12:33:12 启动、12:44:00 自动回 fastboot；内核只改显示驱动 vsync 启动时机（不碰复位），复位正常。本地存档，未推 GitHub。
 
-## 0.3 历史推导过程（613→627，含被后续实验否证的中间结论；当前结论见 0.0-0.2）
+**★★★★ diag756（加 vsync 诊断日志 + CADisableFrameTiming）：铁证 `wanted=0`——backboardd 根本没注册 vsync client。**
+- 驱动加日志后：`vs start hz=60 pri=1 map=1 tmr=0 wanted=0` / `vs start hz=60 pri=1 map=1 tmr=1 wanted=0`。
+  ⇒ startVsync **两次都跑了**（参数全对、tmr 建好），但 **`wanted=0`（+5592 client 队列恒空）** ⇒ `armVsync` 的 `!vsyncWanted()` 直接 return ⇒ **tick 从不 arm、从不发 vsync**（`vs tick` 从未出现）。
+- `CADisableFrameTiming=1` 也没让 dswap 增长（仍 sub=3），CA 仍停。
+- **⇒ 根因彻底锁定**：**backboardd/CA 没有向我们的显示驱动注册 vsync client（+5592 队列为空）**。family 的 `native_legacy_vsync_notify`（type-5 发送者）依赖这个队列，队列空 → 不发 vsync → CA 无 tick → 停摆。
+- **⇒ 下一步**：查 backboardd 为何不注册 client。eigenflux 助手线索：backboardd 可能用 **mach port 上的 `kIOMFBVSyncNotification`** + `setVSyncNotificationsEnabled(true)` 注册，而非 family 的 +5592 队列（我们 `native_legacy_vsync_notify` 走的是后者）。diag757 加 `vs kick` 日志确认 kickSwapQueue（selector-72 注册落点）是否被调用、+5592 是否真的空。
+- **安全**：diag756 于 12:54:20 启动、13:05:17 自动回 fastboot；内核只加诊断日志（不碰复位），复位正常。本地存档，未推 GitHub。
 
 ## 0.3 历史推导过程（613→627，含被后续实验否证的中间结论；当前结论见 0.0-0.2）
 
