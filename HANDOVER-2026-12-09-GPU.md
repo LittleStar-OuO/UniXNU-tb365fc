@@ -2730,3 +2730,19 @@ SIGILL（iOS/XNU 对 EL0 的 CTR_EL0 读取会 trap；mesa 的 `cache_ops_aarch6
 **对 diag758 的意义**：d8swap 仍要看（surface 身份 + swap 是否带共享事件），但**真 fault（ch=5b）是
 更硬的根因线**——壁纸 fragment 作业在 v9 上 fault，需查该作业的 DCD/descriptor/资源绑定为何触发
 `>=0x40` 的硬件错误（可能对应 PanVK 描述符 0075 null-slot、texel-buffer OOB 0071 等）。
+
+### 8.5 diag758 结果（2026-12-14，决定性地收窄）
+
+- **`dswap sub=3 acc=3 rej=0 rs=0 xfer=0`**：3 个 swap 被 validateSwap 接受，但 **transfer 路径 0 次**。
+  ⇒ `kickOnce` 在 frame 1 之后**再也不进入可转移状态**（transferred 卡住）。这是面板黑的直接原因。
+- **`gop: 1 frames`**（整机只 1 帧）+ **`d8swap` 只出现 1 次**：确证 kickOnce 通过门控只跑了 1 次。
+- **GPU wait 19.7ms**（diag753 曾 325ms）：325ms 是偶发异常，不是核心；blit 本身 20ms 能完成。
+- **`d8w` 无 iDroid 式共享事件**：swap 请求 0x40..0x2e0 的非零字只有 `58/1a8:64000`(尺寸)、
+  `5c/1ac:a0000`、`214:1 228:101`(layer 使能位)、`2d0/2d8:时间戳`。**没有** iDroid 布局的
+  0x50/0x78(事件值)、0x2a8/0x2bc(事件端口)。⇒ **真实 IOMFB family 不用 swap 共享事件做帧节奏**
+  （那是 iDroid 自研 shim 的做法），**iDroid 的 signal-swap-event 路线对我们不适用**。
+- **`d2sub fail ch=48/5b`**（≥0x40 真 fault）依旧，是 backboardd 壁纸 fragment 作业。
+- **下一步 diag759**：加 `d8ent`（kickOnce 入口的 transferred/gate 状态）+ `d8fin`（finishGpuSwap
+  的 gpuRequest/retired/transferred 状态），定位"frame 1 后 transferred 为何不清"。若 d8fin 显示
+  finishGpuSwap 正常清 transferred 但 kickOnce 仍不进 → 是 `kickSwapQueue` 的 rekick/transferred
+  竞态；若 d8fin 根本没打印 → completeSwap→gpuComplete 回调没到。
