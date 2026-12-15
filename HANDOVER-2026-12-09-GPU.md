@@ -3489,3 +3489,11 @@ would need, so the wallpaper picker is likely to show black as well"——**正�
   2) BO 释放时把 VA 标记为"毒化"一段时间再复用（kbase 的 VA quarantine）；
   3) panvk 侧在 batch 复用时重建 tctx（Mesa 侧）。
 - 软复位保留但**仅限 fault 且无并发**时执行（避免打断别的进程）；优先做 (1)/(2) 从根上消除 fault。
+
+### 8.61 diag801：每 client 独立 VA 分区（根治跨进程 VA 复用）
+
+- `MaliDevice` 新增 `vaSliceFor(owner)` / `vaSlicePages()`：32 个 ~64 MiB 切片，一个 client 在其进程生命周期内
+  固定用一个切片；`boAlloc` 与 `boImportHost` 的 `allocVa` 都带 `[lo, hi)` 约束。
+- 目的：消除"进程 A 释放的 VA 被进程 B 拿到，而 C 缓存的 tiler ctx 仍指向它"的串扰（diag797-800 的
+  `fa` 全部是"未来才分配的 heap VA"）。
+- `allocVa` 增加 lo/hi 参数（默认全域，向后兼容）。
