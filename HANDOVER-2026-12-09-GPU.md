@@ -3667,3 +3667,18 @@ would need, so the wallpaper picker is likely to show black as well"——**正�
      `vkFlushMappedMemoryRanges` 生效。
 - 交付状态：fault/挂起恢复闭环（fails 全部正确恢复，`tt` 每轮重编程），送显链路正常
   （`dswap sub=17 xfer=17`），四进程自测全过。a 槽未动、自动复位正常。
+
+### 8.76 diag811：主机映射写 + 显式 flush 仍不可见（SYNC_BO 是 no-op 坐实）
+
+- 在 compb 测试里加 `vkFlushMappedMemoryRanges`（主机写后显式 flush）：
+  **`compb` 仍 green=0 zero=4096**，`compu`（vkCmdUpdateBuffer）仍 green=4096。
+  ⇒ shim 的 `DRM_PANFROST_SYNC_BO` 返回 0 不做任何 cache 维护（"cache maintenance happens at
+  submit time"），而内核 `storeAll()` 的 `kIOMemoryIncoherentIOStore` **没能让 CPU 映射的脏行对
+  GPU 可见**。**主机映射写 slab BO 对 GPU 不可见**坐实（至少对非一致内存 + 当前 map 属性）。
+- 其余与 810 一致：fails 8（含 2 次 `4c002c3`、1 次 `c002c3` 真 fault、3 次 `1c2` 残留状态、
+  8 次 `st=5`），全部 `ok=1 tt=1604b007` 恢复；`dswap sub=17 xfer=17`；`dscan dark`、
+  `gop px0=0`、合成采样 600x600 `nz=0` 不变。
+- **重要推论**：CA 图层若由 CPU 写 backing 再由 GPU 采样（nocopy 路径），内容就到不了 GPU。
+  但 metal2vulkan 运行时对**自己的** mapped 写是 flush 的（buffer.rs："the host reaches is cleared
+  through its mapping"），且 GPU 侧上传（vkCmdUpdateBuffer/CopyBuffer）正常 —— 所以 convert 的
+  shape/bytes 没问题，CA 图层的问题更可能在"生产者进程/写入时机"而非驱动。
