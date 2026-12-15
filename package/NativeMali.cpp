@@ -573,6 +573,28 @@ struct MaliAs {
             return;
         }
         uint32_t p = (uint32_t)((va - baseVa) >> 12);
+        // diag797: clearing the VA bitmap alone left the PTEs in place, so a VA reused by the next allocation
+        // still translated to the freed BO's physical pages (stale content), and a VA nobody reused translated
+        // to DRAM the allocator had handed to another owner. Unmap the range here, before the bits are released.
+        if (pages) {
+            for (uint32_t i = 0; i < pages;) {
+                const uint64_t v = va + (uint64_t)i * 0x1000;
+                const uint32_t w = (uint32_t)((v - baseVa) >> 21);
+                const uint32_t first = (uint32_t)((v >> 12) & 0x1ff);
+                uint32_t chunk = 512 - first;
+                if (chunk > pages - i) {
+                    chunk = pages - i;
+                }
+                uint64_t *t = l3Table(w);
+                for (uint32_t j = 0; j < chunk; j++) {
+                    t[first + j] = 0;
+                }
+                tab.desc->performOperation(kIOMemoryIncoherentIOStore,
+                                           kL3Base + (size_t)w * 0x1000, 0x1000);
+                i += chunk;
+            }
+            flushTlb();
+        }
         for (uint32_t i = 0; i < pages && p + i < kPages; i++) {
             if (bitClear(p + i) && usedPages) {
                 usedPages--;

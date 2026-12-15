@@ -3424,3 +3424,19 @@ would need, so the wallpaper picker is likely to show black as well"——**正�
   这也解释了 794 那 21 个间歇错像素（错误页被采样的概率随运行变化）。
 - 修复（diag796）：mapRangePages 返回坏页数，坏页写 PTE=0（不映射）并在 alloc/import/map 三处打
   `d2bad ...` 日志；同时让上层可见问题规模。
+
+### 8.56 ★★★ 完整根因链（diag796）：释放 BO 不清 PTE + 映射失败写物理 0 → GPU 命中已释放的 tiler heap
+
+- diag796 的 12 次 `raw=0 ch=0` 全带 `d2mmu st=4c002c3 fa=014b48180`（0xC2 TRANSLATION_FAULT_2）。
+- 该地址 = `md heap real 8388608 va=14b48000` 的 **+0x180**（某进程的 tiler heap 起点）。
+  但 fault（日志 1755 行）**早于**该 heap 的创建（2561 行）⇒ GPU 命中的是**更早一个已释放的
+  heap VA**（VA 被复用前的旧映射）。
+- fault 时 tctx/heap 描述符指向的却是 `0x09f70000` 那个 heap（d2dh base=09f70000）——
+  **两个不同进程的 tiler heap 交错**：backboardd 与 SpringBoard 各有一份 heap，而 GPU 上执行的是
+  另一方的 tiler ctx 里残留的 VA。
+- 代码层两个缺陷：
+  1. `MaliAs::mapRangePages()` 对 `getPhysicalSegment` 失败的页写 `(0&~0xfff)|0x2c1` → 映射到**物理 0**（diag796 已修：坏页留空并计数）。
+  2. `MaliAs::freeVa()` **只清 VA 位图、不清 PTE** → 释放后的 VA 仍指向旧物理页（脏读），
+     或被下一次映射覆盖成物理 0（translation fault）。**diag797 修复：释放时清 PTE + flushTlb**。
+- 这两条合起来解释了此前所有现象：间歇错像素（脏读）、`raw=0` 提交（tiler fault）、
+  polygon list 只有零星内容、以及 CA 合成 draw "不落像素"。
