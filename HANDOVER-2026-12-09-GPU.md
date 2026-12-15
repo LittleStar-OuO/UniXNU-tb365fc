@@ -3511,3 +3511,12 @@ would need, so the wallpaper picker is likely to show black as well"——**正�
   避免重演 diag801 那种"改动导致 USB 失联"的风险。
 - 设备仍 USB 失联（15:27 仍 0 枚举），需人工上电/插线；恢复后先刷 diag802 确认启动，
   再用 `mali-va-quarantine=1` 做 A/B。
+
+### 8.65 复位流程核查：代码未动，"卡一下午"是 diag801 内核早期崩溃
+
+- 用户手动重启到 fastboot 后，diag802（回退版）17:54:44 刷入并正常启动（iPadOS 中，等自动复位）。
+- **核对**：`package/MtTouchSpi.cpp`（自动复位 auto-bcb 所在）自 diag724 提交后 **零改动**
+  （`git diff c9f94ba -- package/MtTouchSpi.cpp` 为空）；最近 20 个提交只动过 `package/NativeMali.cpp`。
+- 因此 13:05–17:52 的"卡一下午"不是复位流程坏，而是 **diag801 内核在 USB/IOKit 起来之前就卡死**，
+  自动复位依赖的内核 tick 根本没跑起来。
+- 结论：保持"每次改动都先确保默认配置与已验证内核一致"的原则（diag803 的 quarantine 因此默认关闭）。
