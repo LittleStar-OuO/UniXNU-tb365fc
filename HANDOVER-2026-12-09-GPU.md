@@ -3650,3 +3650,20 @@ would need, so the wallpaper picker is likely to show black as well"——**正�
   可能解释（若 CA 用 CPU 写图层 backing）。下一步 diag811：加 `cmdcopy` 变体（vkCmdCopyBuffer 填，
   = convert 的 surface→staging 路径）+ 在 shim 的 map 后加 flush 测试。
 - 其它：fails 8（均正确恢复），`dswap sub=17 xfer=17`（送显正常，内容黑）。
+
+### 8.75 diag810 后的综合判断：驱动层已无可疑；剩余差异在 metal2vulkan 的顶点拉取
+
+- **驱动层（原生 Vulkan）全部自测通过**：clear/draw、OPTIMAL/LINEAR/host-import 采样、混合、
+  1600x2560、双 attachment、15 draws、compute 纹理→storage、compute SSBO→storage（vkCmdUpdateBuffer 填）。
+- **CA 的失败 draw 走的是 metal2vulkan 的顶点拉取**（UINT4/stride16 哑元 + 着色器经描述符抓顶点，
+  §8.33/8.34），而我的自测是原生 Vulkan 顶点缓冲 —— 这是唯一未覆盖的差异面。
+- diag810 旁证：**主机映射写 BO 对 GPU 不可见**（compb 零、compu 绿）。若 metal2vulkan 把顶点数据/
+  常量放在**主机映射**的缓冲里、由 GPU 顶点拉取读取，则 GPU 读到零 → 几何退化 → draw 不落像素。
+  但 convert 的 shape/bytes 用 vkCmdUpdateBuffer（GPU 侧）所以能读（diag768 alpha=ff 佐证）。
+- **下一步 diag811 方向**（二选一，先查代码再决定）：
+  1. 在 metal2vulkan 里确认顶点拉取的缓冲是否用 `vkCmdUpdateBuffer`/`vkCmdCopyBuffer` 上传（GPU 侧，
+     可见）还是主机映射写（可能不可见）；若是后者，改成 GPU 侧上传；
+  2. 或在 shim 的 `DRM_PANFROST_SYNC_BO` 里真正执行 cache flush（现在是 no-op），让主机写的
+     `vkFlushMappedMemoryRanges` 生效。
+- 交付状态：fault/挂起恢复闭环（fails 全部正确恢复，`tt` 每轮重编程），送显链路正常
+  （`dswap sub=17 xfer=17`），四进程自测全过。a 槽未动、自动复位正常。
