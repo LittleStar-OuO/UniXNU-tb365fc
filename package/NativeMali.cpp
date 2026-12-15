@@ -463,6 +463,18 @@ bool submitAndWait(volatile uint32_t *g, uint64_t headVa, uint32_t shader,
     }
     *rawOut = raw;
     *jsstOut = r32(g, base + 0x24);
+    if ((raw & faultBit) || (mmuRaw & 1u) || !(raw & doneBit)) {
+        static unsigned snapshots;
+        if (snapshots < 12) {
+            ++snapshots;
+            const uint32_t gpuIrq = r32(g, 0x20), gpuFault = r32(g, 0x3c);
+            const uint32_t addrLo = r32(g, 0x40), addrHi = r32(g, 0x44);
+            kprintf("d2pre pid=%d slot=%d head=%llx cur=%x%08x tail=%x%08x raw=%x js=%x irq=%x gf=%x addr=%x%08x mmu=%x\n",
+                    proc_pid(current_proc()), slot, (unsigned long long)headVa,
+                    r32(g, base + 4), r32(g, base), r32(g, base + 12), r32(g, base + 8),
+                    raw, *jsstOut, gpuIrq, gpuFault, addrHi, addrLo, mmuRaw);
+        }
+    }
     if ((mmuRaw & 1u) && (r32(g, 0x241c) & 0xff)) {
         // The MMU fault is terminal for the job on this AS (panfrost disables
         // the AS on a non-growable fault, panfrost_mmu.c:931-939). Record the
@@ -1322,6 +1334,45 @@ struct MaliDevice {
                     chainStatus(headVa));
         }
         flushAll();
+        static unsigned fragmentSamples[2];
+        unsigned &samples = fragmentSamples[done ? 0 : 1];
+        if (slot == 0 && type == 9 && samples < 16 && cpuForVaRemain(headVa) >= 64) {
+            uint32_t words[16];
+            memcpy(words, cpuForVa(headVa), sizeof words);
+            const uint64_t tagged = ((uint64_t)words[11] << 32) | words[10];
+            const uint64_t fb = tagged & ~0x3full;
+            // v9.xml: 128-byte framebuffer, optional ZS/CRC extension, then 64 bytes per target.
+            const size_t rtOffset = (tagged & 2) ? 192 : 128;
+            if ((tagged & 0x3d) == 5 && cpuForVaRemain(fb) >= rtOffset + 128) {
+                uint8_t *desc = cpuForVa(fb);
+                uint32_t dims;
+                memcpy(&dims, desc + 32, sizeof dims);
+                if (dims == ((2559u << 16) | 1599u)) {
+                    ++samples;
+                    uint32_t rt[32];
+                    memcpy(rt, desc + rtOffset, sizeof rt);
+                    const uint64_t dst = ((uint64_t)rt[9] << 32) | rt[8];
+                    const size_t remain = cpuForVaRemain(dst);
+                    unsigned rgb = 0, nz = 0, count = 0;
+                    if ((rt[1] & 0xf01) == 0x201 && rt[10] == 6400 && remain >= 6400u * 2560) {
+                        const uint8_t *pixels = cpuForVa(dst);
+                        for (unsigned y = 80; y < 2560; y += 160) {
+                            for (unsigned x = 50; x < 1600; x += 100) {
+                                uint32_t px;
+                                memcpy(&px, pixels + y * 6400 + x * 4, sizeof px);
+                                nz += px != 0;
+                                rgb += (px & 0xffffff) != 0;
+                                ++count;
+                            }
+                        }
+                    }
+                    kprintf("d2screen pid=%d head=%llx done=%d st=%x bounds=%x:%x fb=%llx rt=%x:%x dst=%llx pitch=%u span=%x left=%llx nz=%u rgb=%u n=%u\n",
+                            proc_pid(current_proc()), (unsigned long long)headVa, done ? 1 : 0,
+                            words[0], words[8], words[9], (unsigned long long)fb, rt[1], rt[17],
+                            (unsigned long long)dst, rt[10], rt[11], (unsigned long long)remain, nz, rgb, count);
+                }
+            }
+        }
         fence++;
         return done;
     }
