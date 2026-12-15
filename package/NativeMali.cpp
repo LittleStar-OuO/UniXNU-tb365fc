@@ -432,11 +432,29 @@ bool submitAndWait(volatile uint32_t *g, uint64_t headVa, uint32_t shader,
         }
         w32(g, 0x1004, 0xffffffff);    // JOB_INT_CLEAR
         w32(g, base + 0x20, 0);        // JS_COMMAND = NOP
+        // diag800: panfrost treats JOB_BUS_FAULT as needing a device reset (panfrost_device.c:497: only that
+        // code resets, "future fragment jobs may hang"), and the MMU fault path resets the whole device as well.
+        // Stopping the slot alone left the next submits' memory traffic hitting the same bad VA.
+        const uint32_t jsstNow = r32(g, base + 0x24);
+        static bool softResetOnFault = true;
+        static int softResetOff = -1;
+        if (softResetOff < 0) {
+            int off = 0;
+            PE_parse_boot_argn("mali-no-soft-reset", &off, sizeof off);
+            softResetOff = off == 1;
+            (void)softResetOnFault;
+        }
+        if (!softResetOff) {
+            gpuSoftReset(g);
+            const uint32_t l2 = r32(g, 0x120), shader = r32(g, 0x100),
+                           tiler = r32(g, 0x110);
+            gpuPowerOn(g, l2, shader, tiler);
+        }
         static unsigned d2Reset;
         if (d2Reset < 8) {
             d2Reset++;
-            kprintf("d2slot reset slot=%d raw=%x st=%x\n", slot, raw,
-                    r32(g, base + 0x24));
+            kprintf("d2slot reset slot=%d raw=%x st=%x sr=%d\n", slot, raw,
+                    jsstNow, softResetOff ? 0 : 1);
         }
         raw = 0;
         *rawOut = 0;
@@ -564,19 +582,20 @@ struct MaliAs {
         return true;
     }
 
-    uint64_t allocVa(size_t len)
+    uint64_t allocVa(size_t len, uint32_t lo = 0, uint32_t hi = 0)
     {
         uint32_t pages = (uint32_t)((len + 0xfff) >> 12);
         if (!pages || pages > kPages) {
             return 0;
         }
-        for (uint32_t p = 0; p + pages <= kPages;) {
+        const uint32_t end = hi ? (hi < kPages ? hi : kPages) : kPages;
+        for (uint32_t p = lo; p + pages <= end;) {
             if (bitTest(p)) {
                 p++;
                 continue;
             }
             uint32_t run = 0;
-            while (p + run < kPages && !bitTest(p + run)) {
+            while (p + run < end && !bitTest(p + run)) {
                 run++;
             }
             if (run >= pages) {

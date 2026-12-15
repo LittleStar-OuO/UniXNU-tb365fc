@@ -3462,3 +3462,16 @@ would need, so the wallpaper picker is likely to show black as well"——**正�
   **x+y≈599 的对角边缘一行**，值是清除色（蓝）⇒ **三角边缘那一行没被光栅化**（边缘规则），
   不是 host-import 内容错。tex 版同条件全对是边缘带恰好没采样到。
 - diag799：自测判据把对角边缘带放宽到 2 像素（`x+y` ∈ [W-3, W+1] 跳过），消除这个假阳性。
+
+### 8.59 ★ diag799：自测边缘判据修正后全对；CA 的 fault 地址 = 另一个 heap 的 +0x180（跨进程 VA 复用）
+
+- diag799：`probe gfx: tex/host in=178503 out=178503 other=0 failed=0`（放宽边缘带后无假阳性）。
+- CA 侧 12 次 fail，全部 `d2mmu st=c002c3 fa=013798180`；`md heap real 8388608 va=13798000` 在
+  **fault 之后**才创建（1536/1586 vs 2929 行）⇒ GPU 访问的是"未来才会分配"的 VA，即 tiler ctx 里
+  残留着**别的进程 heap 的指针**（VA 空间在进程间共享，freeVa 现在清 PTE ⇒ 变成 translation fault；
+  此前不清 PTE 则读到别人的物理页 = 间歇错像素）。
+- `d2slot reset` 出现 2 次（798 的复位生效），但 fault 仍在 ⇒ 仅停 slot 不够。
+- **参考实现**（linux-panfrost `panfrost_device.c:497`）：`JOB_BUS_FAULT` 明确需要 **GPU reset**
+  （注释："future fragment jobs may hang"）；MMU fault 路径也是整机复位。
+- diag800：fault 后追加 `gpuSoftReset(g)` + `gpuPowerOn(...)`（boot-arg `mali-no-soft-reset=1` 可关，
+  便于 A/B），日志 `d2slot reset ... sr=0/1`。
