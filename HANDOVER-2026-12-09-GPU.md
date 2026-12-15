@@ -3619,3 +3619,17 @@ would need, so the wallpaper picker is likely to show black as well"——**正�
   `gLastMmuFaultVa/St` 再清，sSubmit 用记录值做 d2fa/d2fr/d2fn（`d2mmulast` 行）。
 - 插件同时新增 `pass-target-plain`（非 IOSurface 颜色附件也记录）与 `vkCompBufSelfTest`
   （storage buffer 读 → imageStore，正是 YCbCr convert 的形状）留待 diag809 观察。
+
+### 8.73 ★★★ diag809：纹理采样+storage 写全过；**storage buffer 读全零**（= YCbCr convert 的形状）
+
+- `vkComputeSelfTest`（纹理→storage image）三进程全过：`comp: green=4096 zero=0 other=0 first=ff00ff00`。
+- 新增 `vkCompBufSelfTest`（storage buffer 读 → imageStore，正是 convert 的绑定形状）：
+  **`compb: green=0 zero=4096 other=0 first=00000000 failed=1`** —— buffer 读全零。
+- 注意 confound：该测试用**主机映射**填 buffer；convert 实际用 `vkCmdUpdateBuffer`（GPU 侧 compute fill，
+  ycbcr.rs 的 staging 路径）。diag810 加 `compu` 变体（vkCmdUpdateBuffer 填 → 同一 dispatch）区分
+  "SSBO 读坏" 与 "主机写不可见"。
+- 其余：fault ownership 探针生效（`d2mmulast st=c002c3 fa=13798180`，
+  `d2fn ... near va=13638000 len=160000 d=160180` —— fault VA 落在 import 尾部附近）；
+  `pass-target-plain` 显示 CA 确实有大量非 IOSurface 颜色附件（776x24 / 631x339 / 1600x2560 等），
+  其中 **1600x2560 出现 29 次**（带 store=1 的 14 次）—— 需与 surface pass 的 14 次区分（可能是 shadow 目标）。
+- 失败 6 次（fault 后已正确恢复，`tt` 每轮重编程）。
