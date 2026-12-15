@@ -3389,3 +3389,12 @@ would need, so the wallpaper picker is likely to show black as well"——**正�
 - tex 自测一 pass 连发 15 个 draw：`tex: in=2016 out=2016 other=0`，整跑 fail=2（792 的 3 次是偶发）。
 - 已排除：clear/draw、OPTIMAL/LINEAR/host-import 采样、混合、1600x2560、双 attachment、多 draw(15)。
 - diag794：tex/host 自测纹理改成 **600x600（非 2 的幂）**——CA 的 image-client-storage 图层正是 600x600。
+
+### 8.53 ★ diag794：600x600 下 tex 通过，但 host-import 600x600 出现 21 个错像素（首个真信号）
+
+- `tex: in=179700 out=179700 other=0`（panvk 分配的 600x600 纹理采样全对）
+- `host: in=179679 out=179700 other=21 failed=1` —— host-import 的 600x600 纹理**错了 21 个采样点**
+  （179679+21 = 179700，即三角内的 21 个点没采到绿色）。64x64 时 host 是全对的，600x600 才错。
+- 假设：host-import 图像的**行 pitch/对齐**（600*4=2400 字节，非 2 的幂、非 64 对齐）在 descriptor
+  或 bind offset 上处理不对；也可能与 NPOT 尺寸的 tiled/linear 描述有关。
+- diag795：把前 8 个错像素的位置和值打出来（边缘 vs 分散），定位是行对齐错位（整行/条带）还是零星。
