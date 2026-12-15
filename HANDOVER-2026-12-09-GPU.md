@@ -3335,3 +3335,10 @@ would need, so the wallpaper picker is likely to show black as well"——**正�
   panvk_GetMemoryHostPointerPropertiesEXT（panvk_device_memory.c:551）与 EXT_external_memory_host 声明。
 - 下一步：自测里改用 gipa(instance, "vkGetMemoryHostPointerPropertiesEXT")，并记录 instance 带扩展创建
   的返回码；确认扩展在 vkEnumerateInstanceExtensionProperties 里。
+
+### 8.46 diag788：host-props 改从 instance proc addr 取 + 打印启用扩展的结果
+
+- 自测现在打 `instance with VK_EXT_external_memory_host=<r>` 与 `host-props fn=<ptr>`，
+  host 测试优先用 gipa(instance,"vkGetMemoryHostPointerPropertiesEXT")（gdpa 兜底）。
+- 若 r = -3（VK_ERROR_EXTENSION_NOT_PRESENT）⇒ ICD 的 instance 层没广告该扩展，host import 在
+  metal2vulkan 里走的是别的通道（native_mali_import_host/d2ih），需要换测法。
