@@ -3489,3 +3489,16 @@ would need, so the wallpaper picker is likely to show black as well"——**正�
   2) BO 释放时把 VA 标记为"毒化"一段时间再复用（kbase 的 VA quarantine）；
   3) panvk 侧在 batch 复用时重建 tctx（Mesa 侧）。
 - 软复位保留但**仅限 fault 且无并发**时执行（避免打断别的进程）；优先做 (1)/(2) 从根上消除 fault。
+
+### 8.63 ★ 回退 diag801（每 client VA 切片）——该内核启动后设备 USB 失联 1h50m
+
+- 事实：diag800 内核 12:11 启动 → 12:22 正常自动复位 → 12:26 回 Android；
+  diag801 内核 12:31 启动后**再没回到 fastboot**，且 Windows 侧 Apple(05AC)/MediaTek(0E8D) 的
+  USB 枚举**全部消失**（13:05–14:24 持续）。
+- 判定：diag801 的 VA 切片改动使内核在早期（USB/IOKit 起来之前）崩溃或卡死。
+  已 `git revert` 两个 diag801 提交（3a2c2f3、2625c1e），内核回到 **diag800 行为**：
+  保留 mapRangePages 坏页不映射、freeVa 清 PTE、fault 后 slot 复位 + 软复位；
+  仅去掉 VA 切片（allocVa 保留 lo/hi 参数但调用点用默认全域）。
+- 重新打包为 **diag802**（`diag802-vendor_boot.img`，14:2x）。
+- **待办**：设备重新上电/插线后，先刷 diag802 确认能正常启动与自动复位，再继续查
+  "跨进程 tiler ctx 指向别的 heap"（换更安全的手段：VA quarantine 或 Mesa 侧 batch 复用重建 tctx）。
