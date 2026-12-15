@@ -3475,3 +3475,17 @@ would need, so the wallpaper picker is likely to show black as well"——**正�
   （注释："future fragment jobs may hang"）；MMU fault 路径也是整机复位。
 - diag800：fault 后追加 `gpuSoftReset(g)` + `gpuPowerOn(...)`（boot-arg `mali-no-soft-reset=1` 可关，
   便于 A/B），日志 `d2slot reset ... sr=0/1`。
+
+### 8.60 diag800：软复位把 MMU fault 从 12 降到 4，但会踩到并发进程（SpringBoard 自测全错）
+
+- `d2slot reset slot=0/1 ... sr=1` 出现 5 次（软复位生效）；`d2mmu st=c002c3` 12→4。
+- 但 `[SpringBoard] probe gfx: in=0 out=0 other=6389 failed=1`（复位打断了它正在用的 GPU 状态），
+  且新增 `raw=0 jsst=5 st0=0 st1=0` 形态（复位后 slot 状态被清零）。
+- fault 链（1731 行）：tctx→heap desc base=**0x09a10000**，而 fault 地址 0x13798b00 属于
+  **heap 0x13798000**（另一个进程的）。⇒ backboardd 的 fragment job 带着**别的进程 heap 的指针**。
+- 方向：根因是**跨进程 VA/BO 表共享**（内核 `bo[]`/`allocVa` 全局 + shim `g_bos` 进程内），
+  panvk 缓存的 tctx 在 VA 复用后指向新主人。修复选项：
+  1) 每 client 独立 VA 分区（已加 `allocVa(len, lo, hi)` 参数，待接线）；
+  2) BO 释放时把 VA 标记为"毒化"一段时间再复用（kbase 的 VA quarantine）；
+  3) panvk 侧在 batch 复用时重建 tctx（Mesa 侧）。
+- 软复位保留但**仅限 fault 且无并发**时执行（避免打断别的进程）；优先做 (1)/(2) 从根上消除 fault。
