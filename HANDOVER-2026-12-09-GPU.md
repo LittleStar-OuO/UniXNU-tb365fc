@@ -3538,3 +3538,17 @@ would need, so the wallpaper picker is likely to show black as well"——**正�
   `l2/shader/tiler`（复位后这些寄存器为 0），于是写入 0 掩码、GPU 再没上电。
 - diag804：**先读** l2/shader/tiler，再 `gpuSoftReset`，再 `gpuPowerOn`（用保存值），并打
   `d2slot power l2=.. sh=.. tl=.. ok=..`。
+
+### 8.68 diag804：软复位上电修复生效（ok=1），剩余 fault 是"过期 tctx 越界写 heap 之外"
+
+- `d2slot power l2=1 sh=5 tl=1 ok=1`：复位前保存的电源掩码正确，GPU 重新上电成功（修掉 diag802/803 的
+  `st0=0 st1=0`）。slot reset 8 次，SpringBoard 自测在复位后仍全错（软复位打断并发客户端）。
+- 剩余 fault：`fa=0x188c4b00`，**不属于任何已记录的 BO/heap/import**（脚本核对：NONE）。
+  fault 时 tctx 自洽（polygon list 0x137fc300 在自己的 heap 0x13680000 内，d2dh 的 top=0x137fb680 正确），
+  但 tiler 写到了 heap 外 ~82 MB ⇒ **GPU 用的是过期的 tiler 上下文/堆描述符**（来自更早的提交或另一进程）。
+- 关键判断：这已不是页表映射问题（我们已修好坏页/释放 PTE），而是 **panvk 侧 tctx 复用**：
+  某个 batch/desc 被复用或跨进程复用时，tctx 里的 heap 描述符/state 没有重新生成。
+- 下一步（安全、不动启动路径）：
+  1) Mesa 侧：`panvk_cmd_prepare_tiler_context` 在 **每次 submit 前**强制重写 heap_desc 与 ctx_descs
+     （现在只在 `batch->issued` 时重写），并加日志确认；
+  2) 或先验证：同一进程里连续两个 pass 的 tctx 是否指向同一 heap（日志已可看）。
