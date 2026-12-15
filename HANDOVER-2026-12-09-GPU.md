@@ -3383,3 +3383,9 @@ would need, so the wallpaper picker is likely to show black as well"——**正�
 - 注意本次跑 d2sub fail = 3 次（此前都 2 次），但自测本身仍通过；暂不归因（需下轮复核）。
 - 已排除：clear/draw、OPTIMAL/LINEAR/host-import 采样、混合、1600x2560 大目标、双 attachment。
 - diag793：tex 自测在同一 pass 里连发 **15 个 draw**（CA 合成 pass 就是 draws=15）。
+
+### 8.52 diag793：同一 pass 15 个 draw 也通过（fail 回到 2 次）
+
+- tex 自测一 pass 连发 15 个 draw：`tex: in=2016 out=2016 other=0`，整跑 fail=2（792 的 3 次是偶发）。
+- 已排除：clear/draw、OPTIMAL/LINEAR/host-import 采样、混合、1600x2560、双 attachment、多 draw(15)。
+- diag794：tex/host 自测纹理改成 **600x600（非 2 的幂）**——CA 的 image-client-storage 图层正是 600x600。
