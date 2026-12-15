@@ -407,11 +407,8 @@ bool submitAndWait(volatile uint32_t *g, uint64_t headVa, uint32_t shader,
     bool *faultOut)
 {
     *faultOut = false;
-    // The vendor driver's job slots are 0x80 apart, not 0x40: slot 0 (the
-    // fragment slot, what the old driver used for everything) is at 0x1840 and
-    // slot 1 (vertex/tiler/compute) at 0x18c0. JOB_INT uses bit n for slot n's
-    // completion and bit 16+n for its fault.
-    const uint32_t base = 0x1840u + (uint32_t)slot * 0x80u;
+    const uint32_t base = 0x1800u + (uint32_t)slot * 0x80u;
+    const uint32_t next = base + 0x40;
     const uint32_t doneBit = 1u << (uint32_t)slot;
     const uint32_t faultBit = 1u << (16u + (uint32_t)slot);
     // diag726: when JS_CONFIG_ENABLE_FLUSH_REDUCTION (bit 14) is set, the
@@ -420,18 +417,18 @@ bool submitAndWait(volatile uint32_t *g, uint64_t headVa, uint32_t shader,
     // differs from the previous one; the reduction only takes effect when the
     // id changes. We set bit 14 (the vendor's 0x5B00 capture has it) but never
     // wrote an id, so diag697's bit14-on run could skip the flush. Write an
-    // incrementing id (base+0x30 = JS_FLUSH_ID_NEXT for this slot base).
+    // incrementing id at JS_FLUSH_ID_NEXT.
     static uint32_t flushIdSeq;
     w32(g, 0x1004, 0xffffffff);
     w32(g, 0x2004, 0xffffffff);   // diag808: start with no latched MMU fault
-    w32(g, base + 0x20, 0);
-    w32(g, base + 0x10, shader);
-    w32(g, base + 0x14, 0);
-    w32(g, base + 0x00, (uint32_t)headVa);
-    w32(g, base + 0x04, (uint32_t)(headVa >> 32));
-    w32(g, base + 0x18, jscfg);
-    w32(g, base + 0x30, ++flushIdSeq);
-    w32(g, base + 0x20, 1);
+    w32(g, next + 0x20, 0);
+    w32(g, next + 0x10, shader);
+    w32(g, next + 0x14, 0);
+    w32(g, next + 0x00, (uint32_t)headVa);
+    w32(g, next + 0x04, (uint32_t)(headVa >> 32));
+    w32(g, next + 0x18, jscfg);
+    w32(g, next + 0x30, ++flushIdSeq);
+    w32(g, next + 0x20, 1);
 
     uint32_t raw = 0;
     uint32_t mmuRaw = 0;
@@ -1316,7 +1313,7 @@ struct MaliDevice {
             // command and soft-stop every slot before the device reset, so a
             // hung job cannot race the reset with memory traffic.
             for (int js = 0; js < 2; js++) {
-                const uint32_t b = 0x1840u + (uint32_t)js * 0x80u;
+                const uint32_t b = 0x1800u + (uint32_t)js * 0x80u;
                 w32(gpu, b + 0x60, 0);          // JS_COMMAND_NEXT = NOP
                 w32(gpu, b + 0x20, 2);          // JS_COMMAND = SOFT_STOP
             }
@@ -1328,15 +1325,17 @@ struct MaliDevice {
             }
             const uint32_t l2 = r32(gpu, 0x120), sh = r32(gpu, 0x100),
                            tl = r32(gpu, 0x110);
-            gpuSoftReset(gpu);
+            const uint32_t js = 0x1800u + (uint32_t)slot * 0x80u;
+            const uint32_t headLo = r32(gpu, js), headHi = r32(gpu, js + 4);
+            const bool reset = gpuSoftReset(gpu);
             const bool powered = gpuPowerOn(gpu, l2, sh, tl);
             mmuProgram(gpu, 0, as.tabPhys(0) | 0x7, 0, 0x008d0888u);
             static unsigned d2Recover;
             if (d2Recover < 8) {
                 d2Recover++;
-                kprintf("d2slot recover l2=%x sh=%x tl=%x ok=%d tt=%x jsst=%x\n",
+                kprintf("d2slot recover l2=%x sh=%x tl=%x ok=%d tt=%x jsst=%x slot=%d reset=%d postStopHead=%x%08x\n",
                         l2, sh, tl, powered ? 1 : 0, r32(gpu, asReg(0, 0x00)),
-                        *jsst);
+                        *jsst, slot, reset ? 1 : 0, headHi, headLo);
             }
         }
         static unsigned d2rLogged;
