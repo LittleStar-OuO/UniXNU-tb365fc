@@ -3497,3 +3497,13 @@ would need, so the wallpaper picker is likely to show black as well"——**正�
 - 目的：消除"进程 A 释放的 VA 被进程 B 拿到，而 C 缓存的 tiler ctx 仍指向它"的串扰（diag797-800 的
   `fa` 全部是"未来才分配的 heap VA"）。
 - `allocVa` 增加 lo/hi 参数（默认全域，向后兼容）。
+
+### 8.62 diag801 卡点：设备 USB 失联（13:05 起），并修正切片越界
+
+- diag801（12:31 启动）之后 cycle801 等 fastboot 超时（"no fastboot"），且 Windows 侧
+  **完全没有 Apple/MediaTek 的 USB 枚举**（VID_05AC/0E8D 均无）⇒ 平板不在 adb/fastboot/iPadOS 枚举态
+  （可能断电、休眠或线松）。自动复位流程本身未改（仍 auto-bcb-delay=600）。
+- 复查 diag801 的切片数学发现越界：`kPages=523776`，`(kPages/32)&~511 = 16384`，
+  32×16384 = 524288 > kPages ⇒ 最后一片超出窗口（分配会失败，但不会卡启动）。
+  已改为按 512 页对齐向下取整（实际 15872 页/片，32×15872 = 507904 < kPages）。
+- 待设备重新枚举后：先按常规 run-diag.sh 801 重刷（携带修正），再判断启动是否正常。

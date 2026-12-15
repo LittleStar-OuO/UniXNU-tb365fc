@@ -778,6 +778,8 @@ struct MaliDevice {
     // the new owner's pages, diag797-800).
     static uint32_t vaSlicePages()
     {
+        // kPages is 1023*512 (523776) pages; 32 slices rounded down to a 512-page (2 MiB) multiple leaves the
+        // tail below kPages, so the last slice never runs past the window.
         static const uint32_t pages = (MaliAs::kPages / 32u) & ~511u;
         return pages;
     }
