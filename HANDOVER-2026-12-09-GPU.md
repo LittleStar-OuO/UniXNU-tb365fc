@@ -3375,3 +3375,11 @@ would need, so the wallpaper picker is likely to show black as well"——**正�
 - 已排除：clear/draw、OPTIMAL/LINEAR/host-import 采样、混合、1600x2560 目标。
 - diag792：tex 自测的 render pass 改成**双 color attachment**（c0 = 目标、c1 = 第二个 RT，
   DONT_CARE 加载/存储、shader 不写）——复刻 CA 合成 pass 的 c0 + memoryless c1 布局。
+
+### 8.51 diag792：双 color attachment（c0 + 第二个 RT）也通过
+
+- tex 自测 render pass 改 2 个 color attachment（c1 = 第二 RT，DONT_CARE load/store、shader 不写，
+  模拟 CA 的 memoryless c1）：`tex: in=2016 out=2016 other=0` 仍全对。
+- 注意本次跑 d2sub fail = 3 次（此前都 2 次），但自测本身仍通过；暂不归因（需下轮复核）。
+- 已排除：clear/draw、OPTIMAL/LINEAR/host-import 采样、混合、1600x2560 大目标、双 attachment。
+- diag793：tex 自测在同一 pass 里连发 **15 个 draw**（CA 合成 pass 就是 draws=15）。
