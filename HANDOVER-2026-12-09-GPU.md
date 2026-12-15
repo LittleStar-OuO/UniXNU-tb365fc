@@ -3440,3 +3440,15 @@ would need, so the wallpaper picker is likely to show black as well"——**正�
      或被下一次映射覆盖成物理 0（translation fault）。**diag797 修复：释放时清 PTE + flushTlb**。
 - 这两条合起来解释了此前所有现象：间歇错像素（脏读）、`raw=0` 提交（tiler fault）、
   polygon list 只有零星内容、以及 CA 合成 draw "不落像素"。
+
+### 8.57 ★★ diag797/798：真 fault 后我们没有复位 job slot —— 之后所有提交 raw=0（作业不跑），黑屏的直接机制
+
+- diag797：10 次 fail 里 2 次是真 fault（ch=48/5b），其余 8 次 `raw=0 ch=0`，且这 8 次**全部**带
+  `d2mmu st=c002c3 fa=013b98b00`（TRANSLATION_FAULT_2，指向某 heap 的 +0x180；该 heap 在 fault 之后
+  才创建，说明命中的是更早释放/未映射的 VA）。
+- 关键机制：**kbase 在 job fault 后会复位该 job slot**（HARD_STOP → 等 JS_STATUS 的 ACTIVE 位清零 →
+  清 JOB_INT），我们的驱动从没做。于是 slot 停在 fault 态：之后每次提交 `JOB_INT` 既无 DONE 也无
+  FAULT（raw=0），**作业根本不执行** —— 合成 pass 从此不再运行，面板保持黑（red-clear 时保持红）。
+- 这解释了 diag764 的"红屏但 draw 不覆盖"：真 fault 发生后，后续合成 pass 全部 raw=0 未执行。
+- diag798 修复：submitAndWait 在 fault 时 HARD_STOP 该 slot、等 ACTIVE 清零、JOB_INT_CLEAR、NOP，
+  并打 `d2slot reset slot=.. raw=.. st=..`。

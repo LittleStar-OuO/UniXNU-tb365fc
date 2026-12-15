@@ -417,6 +417,30 @@ bool submitAndWait(volatile uint32_t *g, uint64_t headVa, uint32_t shader,
     }
     *rawOut = raw;
     *jsstOut = r32(g, base + 0x24);
+    if (raw & faultBit) {
+        // diag798: kbase resets the job slot after a fault. Without it the slot stays stopped and every later
+        // submit on it returns with neither DONE nor FAULT (raw=0) - which is exactly what the first real fault
+        // (0x48/0x5b) left behind in every earlier run: the composite pass never ran again and the panel stayed
+        // black. HARD_STOP the slot, wait for the stop, then clear the interrupt latch.
+        w32(g, base + 0x20, 3);        // JS_COMMAND = HARD_STOP
+        for (int i = 0; i < 100; i++) {
+            const uint32_t st = r32(g, base + 0x24);
+            if (!(st & 0x8)) {         // JS_STATUS: bit3 = ACTIVE
+                break;
+            }
+            IOSleep(1);
+        }
+        w32(g, 0x1004, 0xffffffff);    // JOB_INT_CLEAR
+        w32(g, base + 0x20, 0);        // JS_COMMAND = NOP
+        static unsigned d2Reset;
+        if (d2Reset < 8) {
+            d2Reset++;
+            kprintf("d2slot reset slot=%d raw=%x st=%x\n", slot, raw,
+                    r32(g, base + 0x24));
+        }
+        raw = 0;
+        *rawOut = 0;
+    }
     return (raw & faultBit) == 0 && (raw & doneBit) != 0;
 }
 
