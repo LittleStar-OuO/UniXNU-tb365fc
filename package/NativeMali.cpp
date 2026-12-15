@@ -2041,6 +2041,23 @@ IOReturn NativeMaliUserClient::sSubmit(OSObject *target, void *,
                 kprintf("d2mmu st=%x fa=%x%08x asst=%x\n",
                         r32(g, 0x241c), r32(g, 0x2424), r32(g, 0x2420),
                         r32(g, 0x2428));
+                {
+                    // diag805: is the faulting VA inside a BO that exists (mapped) or was freed? "inside N" means
+                    // the GPU walked a page of a live BO that has no PTE; "none" means a stale pointer into VA
+                    // nobody owns now (the diag797-804 shape).
+                    const uint64_t fa =
+                        ((uint64_t)r32(g, 0x2424) << 32) | (uint64_t)r32(g, 0x2420);
+                    int inside = -1;
+                    for (int b = 0; b < MaliDevice::kMaxBo; b++) {
+                        const MaliBo &mb = client->core->dev.bo[b];
+                        if (mb.used && fa >= mb.va && fa < mb.va + mb.mem.len) {
+                            inside = b;
+                            break;
+                        }
+                    }
+                    kprintf("d2fa %llx %s%d\n", (unsigned long long)fa,
+                            inside >= 0 ? "inside " : "none", inside);
+                }
                 kprintf("d2gf st=%x fa=%x%08x int=%x gst=%x\n",
                         r32(g, 0x3c), r32(g, 0x44), r32(g, 0x40),
                         r32(g, 0x20), r32(g, 0x34));

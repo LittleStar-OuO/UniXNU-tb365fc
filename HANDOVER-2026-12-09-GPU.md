@@ -3552,3 +3552,10 @@ would need, so the wallpaper picker is likely to show black as well"——**正�
   1) Mesa 侧：`panvk_cmd_prepare_tiler_context` 在 **每次 submit 前**强制重写 heap_desc 与 ctx_descs
      （现在只在 `batch->issued` 时重写），并加日志确认；
   2) 或先验证：同一进程里连续两个 pass 的 tctx 是否指向同一 heap（日志已可看）。
+
+### 8.69 diag805：给 MMU fault 加"故障地址属于谁"的判定（纯日志，无行为改动）
+
+- 在 `d2mmu` 打印后新增 `d2fa <addr> inside <bo>/none`：遍历 BO 表判断故障 VA 是否落在**现存（已映射）**的
+  BO 内。`inside N` = GPU 走到一个活着但没有 PTE 的页（映射缺失）；`none` = 指向已无人拥有的 VA
+  （过期指针，diag797-804 的形态）。
+- 纯诊断：不改任何分配/提交行为，默认内核与 diag804 一致。
