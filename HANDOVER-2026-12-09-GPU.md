@@ -3633,3 +3633,20 @@ would need, so the wallpaper picker is likely to show black as well"——**正�
   `pass-target-plain` 显示 CA 确实有大量非 IOSurface 颜色附件（776x24 / 631x339 / 1600x2560 等），
   其中 **1600x2560 出现 29 次**（带 store=1 的 14 次）—— 需与 surface pass 的 14 次区分（可能是 shadow 目标）。
 - 失败 6 次（fault 后已正确恢复，`tt` 每轮重编程）。
+
+### 8.74 ★★★ diag810：SSBO 读**正常**（compu 绿）；主机映射写对 GPU 不可见（compb 零）
+
+- 三进程一致：
+  - `comp:  green=4096` —— 纹理 → storage image ✓
+  - `compb: green=0 zero=4096` —— **主机映射填**的 SSBO → 读回零
+  - `compu: green=4096` —— **vkCmdUpdateBuffer 填**的 SSBO → 读回绿 ✓
+- ⇒ **SSBO 读路径本身正常**（vkCmdUpdateBuffer 是 GPU 侧 compute fill，读得回绿）。compb 的零是
+  **主机映射写对 GPU 不可见**（slab 子分配的 CPU 视图与 GPU PTE 虽是同一物理页，但非一致缓存，
+  主机写需要显式 flush；我的测试没 flush）。
+- **这推翻了"convert SSBO 读坏"的假设**：convert 用 `cmd_update_buffer`（shape）+ `cmd_copy_buffer`
+  （surface bytes → staging），都是 GPU 侧写，读应正常。
+- **新的重要发现**：主机映射写 slab BO 对 GPU 不可见 ⇒ CA 的 "nocopy" 图层纹理（host buffer +
+  shadow 拷入）若由 **CPU** 写、再由 GPU 采样，就会读到旧/零数据。这是 600x600 图层 `nz=0` 的一个
+  可能解释（若 CA 用 CPU 写图层 backing）。下一步 diag811：加 `cmdcopy` 变体（vkCmdCopyBuffer 填，
+  = convert 的 surface→staging 路径）+ 在 shim 的 map 后加 flush 测试。
+- 其它：fails 8（均正确恢复），`dswap sub=17 xfer=17`（送显正常，内容黑）。
