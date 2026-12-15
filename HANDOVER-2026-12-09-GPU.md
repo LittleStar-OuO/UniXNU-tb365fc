@@ -3352,3 +3352,11 @@ would need, so the wallpaper picker is likely to show black as well"——**正�
   自测不产生额外 fault）。
 - diag789：两个自测管线改为**开混合**（SRC_ALPHA/ONE_MINUS_SRC_ALPHA）——CA 里 fault 的 draw 全是
   bl=1（Bsov）的混合 draw，不 fault 的（纯色填充）是 bl=0；这是剩余最大差异面之一。
+
+### 8.48 diag789：开混合的自测也全对
+
+- 两个自测管线改为 blendEnable=TRUE（SRC_ALPHA / ONE_MINUS_SRC_ALPHA）：in=2016 out=2016 other=0，
+  tex/host 也全对；fail 仍 2 次（无附加 fault）。
+- 累计排除：clear/draw、OPTIMAL/LINEAR/host-import 采样、混合。
+- diag790：draw 自测的目标改成 **1600x2560**（合成 pass 的真实尺寸，约 16000 个 16px tile），
+  回读按 64x64 网格采样核对（预期 64 列/行的三角划分）。
