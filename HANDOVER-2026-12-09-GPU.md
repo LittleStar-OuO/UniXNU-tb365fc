@@ -3529,3 +3529,12 @@ would need, so the wallpaper picker is likely to show black as well"——**正�
 - diag803：boot-arg `mali-vaq=1` 打开 VA quarantine（`mali-va-quarantine` 因 cmdline 1002>1000 改成 `mali-vaq`）。
   默认（不带该 arg）仍与 diag802 完全一致，无启动风险。
 - A/B 关注：那次 `fa=0x13b98b00` 是否消失、fail 次数是否下降。
+
+### 8.67 diag803 quarantine 无效 + diag804 修复"软复位后 GPU 不上电"
+
+- diag803（`mali-vaq=1`）：fault 仍在（`fa=0x1d874180`，仍是"另一个 heap"的 +0x180），fail 12 次，
+  SpringBoard 自测反而全错 ⇒ **quarantine 不是解法**（VA 复用不是唯一路径，或指针来自更早的记录）。
+- 新 bug（diag802/803 共有）：软复位后 `st0=0 st1=0 raw=0` —— 因为 `gpuPowerOn` 用的是**复位后**读到的
+  `l2/shader/tiler`（复位后这些寄存器为 0），于是写入 0 掩码、GPU 再没上电。
+- diag804：**先读** l2/shader/tiler，再 `gpuSoftReset`，再 `gpuPowerOn`（用保存值），并打
+  `d2slot power l2=.. sh=.. tl=.. ok=..`。

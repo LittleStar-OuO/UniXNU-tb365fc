@@ -445,10 +445,19 @@ bool submitAndWait(volatile uint32_t *g, uint64_t headVa, uint32_t shader,
             (void)softResetOnFault;
         }
         if (!softResetOff) {
-            gpuSoftReset(g);
+            // diag804: read the power domains BEFORE the reset - after GPU_CMD_SOFT_RESET these registers come
+            // back as 0, and gpuPowerOn(0,0,0) then writes zero masks and the GPU never powers on again
+            // (diag802/803: every later submit st0=0 st1=0 raw=0, SpringBoard's self-test all-wrong).
             const uint32_t l2 = r32(g, 0x120), shader = r32(g, 0x100),
                            tiler = r32(g, 0x110);
-            gpuPowerOn(g, l2, shader, tiler);
+            gpuSoftReset(g);
+            const bool powered = gpuPowerOn(g, l2, shader, tiler);
+            static unsigned d2PwLogged;
+            if (d2PwLogged < 4) {
+                d2PwLogged++;
+                kprintf("d2slot power l2=%x sh=%x tl=%x ok=%d\n", l2, shader,
+                        tiler, powered ? 1 : 0);
+            }
         }
         static unsigned d2Reset;
         if (d2Reset < 8) {
