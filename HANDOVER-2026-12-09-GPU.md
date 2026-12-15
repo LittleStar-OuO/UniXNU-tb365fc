@@ -3502,3 +3502,12 @@ would need, so the wallpaper picker is likely to show black as well"——**正�
 - 重新打包为 **diag802**（`diag802-vendor_boot.img`，14:2x）。
 - **待办**：设备重新上电/插线后，先刷 diag802 确认能正常启动与自动复位，再继续查
   "跨进程 tiler ctx 指向别的 heap"（换更安全的手段：VA quarantine 或 Mesa 侧 batch 复用重建 tctx）。
+
+### 8.64 diag803：VA quarantine（默认关闭，boot-arg 开启）
+
+- `MaliAs` 增加 64 项释放 VA 的隔离环：`freeVa` 记录被释放的范围，`allocVa` 跳过仍在其内的地址。
+  目的：不让"别的进程还缓存着指针"的 VA 立刻被新 BO 复用（diag797-800 的根因）。
+- **默认关闭**：`mali-va-quarantine=1` 才生效 —— 默认内核与已验证能启动的 diag802(diag800 行为) 完全一致，
+  避免重演 diag801 那种"改动导致 USB 失联"的风险。
+- 设备仍 USB 失联（15:27 仍 0 枚举），需人工上电/插线；恢复后先刷 diag802 确认启动，
+  再用 `mali-va-quarantine=1` 做 A/B。

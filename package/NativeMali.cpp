@@ -582,6 +582,39 @@ struct MaliAs {
         return true;
     }
 
+    // diag803: a freed VA is held back from reuse for a while. Another process can still hold a cached pointer
+    // into it (a tiler context in a batch that was recorded earlier); handing the VA to a new BO immediately made
+    // the GPU walk the new owner's pages (diag797-800: faults at a heap VA created after the fault).
+    static const int kQuarantine = 64;
+    uint64_t quarVa[kQuarantine] = {0};
+    uint32_t quarPages[kQuarantine] = {0};
+    uint32_t quarNext = 0;
+
+    bool quarantined(uint32_t p, uint32_t pages)
+    {
+        // diag803: off by default - the boot-arg mali-va-quarantine=1 turns it on, so the default kernel behaves
+        // exactly like the verified diag800 one until the A/B run says the quarantine helps.
+        static int on = -1;
+        if (on < 0) {
+            int v = 0;
+            PE_parse_boot_argn("mali-va-quarantine", &v, sizeof v);
+            on = v == 1;
+        }
+        if (!on) {
+            return false;
+        }
+        for (int i = 0; i < kQuarantine; i++) {
+            if (!quarPages[i]) {
+                continue;
+            }
+            const uint32_t q = (uint32_t)((quarVa[i] - baseVa) >> 12);
+            if (p < q + quarPages[i] && q < p + pages) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     uint64_t allocVa(size_t len, uint32_t lo = 0, uint32_t hi = 0)
     {
         uint32_t pages = (uint32_t)((len + 0xfff) >> 12);
@@ -590,12 +623,13 @@ struct MaliAs {
         }
         const uint32_t end = hi ? (hi < kPages ? hi : kPages) : kPages;
         for (uint32_t p = lo; p + pages <= end;) {
-            if (bitTest(p)) {
+            if (bitTest(p) || quarantined(p, pages)) {
                 p++;
                 continue;
             }
             uint32_t run = 0;
-            while (p + run < end && !bitTest(p + run)) {
+            while (p + run < end && !bitTest(p + run) &&
+                   !quarantined(p + run, 1)) {
                 run++;
             }
             if (run >= pages) {
@@ -642,6 +676,12 @@ struct MaliAs {
             if (bitClear(p + i) && usedPages) {
                 usedPages--;
             }
+        }
+        // diag803: hold the range back from reuse (see allocVa) and only unmapped, never handed straight out.
+        if (pages && pages <= (uint32_t)(kPages)) {
+            quarVa[quarNext] = va;
+            quarPages[quarNext] = pages;
+            quarNext = (quarNext + 1) % (uint32_t)kQuarantine;
         }
     }
 
