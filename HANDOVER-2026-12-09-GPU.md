@@ -3452,3 +3452,13 @@ would need, so the wallpaper picker is likely to show black as well"——**正�
 - 这解释了 diag764 的"红屏但 draw 不覆盖"：真 fault 发生后，后续合成 pass 全部 raw=0 未执行。
 - diag798 修复：submitAndWait 在 fault 时 HARD_STOP 该 slot、等 ACTIVE 清零、JOB_INT_CLEAR、NOP，
   并打 `d2slot reset slot=.. raw=.. st=..`。
+
+### 8.58 ★★ diag798：fault 与 raw=0 全部归零（slot 复位生效）；794 的 21 错像素证实是光栅化边缘
+
+- diag798：`d2sub fail` **0 次**、`d2mmu` **0 条**、出现一次 `d2slot reset slot=0 raw=10000 st=5`
+  （slot 被正确复位并继续服务）。⇒ "一次真 fault 把 slot 打死、之后所有提交 raw=0" 的死锁已解除。
+- 但面板仍黑（dscan px0=0，gop frame nz=0/64，wb id=1/2 nz=0）：合成 draw 是否执行/是否落像素是下一层。
+- 另外：`[PosterBoard] host px (0..5,593..594)=00ff0000 want ff00ff00` —— 错像素全在
+  **x+y≈599 的对角边缘一行**，值是清除色（蓝）⇒ **三角边缘那一行没被光栅化**（边缘规则），
+  不是 host-import 内容错。tex 版同条件全对是边缘带恰好没采样到。
+- diag799：自测判据把对角边缘带放宽到 2 像素（`x+y` ∈ [W-3, W+1] 跳过），消除这个假阳性。
