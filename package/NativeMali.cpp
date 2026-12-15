@@ -1285,6 +1285,49 @@ struct MaliDevice {
         if (flushInvalidate) cfgBase |= 0x2000u;   // END_FLUSH_CLEAN -> CLEAN_INVALIDATE (add bit13)
         constexpr uint32_t startCleanInvalidate = 3u << 8;
         const uint32_t jscfg = cfgBase | startCleanInvalidate | chainFlags[slot];
+        uint64_t tilerVa = 0, tiler[4] = {}, heap[4] = {}, preDraw = 0;
+        unsigned polyWords = 0, nonzero = 0, firstByte = 0, lastByte = 0;
+        uint32_t polyHash = 2166136261u;
+        static unsigned screenProbes;
+        if (slot == 0 && type == 9 && screenProbes < 40 && cpuForVaRemain(headVa) >= 48) {
+            uint64_t tagged;
+            memcpy(&tagged, cpuForVa(headVa) + 40, sizeof tagged);
+            const uint64_t fb = tagged & ~0x3full;
+            if ((tagged & 0x3d) == 5 && cpuForVaRemain(fb) >= 64) {
+                const uint8_t *desc = cpuForVa(fb);
+                uint32_t dims;
+                memcpy(&dims, desc + 32, sizeof dims);
+                if (dims == ((2559u << 16) | 1599u)) {
+                    ++screenProbes;
+                    memcpy(&preDraw, desc + 24, sizeof preDraw);
+                    memcpy(&tilerVa, desc + 56, sizeof tilerVa);
+                    if (tilerVa && cpuForVaRemain(tilerVa) >= sizeof tiler)
+                        memcpy(tiler, cpuForVa(tilerVa), sizeof tiler);
+                    if (tiler[3] && cpuForVaRemain(tiler[3]) >= sizeof heap)
+                        memcpy(heap, cpuForVa(tiler[3]), sizeof heap);
+                    // The tiler writes metadata above the 48-bit polygon VA; keep the raw descriptor for logging.
+                    const uint64_t polyVa = tiler[0] & 0x0000ffffffffffffull;
+                    if (heap[1] && polyVa >= heap[1] && polyVa - heap[1] < 0x200000 && (heap[0] >> 32) >= 0x200000) {
+                        size_t bytes = cpuForVaRemain(polyVa);
+                        const size_t chunkLeft = 0x200000 - (polyVa - heap[1]);
+                        if (bytes > chunkLeft) bytes = chunkLeft;
+                        if (bytes > 0x40000) bytes = 0x40000;
+                        const uint8_t *poly = cpuForVa(polyVa);
+                        polyWords = (unsigned)(bytes / 4);
+                        for (unsigned i = 0; i < polyWords; ++i) {
+                            uint32_t word;
+                            memcpy(&word, poly + i * 4, sizeof word);
+                            if (word) {
+                                if (!nonzero) firstByte = i * 4;
+                                lastByte = i * 4;
+                                ++nonzero;
+                            }
+                            polyHash = (polyHash ^ word) * 16777619u;
+                        }
+                    }
+                }
+            }
+        }
         bool faulted = false;
         const bool done = submitAndWait(gpu, headVa, shader, jscfg, raw, jsst,
                                         slot, &faulted);
@@ -1349,6 +1392,11 @@ struct MaliDevice {
                 memcpy(&dims, desc + 32, sizeof dims);
                 if (dims == ((2559u << 16) | 1599u)) {
                     ++samples;
+                    kprintf("d2bin head=%llx done=%d pre=%llx ctx=%llx poly=%llx mask=%x heap=%llx base=%llx bottom=%llx top=%llx nz=%u/%u range=%x:%x hash=%x\n",
+                            (unsigned long long)headVa, done ? 1 : 0, (unsigned long long)preDraw,
+                            (unsigned long long)tilerVa, (unsigned long long)tiler[0], (unsigned)(tiler[1] & 0x1fff),
+                            (unsigned long long)tiler[3], (unsigned long long)heap[1], (unsigned long long)heap[2],
+                            (unsigned long long)heap[3], nonzero, polyWords, firstByte, lastByte, polyHash);
                     uint32_t rt[32];
                     memcpy(rt, desc + rtOffset, sizeof rt);
                     const uint64_t dst = ((uint64_t)rt[9] << 32) | rt[8];
