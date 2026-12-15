@@ -773,40 +773,8 @@ struct MaliDevice {
         return true;
     }
 
-    // diag801: 32 slices of ~64 MiB inside the 2 GiB window; a client keeps its slice for the process lifetime,
-    // so a VA freed by one process is never handed to another (a cached tiler context elsewhere then pointed at
-    // the new owner's pages, diag797-800).
-    static uint32_t vaSlicePages()
-    {
-        // kPages is 1023*512 (523776) pages; 32 slices rounded down to a 512-page (2 MiB) multiple leaves the
-        // tail below kPages, so the last slice never runs past the window.
-        static const uint32_t pages = (MaliAs::kPages / 32u) & ~511u;
-        return pages;
-    }
-
-    static uint32_t vaSliceFor(void *owner)
-    {
-        static void *owners[32];
-        static uint32_t nextSlice;
-        if (!owner) {
-            return 0;
-        }
-        for (uint32_t s = 0; s < 32; s++) {
-            if (owners[s] == owner) {
-                return s;
-            }
-        }
-        if (nextSlice < 32) {
-            owners[nextSlice] = owner;
-            return nextSlice++;
-        }
-        return 0;
-    }
-
     int boAlloc(size_t bytes, void *owner = nullptr)
     {
-        const uint32_t slice = vaSliceFor(owner);
-        const uint32_t slicePages = vaSlicePages();
         for (int i = 0; i < kMaxBo; i++) {
             if (bo[i].used) {
                 continue;
@@ -855,17 +823,12 @@ struct MaliDevice {
             // diag722 was removed: 2048 ml_io_map calls per 8 MiB BO hung XNU
             // before the auto-bcb reset could run. Do not re-add per-page
             // ml_io_map in the BO alloc path.
-            // diag801: every user client (backboardd, SpringBoard, each poster extension) allocates from its own
-            // slice of the VA window. With one shared bump allocator a freed client's VA was handed to the next
-            // process while another process still carried the old pointer in a cached tiler context, and the GPU
-            // then walked the wrong owner's pages (diag797-800: faults at a heap VA created after the fault).
-            const uint64_t va = as.allocVa(bytes, slice * slicePages,
-                                           (slice + 1) * slicePages);
+            const uint64_t va = as.allocVa(bytes);
             if (!va) {
                 bo[i].mem.desc->release();
                 bo[i].mem = GpuMem{};
-                kprintf("d2bo va fail bytes=%u used=%u slice=%u\n", (unsigned)bytes,
-                    as.usedPages, slice);
+                kprintf("d2bo va fail bytes=%u used=%u\n", (unsigned)bytes,
+                    as.usedPages);
                 return -1;
             }
             {
@@ -968,9 +931,7 @@ struct MaliDevice {
                 bo[i].mem = GpuMem{};
                 return -1;
             }
-            const uint64_t va = as.allocVa(bytes,
-                                           vaSliceFor(owner) * vaSlicePages(),
-                                           (vaSliceFor(owner) + 1) * vaSlicePages());
+            const uint64_t va = as.allocVa(bytes);
             if (!va) {
                 bo[i].mem = GpuMem{};
                 kprintf("d2ih va fail bytes=%u\n", (unsigned)bytes);
