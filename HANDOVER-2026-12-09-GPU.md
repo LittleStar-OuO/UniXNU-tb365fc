@@ -3520,3 +3520,12 @@ would need, so the wallpaper picker is likely to show black as well"——**正�
 - 因此 13:05–17:52 的"卡一下午"不是复位流程坏，而是 **diag801 内核在 USB/IOKit 起来之前就卡死**，
   自动复位依赖的内核 tick 根本没跑起来。
 - 结论：保持"每次改动都先确保默认配置与已验证内核一致"的原则（diag803 的 quarantine 因此默认关闭）。
+
+### 8.66 diag802 复核（回退后设备正常）+ diag803 quarantine A/B
+
+- diag802（= diag800 行为）：正常启动、正常自动复位、日志取回。12 次 fail 中**只有 1 次真 MMU fault**
+  （`fa=0x13b98b00`，仍是"另一个 heap 的 +0x180"），其余 11 次是软复位后的 `st0=0 st1=0 ch=0` 残留形态。
+  自测 draw/tex 全对。
+- diag803：boot-arg `mali-vaq=1` 打开 VA quarantine（`mali-va-quarantine` 因 cmdline 1002>1000 改成 `mali-vaq`）。
+  默认（不带该 arg）仍与 diag802 完全一致，无启动风险。
+- A/B 关注：那次 `fa=0x13b98b00` 是否消失、fail 次数是否下降。

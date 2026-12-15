@@ -597,7 +597,7 @@ struct MaliAs {
         static int on = -1;
         if (on < 0) {
             int v = 0;
-            PE_parse_boot_argn("mali-va-quarantine", &v, sizeof v);
+            PE_parse_boot_argn("mali-vaq", &v, sizeof v);
             on = v == 1;
         }
         if (!on) {
