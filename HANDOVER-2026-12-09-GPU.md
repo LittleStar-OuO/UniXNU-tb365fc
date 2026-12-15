@@ -3398,3 +3398,16 @@ would need, so the wallpaper picker is likely to show black as well"——**正�
 - 假设：host-import 图像的**行 pitch/对齐**（600*4=2400 字节，非 2 的幂、非 64 对齐）在 descriptor
   或 bind offset 上处理不对；也可能与 NPOT 尺寸的 tiled/linear 描述有关。
 - diag795：把前 8 个错像素的位置和值打出来（边缘 vs 分散），定位是行对齐错位（整行/条带）还是零星。
+
+### 8.54 ★ diag795：出现 `raw=0 ch=0` 的 d2sub fail（9 次，无 fault 位）——提交未被等到完成；600x600 host 这次全对
+
+- diag795：`in=3277/3112`、`tex: 179700/179700`、`host: 179700/179700` 全对 ⇒ 794 的 21 个错像素是**间歇性**的
+  （同一二进制、同一参数），不是确定性的布局错误。
+- 但整跑 d2sub fail 从 2 涨到 **9**：新增的 7 次是 `raw=0 jsst=5 st0=5 st1=5 ch=0`（**JOB_INT 无 done/fault 位、
+  chain 状态 0**），并且都紧跟在自测提交之后（backboardd pid=56 与 SpringBoard pid=28 都有）。
+  `d2cj 0 va=2614a80 ty=9 st=0` —— 作业头状态 0（未开始）。
+- 含义：这些提交**没有被执行/没等到完成**（我们的 submitAndWait 在 2s 内既没看到 doneBit 也没 faultBit 就返回
+  false）。很可能是自测与 CA 的提交在共享 job slot 上互相覆盖：我们在 `submitAndWait` 里对 slot0/slot1 的
+  JOB_INT 与 JS_CONFIG 的读写是全局共享的，而 backboardd 的 CA 提交与自测提交会**交错**。
+- 这条线索比"错 21 像素"更重要：**我们的驱动把两个客户端的提交混在同一个 slot 上、并清掉对方的 JOB_INT**。
+  CA 自己的 fault（ch=48/5b）可能也源于此：自测/其它进程的提交把 slot 状态改掉。
