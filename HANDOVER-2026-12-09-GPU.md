@@ -3599,3 +3599,23 @@ would need, so the wallpaper picker is likely to show black as well"——**正�
   - `samp tex 600x600 fmt=80 nz=0/9728`：CA 图层纹理全零（合成采到黑）；
   - `wb id=9 nz=66065 rgb=0 mid=ff000000`：YCbCr convert 输出 **alpha=ff 但 RGB=0**（源 id=8 有内容）。
 - 下一步：查内容源（convert 的 RGB=0 / CA 图层全零），见 8.20-8.28 的历史结论。
+
+### 8.72 diag808：compute→storage image 自测**通过**；MMU 中断轮询抓到真 fault
+
+- 新增（插件）：`vkComputeSelfTest` —— 主机填绿的 LINEAR 纹理 → compute `texelFetch` → `imageStore`
+  到 OPTIMAL 的 rgba8 storage image → 传回读。**三个进程全部 `comp: green=4096 zero=0 other=0
+  first=ff00ff00 failed=0`** ⇒ **v9 上 compute 采样纹理 + 写 storage image 全链工作**。
+  （历史 §8.20 的"compute 写 storage image 全局失败"因此被**证伪**，至少对单纹理采样+存储写成立。）
+- 新增（内核）：`submitAndWait` 同时轮询 MMU_INT（0x2000），只把**非零 AS_FAULTSTATUS** 当真 fault
+  （对齐 Mali.cpp:1857 的厂商判定）。diag808 抓到：
+  `d2mmuirq raw=1 st=4c002c3 fa=0x13b98b00`、`st=c002c3 fa=0x1777c180`、`st=c002c3 fa=0x2ca02180`
+  —— 这些此前表现为"挂起（raw=0）"，现在被正确识别为页 fault 并走 quiesce+reset+MMU 恢复
+  （`d2slot recover ... ok=1 tt=1918b007`）。`d2sub fail` 仍 5 次。
+- fault 地址规律（diag808）：**全是某个 8 MiB tiler heap 的基址 + 小偏移**
+  （0x13b98000+0xb00、0x1777c180→heap 0x1777c000、0x2ca02180→heap 0x2ca02000）；
+  且 `md heap real 8388608 va=13b98000` 出现在 fault 之后 ⇒ **GPU 在旧 heap 被释放/复用后仍在读它**
+  （陈旧 tctx 指针），与 §8.68 结论一致。
+- 诊断缺口（diag809 修）：fault 路径先清 MMU_INT 再打 `d2fa/d2fr`，寄存器已读 0 ⇒ 记录
+  `gLastMmuFaultVa/St` 再清，sSubmit 用记录值做 d2fa/d2fr/d2fn（`d2mmulast` 行）。
+- 插件同时新增 `pass-target-plain`（非 IOSurface 颜色附件也记录）与 `vkCompBufSelfTest`
+  （storage buffer 读 → imageStore，正是 YCbCr convert 的形状）留待 diag809 观察。

@@ -397,6 +397,11 @@ static bool softResetDisabled()
     return off == 1;
 }
 
+// diag809: the MMU fault address and status caught by the last faulted
+// submit, so sSubmit can report who owns it (clearing MMU_INT hides it).
+uint64_t gLastMmuFaultVa;
+uint32_t gLastMmuFaultSt;
+
 bool submitAndWait(volatile uint32_t *g, uint64_t headVa, uint32_t shader,
     uint32_t jscfg, uint32_t *rawOut, uint32_t *jsstOut, int slot,
     bool *faultOut)
@@ -463,8 +468,11 @@ bool submitAndWait(volatile uint32_t *g, uint64_t headVa, uint32_t shader,
     *jsstOut = r32(g, base + 0x24);
     if ((mmuRaw & 1u) && (r32(g, 0x241c) & 0xff)) {
         // The MMU fault is terminal for the job on this AS (panfrost disables
-        // the AS on a non-growable fault, panfrost_mmu.c:931-939). Clear the
-        // MMU interrupt and let MaliDevice::submit run the device recovery.
+        // the AS on a non-growable fault, panfrost_mmu.c:931-939). Record the
+        // fault before clearing MMU_INT (the registers read 0 after), then let
+        // MaliDevice::submit run the device recovery.
+        gLastMmuFaultSt = r32(g, 0x241c);
+        gLastMmuFaultVa = ((uint64_t)r32(g, 0x2424) << 32) | (uint64_t)r32(g, 0x2420);
         w32(g, 0x2004, 0xffffffff);    // MMU_INT_CLEAR
         *faultOut = true;
         return false;
@@ -2143,12 +2151,17 @@ IOReturn NativeMaliUserClient::sSubmit(OSObject *target, void *,
                 kprintf("d2mmu st=%x fa=%x%08x asst=%x\n",
                         r32(g, 0x241c), r32(g, 0x2424), r32(g, 0x2420),
                         r32(g, 0x2428));
+                // diag809: the MMU fault this submit caught (the registers above
+                // read 0 because submitAndWait cleared MMU_INT after recording).
+                kprintf("d2mmulast st=%x fa=%llx\n", gLastMmuFaultSt,
+                        (unsigned long long)gLastMmuFaultVa);
                 {
                     // diag805: is the faulting VA inside a BO that exists (mapped) or was freed? "inside N" means
                     // the GPU walked a page of a live BO that has no PTE; "none" means a stale pointer into VA
-                    // nobody owns now (the diag797-804 shape).
-                    const uint64_t fa =
-                        ((uint64_t)r32(g, 0x2424) << 32) | (uint64_t)r32(g, 0x2420);
+                    // nobody owns now (the diag797-804 shape). diag809: use the address submitAndWait recorded
+                    // (the live register reads 0 after MMU_INT_CLEAR).
+                    const uint64_t fa = gLastMmuFaultVa ? gLastMmuFaultVa
+                        : (((uint64_t)r32(g, 0x2424) << 32) | (uint64_t)r32(g, 0x2420));
                     int inside = -1;
                     for (int b = 0; b < MaliDevice::kMaxBo; b++) {
                         const MaliBo &mb = client->core->dev.bo[b];
