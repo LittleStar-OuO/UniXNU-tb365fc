@@ -3360,3 +3360,11 @@ would need, so the wallpaper picker is likely to show black as well"——**正�
 - 累计排除：clear/draw、OPTIMAL/LINEAR/host-import 采样、混合。
 - diag790：draw 自测的目标改成 **1600x2560**（合成 pass 的真实尺寸，约 16000 个 16px tile），
   回读按 64x64 网格采样核对（预期 64 列/行的三角划分）。
+
+### 8.49 diag790/791：大目标 1600x2560 的判定式写错了（gx+gy 只对正方形网格成立）
+
+- diag790 报 `in=2016 out=3238 other=1274 failed=1`：但 1600x2560 时 ncols=64、nrows=102，
+  `gx+gy < ncols-1` 不是 tri.vert 画的半平面（NDC (-1,-1)(1,-1)(-1,1) ⇒ **x/W + y/H < 1**）。
+  判定式错误，不是渲染错误（tex/host 仍全对）。
+- diag791：改成 `lhs = gx*nrows + gy*ncols` 与 `rhs = ncols*nrows` 比较，边缘留一格带宽；
+  用 64 列采样网格（step=W/64=25）核对。
