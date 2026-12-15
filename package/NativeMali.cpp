@@ -199,6 +199,11 @@ bool gpuSoftReset(volatile uint32_t *g)
     w32(g, 0x28, 0xffffffff);
     w32(g, 0x1004, 0xffffffff);
     w32(g, 0x1008, 0xffffffff);
+    // diag807: panfrost_device_reset also re-arms the MMU interrupts
+    // (panfrost_mmu.c:339-343: MMU_INT_CLEAR = ~0, MMU_INT_MASK = ~0). A
+    // latched MMU fault status otherwise survives the reset.
+    w32(g, 0x2004, 0xffffffff);
+    w32(g, 0x2008, 0xffffffff);
     return ok;
 }
 
@@ -413,6 +418,7 @@ bool submitAndWait(volatile uint32_t *g, uint64_t headVa, uint32_t shader,
     // incrementing id (base+0x30 = JS_FLUSH_ID_NEXT for this slot base).
     static uint32_t flushIdSeq;
     w32(g, 0x1004, 0xffffffff);
+    w32(g, 0x2004, 0xffffffff);   // diag808: start with no latched MMU fault
     w32(g, base + 0x20, 0);
     w32(g, base + 0x10, shader);
     w32(g, base + 0x14, 0);
@@ -423,15 +429,46 @@ bool submitAndWait(volatile uint32_t *g, uint64_t headVa, uint32_t shader,
     w32(g, base + 0x20, 1);
 
     uint32_t raw = 0;
+    uint32_t mmuRaw = 0;
     for (int i = 0; i < 400; i++) {
         raw = r32(g, 0x1000);
+        // diag808: an MMU fault kills the job and raises MMU_INT (0x2000), NOT
+        // a JOB_INT fault bit. diag806: the faulting submits then waited the
+        // full 2 s and returned raw=0 (no interrupt), which looked like a hang.
+        // panfrost services MMU faults from the MMU interrupt (panfrost_mmu.c:
+        // 878-947), so poll it too and treat it as the fault it is.
+        mmuRaw = r32(g, 0x2000);
         if (raw & (doneBit | faultBit)) {
             break;
+        }
+        // The vendor driver treats the raw bits as command-completed noise and
+        // only a non-zero AS_FAULTSTATUS as a real fault (Mali.cpp:1857-1858).
+        if (mmuRaw & 1u) {
+            if (r32(g, 0x241c) & 0xff) {
+                static unsigned d2MmuIrq;
+                if (d2MmuIrq < 8) {
+                    d2MmuIrq++;
+                    kprintf("d2mmuirq raw=%x st=%x fa=%x%08x\n", mmuRaw,
+                            r32(g, 0x241c), r32(g, 0x2424), r32(g, 0x2420));
+                }
+                break;
+            }
+            // A latched-but-clean bit: drop it and keep waiting.
+            w32(g, 0x2004, 0xffffffff);
+            mmuRaw = 0;
         }
         IOSleep(5);
     }
     *rawOut = raw;
     *jsstOut = r32(g, base + 0x24);
+    if ((mmuRaw & 1u) && (r32(g, 0x241c) & 0xff)) {
+        // The MMU fault is terminal for the job on this AS (panfrost disables
+        // the AS on a non-growable fault, panfrost_mmu.c:931-939). Clear the
+        // MMU interrupt and let MaliDevice::submit run the device recovery.
+        w32(g, 0x2004, 0xffffffff);    // MMU_INT_CLEAR
+        *faultOut = true;
+        return false;
+    }
     if (!(raw & (doneBit | faultBit))) {
         // diag807: the GPU can stop executing without raising either job
         // interrupt (diag806: raw=0, JS_STATUS=5, every later submit the same,

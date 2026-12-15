@@ -3582,3 +3582,20 @@ would need, so the wallpaper picker is likely to show black as well"——**正�
   走同一套 quiesce+reset+MMU 恢复（参考 panfrost_job.c:697-709 的 timeout→device_reset）。
 - 诊断增强（diag806 起）：`d2fr <fa> freed|unrec <idx> <base>+<pages>`（对照 freeVa 环形记录）、
   `d2fn <fa> near va=.. len=.. d=..`（最近的存活 BO 及其距离），用于确认 fault VA 是否刚被释放。
+
+### 8.71 diag807：挂起检测生效 —— fail 12→5、真 MMU fault 归零、四进程自测全过
+
+- 改动：`submitAndWait` 在"既无 DONE 也无 FAULT"（`raw=0`）时判为挂起（`d2hang` 打印
+  `jsstate`/`gint`），交由 `MaliDevice::submit` 的 quiesce+reset+MMU 重编程恢复；`gpuSoftReset` 同时
+  重开 MMU 中断（MMU_INT_CLEAR/MASK = ~0，对齐 panfrost_mmu.c:339-343）。
+- **实测**：
+  - `d2hang slot=0 raw=0 jsst=5 jsstate=0 gint=600` —— 检测到"GPU 空闲(jsstate=0)却无作业中断"的挂起。
+  - `d2slot recover ... ok=1 tt=654d007` —— 每次恢复后 AS_TRANSTAB 都写回。
+  - `d2sub fail` 从 **12 降到 5**，且 5 次全是挂起形态，`d2mmu st=0 fa=0`（**真 MMU fault = 0**）。
+  - 所有 vtc/tiler 作业 `ch=1`（正常完成），`status: L lin 3/0/0 sh 23 cp 63`。
+  - **自测：backboardd / SpringBoard / PhotosPosterProvider 三个进程的 draw/tex/host 全过**
+    （host in=178503 out=178503 other=0；diag806 时 SpringBoard 因复位打断而全错，现已不出现）。
+- 结论：**fault/挂起路径已闭环**。剩下的黑屏是**内容源**问题（与 fault 无关）：
+  - `samp tex 600x600 fmt=80 nz=0/9728`：CA 图层纹理全零（合成采到黑）；
+  - `wb id=9 nz=66065 rgb=0 mid=ff000000`：YCbCr convert 输出 **alpha=ff 但 RGB=0**（源 id=8 有内容）。
+- 下一步：查内容源（convert 的 RGB=0 / CA 图层全零），见 8.20-8.28 的历史结论。
