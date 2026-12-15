@@ -1257,34 +1257,9 @@ struct MaliDevice {
             }
             type = slot == 0 ? 9 : 4;
         }
-        // The vendor driver programs each job's slot CONFIG with the chain's
-        // first job type in bits 11:8 over a 0x5000 base (e.g. 0x5300 for a
-        // cache-flush-first fragment chain, 0x5B00 for a vertex chain that
-        // starts with a malloc-vertex job). A chain run under the wrong type
-        // is executed as that kind of job: compute under the old 0x3700 (type
-        // 7, tiler) was reported as TILE_RANGE_FAULT.
-        // diag693 tried JS_CONFIG_START_MMU (bit 15) on the vtc chain: the
-        // chain then completed with an exception word of 0 (diag682-692: 1)
-        // and still binned nothing, so the proven value stays.
-        // diag726: restore the vendor's exact MALLOC_VERTEX config, 0x5000 =
-        // END_FLUSH_CLEAN(bit12) | ENABLE_FLUSH_REDUCTION(bit14), matching the
-        // on-device capture (0x5B00 for type 0xB), and now write JS_FLUSH_ID_NEXT
-        // (see submitAndWait). diag697 had bit14 on but no flush id; diag699
-        // cleared bit14 instead. This is the first run with the vendor's bit14
-        // plus the flush id the reference requires.
-        // diag746 A/B: boot-arg mali-no-flush-reduction=1 clears ENABLE_FLUSH_REDUCTION
-        // (bit14) so every job flushes the caches fully. The YCbCr convert (compute)
-        // writes a storage image the composite (fragment) samples; if flush reduction
-        // wrongly skips the flush between them on this port, the fragment reads stale
-        // zeros (the black wallpaper). 0x1000 keeps END_FLUSH_CLEAN, drops reduction.
-        // diag747: the reference (Mali-G52 NativeMaliJobSlot::configValue, hardware-
-        // verified) sets END_FLUSH_CLEAN_INVALIDATE = (3<<12) = 0x3000, i.e. bit12 (clean,
-        // write back) AND bit13 (invalidate, drop stale lines). Our 0x5000 sets only
-        // END_FLUSH_CLEAN (bit12): it writes the compute's storage-image lines back but
-        // never invalidates the texture cache the fragment samples through, so the
-        // composite reads the old/zero converted image - the black wallpaper. Boot-arg
-        // mali-flush-invalidate=1 upgrades END to CLEAN_INVALIDATE (bits 12-13, no clash
-        // with the type in bits 8-11).
+        // MT6835 kbase_job_hw_submit toggles the chain flag per slot, independently of the job header type.
+        static uint32_t chainFlags[2];
+        chainFlags[slot] ^= 1u << 11;
         static int noFlushReduction = -1, flushInvalidate = -1;
         if (noFlushReduction < 0) {
             int on = 0;
@@ -1296,7 +1271,8 @@ struct MaliDevice {
         }
         uint32_t cfgBase = noFlushReduction ? 0x1000u : 0x5000u;
         if (flushInvalidate) cfgBase |= 0x2000u;   // END_FLUSH_CLEAN -> CLEAN_INVALIDATE (add bit13)
-        const uint32_t jscfg = cfgBase | (((uint32_t)type & 0xfu) << 8);
+        constexpr uint32_t startCleanInvalidate = 3u << 8;
+        const uint32_t jscfg = cfgBase | startCleanInvalidate | chainFlags[slot];
         bool faulted = false;
         const bool done = submitAndWait(gpu, headVa, shader, jscfg, raw, jsst,
                                         slot, &faulted);
@@ -1338,11 +1314,11 @@ struct MaliDevice {
                         *jsst, slot, reset ? 1 : 0, headHi, headLo);
             }
         }
-        static unsigned d2rLogged;
-        if (type != 9 && d2rLogged < 24) {
-            d2rLogged++;
-            kprintf("d2r slot=%d ty=%d cfg=%x raw=%x st1=%x ch=%x\n",
-                    slot, type, jscfg, *raw, r32(gpu, 0x18e4),
+        static unsigned d2rLogged[2];
+        if (d2rLogged[slot] < (faulted ? 20u : 12u)) {
+            d2rLogged[slot]++;
+            kprintf("d2r slot=%d ty=%d cfg=%x raw=%x jsst=%x ch=%x\n",
+                    slot, type, jscfg, *raw, *jsst,
                     chainStatus(headVa));
         }
         flushAll();
