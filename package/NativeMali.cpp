@@ -379,9 +379,24 @@ void putCacheFlushJob(uint8_t *jd, uint32_t index, uint32_t dep1, uint32_t dep2,
     *reinterpret_cast<uint32_t *>(jd + 0x20) = flushType;
 }
 
-bool submitAndWait(volatile uint32_t *g, uint64_t headVa, uint32_t shader,
-    uint32_t jscfg, uint32_t *rawOut, uint32_t *jsstOut, int slot)
+// Boot-arg mali-no-soft-reset=1 keeps the fault path at slot-stop only (diag800
+// behaviour); the default resets the device and reprograms its MMU.
+static bool softResetDisabled()
 {
+    static int off = -1;
+    if (off < 0) {
+        int v = 0;
+        PE_parse_boot_argn("mali-no-soft-reset", &v, sizeof v);
+        off = v == 1;
+    }
+    return off == 1;
+}
+
+bool submitAndWait(volatile uint32_t *g, uint64_t headVa, uint32_t shader,
+    uint32_t jscfg, uint32_t *rawOut, uint32_t *jsstOut, int slot,
+    bool *faultOut)
+{
+    *faultOut = false;
     // The vendor driver's job slots are 0x80 apart, not 0x40: slot 0 (the
     // fragment slot, what the old driver used for everything) is at 0x1840 and
     // slot 1 (vertex/tiler/compute) at 0x18c0. JOB_INT uses bit n for slot n's
@@ -417,6 +432,21 @@ bool submitAndWait(volatile uint32_t *g, uint64_t headVa, uint32_t shader,
     }
     *rawOut = raw;
     *jsstOut = r32(g, base + 0x24);
+    if (!(raw & (doneBit | faultBit))) {
+        // diag807: the GPU can stop executing without raising either job
+        // interrupt (diag806: raw=0, JS_STATUS=5, every later submit the same,
+        // panel black). panfrost's job timeout path treats that as a device
+        // reset too (panfrost_job.c:697-709 quiesce + panfrost_device_reset);
+        // report it so MaliDevice::submit runs the recovery.
+        static unsigned d2Hang;
+        if (d2Hang < 8) {
+            d2Hang++;
+            kprintf("d2hang slot=%d raw=%x jsst=%x jsstate=%x gint=%x\n", slot,
+                    raw, r32(g, base + 0x24), r32(g, 0x1010), r32(g, 0x20));
+        }
+        *faultOut = true;
+        return false;
+    }
     if (raw & faultBit) {
         // diag798: kbase resets the job slot after a fault. Without it the slot stays stopped and every later
         // submit on it returns with neither DONE nor FAULT (raw=0) - which is exactly what the first real fault
@@ -432,38 +462,17 @@ bool submitAndWait(volatile uint32_t *g, uint64_t headVa, uint32_t shader,
         }
         w32(g, 0x1004, 0xffffffff);    // JOB_INT_CLEAR
         w32(g, base + 0x20, 0);        // JS_COMMAND = NOP
-        // diag800: panfrost treats JOB_BUS_FAULT as needing a device reset (panfrost_device.c:497: only that
-        // code resets, "future fragment jobs may hang"), and the MMU fault path resets the whole device as well.
-        // Stopping the slot alone left the next submits' memory traffic hitting the same bad VA.
-        const uint32_t jsstNow = r32(g, base + 0x24);
-        static bool softResetOnFault = true;
-        static int softResetOff = -1;
-        if (softResetOff < 0) {
-            int off = 0;
-            PE_parse_boot_argn("mali-no-soft-reset", &off, sizeof off);
-            softResetOff = off == 1;
-            (void)softResetOnFault;
-        }
-        if (!softResetOff) {
-            // diag804: read the power domains BEFORE the reset - after GPU_CMD_SOFT_RESET these registers come
-            // back as 0, and gpuPowerOn(0,0,0) then writes zero masks and the GPU never powers on again
-            // (diag802/803: every later submit st0=0 st1=0 raw=0, SpringBoard's self-test all-wrong).
-            const uint32_t l2 = r32(g, 0x120), shader = r32(g, 0x100),
-                           tiler = r32(g, 0x110);
-            gpuSoftReset(g);
-            const bool powered = gpuPowerOn(g, l2, shader, tiler);
-            static unsigned d2PwLogged;
-            if (d2PwLogged < 4) {
-                d2PwLogged++;
-                kprintf("d2slot power l2=%x sh=%x tl=%x ok=%d\n", l2, shader,
-                        tiler, powered ? 1 : 0);
-            }
-        }
+        *faultOut = true;
+        // diag806: the device-level recovery (soft reset + power-on + MMU
+        // re-program) moved into MaliDevice::submit, which owns the address
+        // space. diag805: after the soft reset here the GPU executed nothing
+        // (no DONE, no FAULT, raw=0) because the reset clears AS_TRANSTAB /
+        // MEMATTR and nothing restored them.
         static unsigned d2Reset;
         if (d2Reset < 8) {
             d2Reset++;
-            kprintf("d2slot reset slot=%d raw=%x st=%x sr=%d\n", slot, raw,
-                    jsstNow, softResetOff ? 0 : 1);
+            kprintf("d2slot stop slot=%d raw=%x st=%x\n", slot, raw,
+                    r32(g, base + 0x24));
         }
         raw = 0;
         *rawOut = 0;
@@ -598,6 +607,25 @@ struct MaliAs {
     uint64_t quarVa[kQuarantine] = {0};
     uint32_t quarPages[kQuarantine] = {0};
     uint32_t quarNext = 0;
+
+    // diag806: which recently freed range (if any) holds a faulting VA. The
+    // ring records every freeVa regardless of the mali-vaq gate, so this
+    // distinguishes "stale pointer into a freed BO" from "never allocated".
+    int freedHit(uint64_t va, uint64_t *baseOut, uint32_t *pagesOut)
+    {
+        for (int i = 0; i < kQuarantine; i++) {
+            if (!quarPages[i]) {
+                continue;
+            }
+            if (va >= quarVa[i] &&
+                va < quarVa[i] + (uint64_t)quarPages[i] * 0x1000) {
+                *baseOut = quarVa[i];
+                *pagesOut = quarPages[i];
+                return i;
+            }
+        }
+        return -1;
+    }
 
     bool quarantined(uint32_t p, uint32_t pages)
     {
@@ -1227,8 +1255,45 @@ struct MaliDevice {
         uint32_t cfgBase = noFlushReduction ? 0x1000u : 0x5000u;
         if (flushInvalidate) cfgBase |= 0x2000u;   // END_FLUSH_CLEAN -> CLEAN_INVALIDATE (add bit13)
         const uint32_t jscfg = cfgBase | (((uint32_t)type & 0xfu) << 8);
+        bool faulted = false;
         const bool done = submitAndWait(gpu, headVa, shader, jscfg, raw, jsst,
-                                        slot);
+                                        slot, &faulted);
+        // diag806: recover the whole device after a fault, not just the slot.
+        // panfrost treats JOB_BUS_FAULT as needing a device reset
+        // (panfrost_device.c:497) and its MMU fault path resets too. The reset
+        // clears the power domains (they read 0 afterwards, so the masks are
+        // captured first) and the AS_TRANSTAB/MEMATTR registers, which is why
+        // diag805's post-reset submits never executed (raw=0, no fault). The
+        // page tables themselves are ordinary memory and survive, so only the
+        // AS registers need re-programming.
+        if (faulted && !softResetDisabled()) {
+            // panfrost_reset (panfrost_job.c:697-709): cancel the staged next
+            // command and soft-stop every slot before the device reset, so a
+            // hung job cannot race the reset with memory traffic.
+            for (int js = 0; js < 2; js++) {
+                const uint32_t b = 0x1840u + (uint32_t)js * 0x80u;
+                w32(gpu, b + 0x60, 0);          // JS_COMMAND_NEXT = NOP
+                w32(gpu, b + 0x20, 2);          // JS_COMMAND = SOFT_STOP
+            }
+            for (int i = 0; i < 100; i++) {
+                if (!(r32(gpu, 0x1010) & 0x3)) { // JOB_INT_JS_STATE
+                    break;
+                }
+                IOSleep(1);
+            }
+            const uint32_t l2 = r32(gpu, 0x120), sh = r32(gpu, 0x100),
+                           tl = r32(gpu, 0x110);
+            gpuSoftReset(gpu);
+            const bool powered = gpuPowerOn(gpu, l2, sh, tl);
+            mmuProgram(gpu, 0, as.tabPhys(0) | 0x7, 0, 0x008d0888u);
+            static unsigned d2Recover;
+            if (d2Recover < 8) {
+                d2Recover++;
+                kprintf("d2slot recover l2=%x sh=%x tl=%x ok=%d tt=%x jsst=%x\n",
+                        l2, sh, tl, powered ? 1 : 0, r32(gpu, asReg(0, 0x00)),
+                        *jsst);
+            }
+        }
         static unsigned d2rLogged;
         if (type != 9 && d2rLogged < 24) {
             d2rLogged++;
@@ -2057,6 +2122,34 @@ IOReturn NativeMaliUserClient::sSubmit(OSObject *target, void *,
                     }
                     kprintf("d2fa %llx %s%d\n", (unsigned long long)fa,
                             inside >= 0 ? "inside " : "none", inside);
+                    uint64_t fb = 0;
+                    uint32_t fp = 0;
+                    const int fh = client->core->dev.as.freedHit(fa, &fb, &fp);
+                    kprintf("d2fr %llx %s%d %llx+%x\n",
+                            (unsigned long long)fa,
+                            fh >= 0 ? "freed " : "unrec", fh,
+                            (unsigned long long)fb, fp);
+                    // diag806: the nearest live BO below the fault VA, with
+                    // its distance - the fault VA of the diag797-805 runs
+                    // belongs to no live BO, so this shows which allocation it
+                    // follows (a freed BO's tail, a stale slab view, or a gap).
+                    {
+                        const MaliBo *near = nullptr;
+                        for (int b = 0; b < MaliDevice::kMaxBo; b++) {
+                            const MaliBo &mb = client->core->dev.bo[b];
+                            if (!mb.used || mb.va > fa) continue;
+                            if (!near || mb.va > near->va) near = &mb;
+                        }
+                        if (near) {
+                            kprintf("d2fn %llx near va=%llx len=%llx d=%llx\n",
+                                    (unsigned long long)fa,
+                                    (unsigned long long)near->va,
+                                    (unsigned long long)near->mem.len,
+                                    (unsigned long long)(fa - near->va));
+                        } else {
+                            kprintf("d2fn %llx none\n", (unsigned long long)fa);
+                        }
+                    }
                 }
                 kprintf("d2gf st=%x fa=%x%08x int=%x gst=%x\n",
                         r32(g, 0x3c), r32(g, 0x44), r32(g, 0x40),

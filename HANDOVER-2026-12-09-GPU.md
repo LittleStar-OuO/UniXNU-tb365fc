@@ -3559,3 +3559,26 @@ would need, so the wallpaper picker is likely to show black as well"——**正�
   BO 内。`inside N` = GPU 走到一个活着但没有 PTE 的页（映射缺失）；`none` = 指向已无人拥有的 VA
   （过期指针，diag797-804 的形态）。
 - 纯诊断：不改任何分配/提交行为，默认内核与 diag804 一致。
+
+### 8.70 diag806：软复位后重新编程 MMU —— **恢复生效**（里程碑）
+
+- 背景（diag805 结论）：软复位把 GPU 停下后**没有任何作业再执行**（`raw=0`、无 DONE/FAULT、`st0=0 st1=0`）。
+  原因：GPU 软复位会清掉 AS_TRANSTAB/MEMATTR，旧代码只在 `ensureAs()` 首次映射时写一次。
+- 修复（diag806，package/NativeMali.cpp）：把设备级恢复从自由函数 `submitAndWait` 移到
+  `MaliDevice::submit`（它拥有 `as`），顺序对齐 linux-panfrost `panfrost_device_reset`
+  （panfrost_device.c:510）：quiesce（JS_COMMAND_NEXT=NOP、JS_COMMAND=SOFT_STOP、等 JS_STATE）→
+  `gpuSoftReset`（**复位前**保存 l2/shader/tiler）→ `gpuPowerOn(保存值)` → `mmuProgram(as.tabPhys(0)|0x7, ...)`
+  → `JOB_INT_CLEAR`。boot-arg `mali-no-soft-reset=1` 仍可退回 diag800 行为。
+- **实测（diag806）**：`d2slot recover l2=1 sh=5 tl=1 ok=1 tt=e57e007` —— 复位后 AS_TRANSTAB 确实重新写回
+  （`tt=e57e007`），且复位后作业**继续执行**（`status: L lin 3/0/0 sh 23 cp 60`，diag805 是 raw=0 永远不动）。
+  `dscan ... nz=32768/32768 bright=4121 px0=ff00ff00`：扫描缓冲里已有渲染内容（自测图案）。
+  自测：backboardd draw/tex 通过、SpringBoard draw/tex/host **全通过**（host in=178503 out=178503 other=0）。
+- 仍存的 fault：`st=0xc002c3 fa=0x2121f180`（`0xc002c3` = exception 0xC3 = TRANSLATION_FAULT_3，
+  **可解析页 fault 类**（`0xC3 & 0xF8 == 0xC0`），access READ，source id 0xC0）。
+  `fa = 0x2121f000 + 0x180`，而 `0x2121f000` 是**另一个进程的 8 MiB tiler heap**（`md heap real 8388608 va=2121f000`）；
+  fault 时 `d2fa none`（该 heap 已释放）。即 GPU 在 tctx 指向的 heap 被释放后仍去读它。
+- 新的失败形态（diag806 后半段）：`raw=0 jsst=5 st0=0 st1=0`，**无中断** ⇒ 旧代码不会触发恢复，
+  GPU 从此刻起彻底不执行（面板黑）。这是 diag807 要修的：把"既无 DONE 也无 FAULT"视为挂起，
+  走同一套 quiesce+reset+MMU 恢复（参考 panfrost_job.c:697-709 的 timeout→device_reset）。
+- 诊断增强（diag806 起）：`d2fr <fa> freed|unrec <idx> <base>+<pages>`（对照 freeVa 环形记录）、
+  `d2fn <fa> near va=.. len=.. d=..`（最近的存活 BO 及其距离），用于确认 fault VA 是否刚被释放。
