@@ -3342,3 +3342,13 @@ would need, so the wallpaper picker is likely to show black as well"——**正�
   host 测试优先用 gipa(instance,"vkGetMemoryHostPointerPropertiesEXT")（gdpa 兜底）。
 - 若 r = -3（VK_ERROR_EXTENSION_NOT_PRESENT）⇒ ICD 的 instance 层没广告该扩展，host import 在
   metal2vulkan 里走的是别的通道（native_mali_import_host/d2ih），需要换测法。
+
+### 8.47 ★ diag788：host-import 纹理采样也通过（host: in=2016 out=2016 other=0）
+
+- `instance with VK_EXT_external_memory_host=-7`（VK_ERROR_EXTENSION_NOT_PRESENT：instance 层不广告该扩展，
+  走回退），但 `host-props fn` 非空（instance proc addr 仍给函数），host import 纹理
+  （VK_EXT_external_memory_host + VkImportMemoryHostPointerInfoEXT，64x64 线性全绿）采样**全对**。
+- 累计已排除：clear/draw ✓、OPTIMAL 采样 ✓、LINEAR 采样 ✓、host-import 采样 ✓（fault 数仍 2，
+  自测不产生额外 fault）。
+- diag789：两个自测管线改为**开混合**（SRC_ALPHA/ONE_MINUS_SRC_ALPHA）——CA 里 fault 的 draw 全是
+  bl=1（Bsov）的混合 draw，不 fault 的（纯色填充）是 bl=0；这是剩余最大差异面之一。
