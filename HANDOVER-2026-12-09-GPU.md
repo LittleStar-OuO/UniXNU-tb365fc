@@ -3411,3 +3411,16 @@ would need, so the wallpaper picker is likely to show black as well"——**正�
   JOB_INT 与 JS_CONFIG 的读写是全局共享的，而 backboardd 的 CA 提交与自测提交会**交错**。
 - 这条线索比"错 21 像素"更重要：**我们的驱动把两个客户端的提交混在同一个 slot 上、并清掉对方的 JOB_INT**。
   CA 自己的 fault（ch=48/5b）可能也源于此：自测/其它进程的提交把 slot 状态改掉。
+
+### 8.55 ★★ 根因候选（diag795 铁证）：mapRangePages 把 getPhysicalSegment 失败的页写成 PTE→物理 0
+
+- diag795 的 9 次 `raw=0 ch=0` 全部带 `d2mmu st=c002c3 fa=013798b00`：
+  **0xC2 = TRANSLATION_FAULT_2**，故障地址 0x13798b00 落在 host-import 区
+  （`d2ih ok addr=106011000 bytes=16384000 va=1110000` → VA 0x1110000..0x20B0000，
+   0x13798b00-0x1110000 = 0x268b00，恰在其内）。
+- 代码：`MaliAs::mapRangePages()` 对每个 4 KiB 页调用 `getPhysicalSegment(i*0x1000)`，
+  **不检查返回值**：失败（import 的 descriptor 有洞 / 段结束）时写
+  `(0 & ~0xfff) | 0x2c1 = 0x2c1` ⇒ 该 VA 映射到**物理 0**，GPU 一读就 TRANSLATION_FAULT。
+  这也解释了 794 那 21 个间歇错像素（错误页被采样的概率随运行变化）。
+- 修复（diag796）：mapRangePages 返回坏页数，坏页写 PTE=0（不映射）并在 alloc/import/map 三处打
+  `d2bad ...` 日志；同时让上层可见问题规模。

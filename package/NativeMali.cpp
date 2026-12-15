@@ -603,10 +603,16 @@ struct MaliAs {
         flushTlb();
     }
 
-    void mapRangePages(uint64_t va, GpuMem &m, size_t len)
+    // Walks the descriptor's physical segments into PTEs. A page whose segment lookup fails (the imported
+    // descriptor has a hole, or the segment walk runs past the end) must NOT get a PTE: writing
+    // (0 & ~0xfff) | 0x2c1 maps the page to physical address 0, and the GPU then raises
+    // TRANSLATION_FAULT on a perfectly valid-looking VA (diag795: st=c002c3 fa=0x13798b00 inside the
+    // host-imported 16 MiB region, 21 wrong sampled pixels, and raw=0 submits).
+    size_t mapRangePages(uint64_t va, GpuMem &m, size_t len)
     {
         uint32_t pages = (uint32_t)((len + 0xfff) >> 12);
         IOByteCount segLen = 0;
+        size_t bad = 0;
         for (uint32_t i = 0; i < pages;) {
             const uint64_t v = va + (uint64_t)i * 0x1000;
             const uint32_t w = (uint32_t)((v - baseVa) >> 21);
@@ -620,13 +626,19 @@ struct MaliAs {
                 const uint64_t pa =
                     m.desc->getPhysicalSegment((uint64_t)(i + j) * 0x1000,
                                                &segLen, kIOMemoryMapperNone);
-                t[first + j] = (pa & ~0xfffull) | 0x2c1;
+                if (!pa || !segLen) {
+                    t[first + j] = 0;
+                    bad++;
+                } else {
+                    t[first + j] = (pa & ~0xfffull) | 0x2c1;
+                }
             }
             tab.desc->performOperation(kIOMemoryIncoherentIOStore,
                                        kL3Base + (size_t)w * 0x1000, 0x1000);
             i += chunk;
         }
         flushTlb();
+        return bad;
     }
 };
 
@@ -803,7 +815,16 @@ struct MaliDevice {
                     d2boProbe++;
                 }
             }
-            as.mapRangePages(va, bo[i].mem, bytes);
+            const size_t badPages = as.mapRangePages(va, bo[i].mem, bytes);
+            if (badPages) {
+                static unsigned d2Bad;
+                if (d2Bad < 8) {
+                    d2Bad++;
+                    kprintf("d2bad alloc va=%llx bytes=%u badpages=%u\n",
+                            (unsigned long long)va, (unsigned)bytes,
+                            (unsigned)badPages);
+                }
+            }
             as.tab.desc->performOperation(kIOMemoryIncoherentIOStore, 0, as.tab.len);
             bo[i].pages = (uint32_t)((bytes + 0xfff) >> 12);
             bo[i].va = va;
@@ -851,7 +872,16 @@ struct MaliDevice {
                 kprintf("d2ih va fail bytes=%u\n", (unsigned)bytes);
                 return -1;
             }
-            as.mapRangePages(va, bo[i].mem, bytes);
+            const size_t badPages = as.mapRangePages(va, bo[i].mem, bytes);
+            {
+                static unsigned d2ihBad;
+                if (badPages && d2ihBad < 8) {
+                    d2ihBad++;
+                    kprintf("d2bad import va=%llx bytes=%u badpages=%u\n",
+                            (unsigned long long)va, (unsigned)bytes,
+                            (unsigned)badPages);
+                }
+            }
             as.tab.desc->performOperation(kIOMemoryIncoherentIOStore, 0, as.tab.len);
             bo[i].pages = (uint32_t)((bytes + 0xfff) >> 12);
             bo[i].va = va;
@@ -871,7 +901,16 @@ struct MaliDevice {
             va + bo[h].mem.len > as.baseVa + MaliAs::kWindows * MaliAs::kWindowBytes) {
             return false;
         }
-        as.mapRangePages(va, bo[h].mem, bo[h].mem.len);
+        const size_t badPages = as.mapRangePages(va, bo[h].mem, bo[h].mem.len);
+        if (badPages) {
+            static unsigned d2MapBad;
+            if (d2MapBad < 8) {
+                d2MapBad++;
+                kprintf("d2bad map h=%d va=%llx bytes=%u badpages=%u\n", h,
+                        (unsigned long long)va, (unsigned)bo[h].mem.len,
+                        (unsigned)badPages);
+            }
+        }
         bo[h].va = va;
         {
             // diag721: boMap remaps a BO to a caller-chosen VA. If the same BO
