@@ -3368,3 +3368,10 @@ would need, so the wallpaper picker is likely to show black as well"——**正�
   判定式错误，不是渲染错误（tex/host 仍全对）。
 - diag791：改成 `lhs = gx*nrows + gy*ncols` 与 `rhs = ncols*nrows` 比较，边缘留一格带宽；
   用 64 列采样网格（step=W/64=25）核对。
+
+### 8.50 diag791：1600x2560 全屏目标也 PASS（in=3277 out=3112 other=0）
+
+- 修正判定式后大目标自测通过 ⇒ 大图/多 tile 渲染没问题。
+- 已排除：clear/draw、OPTIMAL/LINEAR/host-import 采样、混合、1600x2560 目标。
+- diag792：tex 自测的 render pass 改成**双 color attachment**（c0 = 目标、c1 = 第二个 RT，
+  DONT_CARE 加载/存储、shader 不写）——复刻 CA 合成 pass 的 c0 + memoryless c1 布局。
