@@ -432,7 +432,9 @@ bool submitAndWait(volatile uint32_t *g, uint64_t headVa, uint32_t shader,
 
     uint32_t raw = 0;
     uint32_t mmuRaw = 0;
-    for (int i = 0; i < 400; i++) {
+    // Split only the first 5 ms; keep the 2 s nominal timeout for long jobs.
+    constexpr int shortPolls = 5;
+    for (int i = 0; i < shortPolls + 399; i++) {
         raw = r32(g, 0x1000);
         // diag808: an MMU fault kills the job and raises MMU_INT (0x2000), NOT
         // a JOB_INT fault bit. diag806: the faulting submits then waited the
@@ -459,7 +461,7 @@ bool submitAndWait(volatile uint32_t *g, uint64_t headVa, uint32_t shader,
             w32(g, 0x2004, 0xffffffff);
             mmuRaw = 0;
         }
-        IOSleep(5);
+        IOSleep(i < shortPolls ? 1 : 5);
     }
     *rawOut = raw;
     *jsstOut = r32(g, base + 0x24);
