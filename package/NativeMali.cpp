@@ -1283,7 +1283,9 @@ struct MaliDevice {
             PE_parse_boot_argn("mali-flush-invalidate", &on, sizeof on);
             flushInvalidate = on == 1;
         }
-        uint32_t cfgBase = noFlushReduction ? 0x1000u : 0x5000u;
+        // Flush reduction correlated with stale compute job headers and grid dimensions on MT6835.
+        const bool computeHead = slot == 1 && type == 4;
+        uint32_t cfgBase = (noFlushReduction || computeHead) ? 0x1000u : 0x5000u;
         if (flushInvalidate) cfgBase |= 0x2000u;   // END_FLUSH_CLEAN -> CLEAN_INVALIDATE (add bit13)
         constexpr uint32_t startCleanInvalidate = 3u << 8;
         const uint32_t jscfg = cfgBase | startCleanInvalidate | chainFlags[slot];
