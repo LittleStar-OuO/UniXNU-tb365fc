@@ -852,7 +852,8 @@ struct MaliBo {
 };
 
 struct MaliDevice {
-    static const int kMaxBo = kMaliAbiMaxBo;
+    // Shared across clients; the per-process DRM table size is not a device-wide limit.
+    static const int kMaxBo = 192;
     static const uint64_t kVaBase = 0x200000;
     volatile uint32_t *gpu = nullptr;
     uint32_t shader = 0;
