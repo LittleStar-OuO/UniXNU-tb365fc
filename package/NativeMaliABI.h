@@ -10,7 +10,7 @@
 enum {
     kMaliAbiVersion = 2,
     kMaliAbiMaxBuffers = 16,
-    kMaliAbiMaxBo = 64,
+    kMaliAbiMaxBo = 128,
     kMaliAbiVaWindowBytes = 0x800000,
 
     kMaliAbiMethodQuery = 1,
@@ -20,6 +20,7 @@ enum {
     kMaliAbiMethodSubmit = 5,
     kMaliAbiMethodWaitFence = 6,
     kMaliAbiMethodQueryParam = 7,
+    kMaliAbiMethodBoImport = 8,
 };
 
 // Panfrost GET_PARAM ids, matching drm_panfrost_param in the UAPI.
@@ -96,6 +97,14 @@ struct MaliAbiHandle {
     uint64_t size;
 };
 
+// A BO over pages that already live in the calling task: the IOSurface a Metal
+// client imports without a copy. addr/bytes are page-aligned; the kernel pins
+// the range for the client's lifetime and maps it into the GPU's VA window.
+struct MaliAbiBoImportRequest {
+    uint64_t addr;
+    uint64_t bytes;
+};
+
 struct MaliAbiBoMapRequest {
     uint64_t handle;
     uint64_t iova;
@@ -137,6 +146,7 @@ typedef struct MaliAbiParams MaliAbiParams;
 typedef struct MaliAbiBoAllocRequest MaliAbiBoAllocRequest;
 typedef struct MaliAbiHandle MaliAbiHandle;
 typedef struct MaliAbiBoMapRequest MaliAbiBoMapRequest;
+typedef struct MaliAbiBoImportRequest MaliAbiBoImportRequest;
 typedef struct MaliAbiSubmitRequest MaliAbiSubmitRequest;
 typedef struct MaliAbiSubmitReply MaliAbiSubmitReply;
 typedef struct MaliAbiWaitRequest MaliAbiWaitRequest;

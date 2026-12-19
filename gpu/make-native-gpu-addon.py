@@ -63,16 +63,25 @@ def main():
     output = Path(sys.argv[1]).resolve()
     probe = OUT / 'mali-vk-probe'
     dylib = OUT / 'libvulkan_panfrost.dylib'
-    for path in (probe, dylib):
+    init = OUT / 'ngpu-init'
+    for path in (probe, dylib, init):
         if not path.is_file():
             sys.exit(f'missing {path}')
     files = [
+        ('bin/ngpu-init', 0o755, init.read_bytes()),
         ('bin/mali-vk-probe', 0o755, probe.read_bytes()),
         ('bin/libvulkan_panfrost.dylib', 0o644, dylib.read_bytes()),
         ('daemons/com.unixnu.mali-vk-probe.plist', 0o644, JOB.encode()),
     ]
     for label, plist in sorted(JOBS_REPLACED.items()):
         files.append(('daemons/' + label + '.plist', 0o644, plist.encode()))
+    # The Metal plug-in bundle (metal-plugin/build-plugin.sh output), union-mounted over
+    # /System/Library/Extensions so Metal.framework's discovery (MetalPluginName) finds it.
+    bundle = OUT / 'NativeMaliMetal.bundle'
+    if bundle.is_dir():
+        for path in sorted(p for p in bundle.rglob('*') if p.is_file()):
+            mode = 0o755 if path.name in ('NativeMaliMetal', 'libvulkan_panfrost.dylib') else 0o644
+            files.append(('addons/NativeMaliMetal.bundle/' + path.relative_to(bundle).as_posix(), mode, path.read_bytes()))
     body = b''
     for name, mode, data in files:
         encoded = name.encode() + b'\0'

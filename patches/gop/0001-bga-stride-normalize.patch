@@ -1,0 +1,73 @@
+diff --git a/NativeLegacyDisplay.cpp b/NativeLegacyDisplay.cpp
+index b466916..a628e05 100644
+--- a/NativeLegacyDisplay.cpp
++++ b/NativeLegacyDisplay.cpp
+@@ -429,8 +429,13 @@ public:
+         PE_Video video={};
+         uint32_t width=0,height=0;getDisplayDimensions(&width,&height);
+         uint64_t length=(uint64_t)width*height*4;
+-        uint64_t sourceStride=native_legacy_surface_stride(surface);
+         uint64_t allocation=native_legacy_surface_allocation(surface);
++        // The '&BGA' compressed spelling reports the pixel width in the row field;
++        // normalize to width*4 when the allocation fits a width*4 layout, as the
++        // Metal plugin does when it renders. Otherwise the copy and its bounds
++        // check use the wrong (too small) stride and reject the frame.
++        uint64_t sourceStride=native_legacy_effective_stride(width,height,
++            native_legacy_surface_stride(surface),allocation);
+         if(!memory || !memory->metaCast("IOMemoryDescriptor") || !native_legacy_surface_bounds(width,height,sourceStride,allocation,memory->getLength()) ||
+            native_legacy_surface_width(surface)<width || native_legacy_surface_height(surface)<height ||
+            !nativeBgra(native_legacy_surface_format(surface),native_legacy_surface_planes(surface)) ||
+@@ -685,16 +690,21 @@ public:
+                     IOMemoryDescriptor *memory=native_legacy_surface_descriptor(surface);
+                     // A surface larger than the display (rows or lines padded to the GPU's alignment) is accepted: only the visible rectangle,
+                     // which the request's rectangles already name as the whole display, is copied.
++                    // The '&BGA' compressed spelling reports the pixel width in the row field; normalize it to width*4 when the allocation
++                    // fits a width*4 layout, as the Metal plugin does when it renders, or every such frame is rejected with reason 4.
++                    const uint64_t rawStride=native_legacy_surface_stride(surface);
++                    const uint64_t allocation=native_legacy_surface_allocation(surface);
++                    const uint64_t effStride=native_legacy_effective_stride(width,height,rawStride,allocation);
+                     if(native_legacy_surface_width(surface)>=width && native_legacy_surface_height(surface)>=height &&
+                        nativeBgra(native_legacy_surface_format(surface),native_legacy_surface_planes(surface)) &&
+                        memory && memory->metaCast("IOMemoryDescriptor") &&
+-                       native_legacy_surface_bounds(width,height,native_legacy_surface_stride(surface),
+-                           native_legacy_surface_allocation(surface),memory->getLength())) {
++                       native_legacy_surface_bounds(width,height,effStride,
++                           allocation,memory->getLength())) {
+                         reason=0;accepted=true;
+                     } else {
+                         native_legacy_surface_rejected(native_legacy_surface_width(surface),native_legacy_surface_height(surface),
+-                            native_legacy_surface_format(surface),native_legacy_surface_planes(surface),native_legacy_surface_stride(surface),
+-                            native_legacy_surface_allocation(surface),memory?memory->getLength():0);
++                            native_legacy_surface_format(surface),native_legacy_surface_planes(surface),rawStride,
++                            allocation,memory?memory->getLength():0);
+                     }
+                 }
+             }
+diff --git a/NativeLegacyRequest.h b/NativeLegacyRequest.h
+index c5a1e1b..8cc32eb 100644
+--- a/NativeLegacyRequest.h
++++ b/NativeLegacyRequest.h
+@@ -36,6 +36,23 @@ static inline int native_legacy_surface_bounds(uint32_t width,uint32_t height,
+     return allocation>=stride*height && descriptorBytes>=allocation;
+ }
+ 
++// A compressed IOSurface spelling ('&BGA', 0x26424741) reports the pixel width
++// in its row-bytes field: the row stride reads back as `width` (e.g. 1600 for a
++// 1600-wide BGRA surface) while the allocation is the real `width*4` layout
++// (16449536 = 6400*2560 + 64 KiB). The Metal plugin already normalizes such a
++// row to `width*4` when it renders (NativeBridgeMetalFrontend.mm, "the
++// compressed spelling reports the pixel width in its row field"); the kernel
++// must do the same or validateSwap rejects every frame with reason 4 (stride <
++// width*4). Only when the reported stride is too small AND the allocation still
++// fits a width*4 layout is the real stride width*4; anything else is left as is.
++static inline uint64_t native_legacy_effective_stride(uint32_t width,uint32_t height,
++    uint64_t reportedStride,uint64_t allocation) {
++    if (!width || !height) return reportedStride;
++    const uint64_t need=(uint64_t)width*4;
++    if (reportedStride<need && allocation>=need*(uint64_t)height) return need;
++    return reportedStride;
++}
++
+ // The GOP destination is device memory: use aligned scalar pixel stores,
+ // never a general memcpy that may issue unaligned or wider device accesses.
+ // The source is normal mapped IOSurface memory and may have padded rows.

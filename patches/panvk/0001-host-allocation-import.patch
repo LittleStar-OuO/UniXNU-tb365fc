@@ -1,0 +1,69 @@
+diff --git a/src/panfrost/vulkan/panvk_physical_device.c b/src/panfrost/vulkan/panvk_physical_device.c
+index e1f88cc..d35256b 100644
+--- a/src/panfrost/vulkan/panvk_physical_device.c
++++ b/src/panfrost/vulkan/panvk_physical_device.c
+@@ -1330,6 +1330,39 @@ panvk_get_external_image_format_properties(
+    VkExternalMemoryHandleTypeFlagBits handleType,
+    VkExternalMemoryProperties *external_properties)
+ {
++   /* Host-allocation import (VK_EXT_external_memory_host): a linear 2D image
++    * bound to the caller's own pages (Metal's textures over IOSurfaces and
++    * no-copy buffers), so the framebuffer is rendered in place instead of
++    * through a shadow image copied in and out around every pass. Import only,
++    * and only for a linear layout: the pages hold the caller's rows, at the
++    * driver's pitch (VK_IMAGE_TILING_LINEAR) or at the caller's
++    * (DRM_FORMAT_MOD_LINEAR with an explicit plane layout). */
++   if (handleType == VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT) {
++      const VkPhysicalDeviceImageDrmFormatModifierInfoEXT *mod_info =
++         vk_find_struct_const(
++            pImageFormatInfo->pNext,
++            PHYSICAL_DEVICE_IMAGE_DRM_FORMAT_MODIFIER_INFO_EXT);
++      const bool linear_layout =
++         pImageFormatInfo->tiling == VK_IMAGE_TILING_LINEAR ||
++         (pImageFormatInfo->tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT &&
++          mod_info && mod_info->drmFormatModifier == DRM_FORMAT_MOD_LINEAR);
++
++      if (pImageFormatInfo->type != VK_IMAGE_TYPE_2D || !linear_layout) {
++         return panvk_errorf(
++            physical_device, VK_ERROR_FORMAT_NOT_SUPPORTED,
++            "host allocations back only linear 2D images (VkImageTiling(%d))",
++            pImageFormatInfo->tiling);
++      }
++
++      *external_properties = (VkExternalMemoryProperties){
++         .externalMemoryFeatures = VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT,
++         .exportFromImportedHandleTypes = 0,
++         .compatibleHandleTypes =
++            VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT,
++      };
++      return VK_SUCCESS;
++   }
++
+    const VkExternalMemoryHandleTypeFlags supported_handle_types =
+       VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT |
+       VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
+@@ -1626,6 +1659,24 @@ panvk_GetPhysicalDeviceExternalBufferProperties(
+       VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT |
+       VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
+ 
++   /* Host-allocation import (VK_EXT_external_memory_host): the kernel pins the
++    * caller's pages and maps them into the GPU's window (pan_kmod_bo_import_host
++    * -> native_mali_import_host), so a Metal no-copy buffer renders into the very
++    * memory its peers see instead of a shadow copy. The spec requires this handle
++    * type be IMPORTABLE and not EXPORTABLE/DEDICATED_ONLY; report it on its own
++    * so the FD/dma-buf compatibility set above stays exact. */
++   if (pExternalBufferInfo->handleType ==
++       VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT) {
++      pExternalBufferProperties->externalMemoryProperties =
++         (VkExternalMemoryProperties){
++            .externalMemoryFeatures = VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT,
++            .exportFromImportedHandleTypes = 0,
++            .compatibleHandleTypes =
++               VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT,
++         };
++      return;
++   }
++
+    /* From the Vulkan 1.3.298 spec:
+     *
+     *    compatibleHandleTypes must include at least handleType.

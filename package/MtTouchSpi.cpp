@@ -6,6 +6,7 @@
 // 32-pin banks. Only the identify stage of the official protocol runs here.
 #include <IOKit/IOMemoryDescriptor.h>
 #include <IOKit/IOLib.h>
+#include <kern/clock.h>
 #include <kern/thread.h>
 #include <pexpert/pexpert.h>
 extern "C" {
@@ -17,7 +18,18 @@ extern "C" {
 // package/TouchState.cpp: coherent finger set for the HID digitizer.
 void native_touch_publish(unsigned count, const int *ids, const int *xs, const int *ys);
 extern volatile uint32_t native_touch_sink_ready;
+extern volatile uint32_t native_touch_hid_reports;
+// package/NativeMali.cpp: brings up the GPU and publishes the Metal accelerator.
+void native_mali_probe_start(void);
+void native_mali_service_start(void);
+unsigned native_mali_uc_calls(unsigned selector);
+// Booter memory size and the ArmCpu secondary bring-up evidence.
+uint64_t ml_get_booter_memory_size(void);
+extern volatile uint32_t armcpu_smp_step[8];
+extern volatile uint32_t armcpu_smp_fail[8];
+extern volatile int32_t armcpu_smp_psci_rc[8];
 }
+extern vm_offset_t mem_size;   // osfmk/arm64/arm_vm_init.c: physical memory seen by pmap
 
 namespace {
 
@@ -73,12 +85,14 @@ struct Gpio {
 };
 
 static unsigned gHalfClockScale = 1;
+static unsigned gHalfTicks;      // direct half-period override (CNTFRQ ticks)
 
 void spinHalfClock(void) {
     uint64_t freq = 0, start = 0, now = 0;
     __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(freq));
     __asm__ volatile("isb; mrs %0, cntpct_el0" : "=r"(start));
-    uint64_t ticks = (freq / 2000000u) * gHalfClockScale;   // ~500 kHz / scale
+    uint64_t ticks = gHalfTicks ? gHalfTicks
+        : (freq / 2000000u) * gHalfClockScale;   // ~500 kHz / scale
     if (!ticks) {
         ticks = 1;
     }
@@ -96,11 +110,17 @@ unsigned clockTicks(void) {
 
 static unsigned gCpol, gCpha;   // SPI mode under test
 static unsigned gRxAt;           // 0 first edge (legacy), 1 fall edge, 2 fall edge plus spin
+static unsigned gShift = 23;     // reply stream offset in frame bits (probed at boot)
 static unsigned gMiOnes;        // MISO samples seen high, i.e. wire activity
 static unsigned gXferN;         // transfers issued in the current attempt
 static bool gTrace;             // print the first transfers of the attempt
 static bool gHoldCs;            // keep CS asserted across the whole attempt
 static unsigned gRstMode;       // 0 pulse low-high, 1 held low, 2 pulse high-low, 3 slow release
+static bool gSpi3Attached;      // diag340: ZF runs over SPI3, keep pins muxed
+// diag341: continuous event-stack sampling over the attached SPI3 transport.
+static volatile unsigned gEvLow, gEvFrames, gEvNz, gEvF0, gEvF1;
+static volatile unsigned gEvLowSamples;   // diag386: INT-low polls while touching
+static volatile unsigned gEvPinLow;        // diag392: pin low without a fresh edge
 static unsigned gPreWake;       // 0 none, 1 0xff flood with CS held, 2 INT low pulse
 
 // Last sweep results, reprinted periodically so they stay on the overlay
@@ -130,8 +150,12 @@ static uint32_t gSpi[40];         // SPI3 hardware-controller probe words
 static uint8_t gHid[8];          // Himax pipe 0xD0 read over the hardware SPI
 static uint8_t gRb[12];          // raw rx bytes of the 0x13 and 0x0D readback
 static uint8_t gPipeRaw[8];      // un-realigned rx bytes of the last pipe read
-static unsigned gTlm[16];        // last touch-loop telemetry, printed in the summary
+static volatile unsigned gTlm[16];   // last touch-loop telemetry, printed in the summary
+static volatile unsigned gTkCnt;     // completed telemetry ticks
+static volatile unsigned gAb[6];     // 0x90060000 probe: {sumA,sumB,sumC, cc, cC, firstA}
+static volatile unsigned gRnz;       // main-loop stack reads that were non-zero
 static unsigned gT2;             // one-shot post-boot register experiments
+static unsigned gIntEdges;       // GPIO4 transitions seen by the touch loop
 static uint8_t gEq[4];           // 0x90000048 after the reload-to-active command
 static unsigned gEqN;            // reload-to-active polls
 static uint8_t gFs[4][4];        // fw status after reload: 0x10007000, 0x10007004, 0x10007010, 0x90000018
@@ -139,7 +163,12 @@ static unsigned gDw[24];         // fw download tallies
 static uint8_t gDrb[16];         // flash readback at 0 after the download
 static uint8_t gDr2[16];         // flash readback at 0x1000 after the download
 
+static int (*gHwXfer)(const uint8_t *, uint8_t *, unsigned);
+
 int busXfer(void *ctx, const uint8_t *tx, uint8_t *rx, size_t len) {
+    if (gHwXfer) {
+        return gHwXfer(tx, rx, (unsigned)len);
+    }
     Gpio *g = static_cast<Gpio *>(ctx);
     if (!tx) {
         return -1;
@@ -480,7 +509,7 @@ static void hxRegRead(Gpio *g, uint32_t addr, uint8_t *out, unsigned len) {
     for (unsigned i = 0; i < len; i++) {
         unsigned b = 0;
         for (unsigned k = 0; k < 8; k++) {
-            unsigned pos = (i * 8 + k) + 23;
+            unsigned pos = (i * 8 + k) + gShift;
             b = (b << 1) | ((rx[pos >> 3] >> (7 - (pos & 7))) & 1u);
         }
         out[i] = (uint8_t)b;
@@ -506,7 +535,7 @@ static void hxRegReadN(Gpio *g, uint32_t addr, uint8_t *out, unsigned len) {
     for (unsigned i = 0; i < len; i++) {
         unsigned b = 0;
         for (unsigned k = 0; k < 8; k++) {
-            unsigned pos = (i * 8 + k) + 23;
+            unsigned pos = (i * 8 + k) + gShift;
             b = (b << 1) | ((rx[pos >> 3] >> (7 - (pos & 7))) & 1u);
         }
         out[i] = (uint8_t)b;
@@ -983,11 +1012,16 @@ static void runSramDownload(void) {
 static unsigned gZf[24];         // pn, fs, cs, fw crc, cfg crc, rl, c6, up, cs state, status word, [12..15] cmp, [16..23] probes
 static unsigned gP[8];           // SRAM write-probe matrices: {misIS,fstIS,misF0,fstF0} x {pre,post} reset
 static volatile unsigned gZfPhase;   // last completed step, readable on one console line
+static int gZfReload2;               // diag363: 0 = stop once C072 appears
 static unsigned gQ[8];           // size-sweep mismatch counts
 static uint8_t gPat8k[8192];
 static unsigned gR[8];           // ISRAM/DSRAM 8K probe buckets
 static volatile bool gZfDone;
 static volatile unsigned gTxFrames, gTxReports, gTxLastN, gTxSink;
+static volatile unsigned gLab1[9];   // fw_ver,cfg,vendor,cus,proj,fw_state,dbg,mode488,psl
+static volatile unsigned gLab2[8];   // pre/re-arm stack poll counts
+static volatile unsigned gLab4[8];   // stylus regs, DSRAM window dwords at tick
+static volatile unsigned gLab5[8];   // live DSRAM sweep stats at tick
 
 static uint32_t zfWord(unsigned index, unsigned field) {
     const uint8_t *r = gFwImg + 0x20500u + index * 16u + field * 4u;
@@ -995,10 +1029,13 @@ static uint32_t zfWord(unsigned index, unsigned field) {
 }
 
 static void zfWrite(Gpio *g, uint32_t addr, const uint8_t *data, unsigned len) {
-    for (unsigned off = 0; off < len; off += 512) {
-        unsigned n = len - off > 512 ? 512 : len - off;
+    // diag362: one FIFO packet per message. 16 data bytes + the 6-byte
+    // 0xF2/address header = 22 B, so every message is a single 32-byte FIFO
+    // packet and never depends on multi-packet continuation. Single-packet
+    // transfers are the one write shape every build got exactly right.
+    for (unsigned off = 0; off < len; off += 16) {
+        unsigned n = len - off > 16 ? 16 : len - off;
         hxRegWrite(g, addr + off, data + off, n);
-        IOSleep(5);
     }
 }
 
@@ -1051,15 +1088,17 @@ static void runZfDownload(void) {
     if (!g.open()) {
         return;
     }
-    g.setMode(kClk, 0);
-    g.setDirOut(kClk);
-    g.setDirOut(kCs);
-    g.setDirOut(kMo);
-    g.setDirIn(kMi);
+    if (!gSpi3Attached) {
+        g.setMode(kClk, 0);
+        g.setDirOut(kClk);
+        g.setDirOut(kCs);
+        g.setDirOut(kMo);
+        g.setDirIn(kMi);
+        g.setOut(kClk, 0);
+        g.setOut(kCs, 1);
+        g.setOut(kMo, 1);
+    }
     g.setDirOut(kRst);
-    g.setOut(kClk, 0);
-    g.setOut(kCs, 1);
-    g.setOut(kMo, 1);
     g.setOut(kRst, 0);
     busDelay(nullptr, 10);
     g.setOut(kRst, 1);
@@ -1160,7 +1199,7 @@ static void runZfDownload(void) {
     gZfPhase = 6;
 
     // FW entity first, exactly like the vendor: write, then HW CRC (3 tries).
-    for (unsigned i = 0; i < 3; i++) {
+    for (unsigned i = 0; i < 1; i++) {
         kprintf("zf w6 fw%u\n", i);
         gZfPhase = 7;
         zfWrite(&g, fwAddr, gFwImg + fwOff, fwSize);
@@ -1197,7 +1236,7 @@ static void runZfDownload(void) {
             memcpy(cfg + (addr - base), gFwImg + off2, size);
         }
     }
-    for (unsigned i = 0; i < 3; i++) {
+    for (unsigned i = 0; i < 1; i++) {
         kprintf("zf wa cfg%u\n", i);
         gZfPhase = 10;
         zfWrite(&g, base, cfg, cfgSize);
@@ -1303,19 +1342,100 @@ static void runZfDownload(void) {
     }
     gZfPhase = 15;
     kprintf("zf wf c6=%04x\n", c6);
+
+    // Vendor tail after the update: _reload_disable(0) then a second full
+    // power_on_init. Clearing 0x10000100 back to the reload-enable value and
+    // re-running sense_on is what the stock driver does before the FW scans.
+    unsigned reload2 = 0, c62 = 0, rl2Ok = 0, rl2N = 0, rs2Ok = 0, rs2N = 0;
+    if (reload && gZfReload2) {
+        hxRegWriteU32(&g, 0x10000100u, 0x00000000u);
+        hxRegWriteU32(&g, 0x100006ECu, 0x00000000u);
+        hxRegWriteU32(&g, 0x10000104u, 0x00000000u);
+        hxRegWriteU32(&g, 0x10000694u, 0x00000001u);
+        hxRegWriteU32(&g, 0x100006C0u, 0x00000000u);
+        hxRegWriteU32(&g, 0x9000005Cu, 0x00000000u);
+        busDelay(nullptr, 10);
+        // ux2/xun sense_on order: whole-chip PIN reset (RST low 5 ms, high
+        // 5 ms) so the TDDI TCON/AFE restart too, then reload to active.
+        g.setOut(kRst, 0);
+        busDelay(nullptr, 5000);
+        g.setOut(kRst, 1);
+        busDelay(nullptr, 5000);
+        rs2Ok = 2;
+        rs2N = 1;
+        hxCmd(&g, 0x13, 0x31);
+        hxCmd(&g, 0x0D, 0x10);
+        {
+            uint8_t v[4] = { 0, 0, 0, 0 };
+            for (rl2N = 1; rl2N <= 20; rl2N++) {
+                hxRegWriteU32(&g, 0x90000048u, 0x000000ECu);
+                busDelay(nullptr, 1);
+                hxRegRead(&g, 0x90000048u, v, 4);
+                if (v[0] == 0xEC && v[1] == 0x01) {
+                    rl2Ok = 1;
+                    break;
+                }
+            }
+        }
+        if (!rl2Ok) {
+            // Fall back to the vendor cmd reset (password pulses).
+            for (unsigned i = 0; i < 6; i++) {
+                uint8_t off[4] = { 0xF2, 0x31, 0x27, 0x95 };
+                busXfer(&g, off, nullptr, 4);
+                busDelay(nullptr, 20);
+                uint8_t off0[3] = { 0xF2, 0x31, 0x00 };
+                busXfer(&g, off0, nullptr, 3);
+                busDelay(nullptr, 10);
+                uint8_t fe[4] = { 0, 0, 0, 0 };
+                hxRegRead(&g, 0x900000E4u, fe, 4);
+                rs2N = i + 1;
+                if (fe[0] == 0x00 && fe[1] == 0x02) {
+                    rs2Ok = 1;
+                    break;
+                }
+            }
+            hxCmd(&g, 0x13, 0x31);
+            hxCmd(&g, 0x0D, 0x10);
+            {
+                uint8_t v[4] = { 0, 0, 0, 0 };
+                for (rl2N = 1; rl2N <= 20; rl2N++) {
+                    hxRegWriteU32(&g, 0x90000048u, 0x000000ECu);
+                    busDelay(nullptr, 1);
+                    hxRegRead(&g, 0x90000048u, v, 4);
+                    if (v[0] == 0xEC && v[1] == 0x01) {
+                        rl2Ok = 1;
+                        break;
+                    }
+                }
+            }
+        }
+        {
+            uint8_t v[4] = { 0, 0, 0, 0 };
+            for (unsigned i = 0; i < 30; i++) {
+                hxRegRead(&g, 0x100006C0u, v, 4);
+                c62 = (unsigned)v[0] | ((unsigned)v[1] << 8);
+                if (v[0] == 0xC0 && v[1] == 0x72 && v[2] == 0 && v[3] == 0) {
+                    reload2 = 1;
+                    break;
+                }
+                IOSleep(10);
+            }
+        }
+        kprintf("zf wf2 rs=%u/%u rl=%u/%u c6=%04x\n", rs2Ok, rs2N, rl2Ok, rl2N, c62);
+        gZf[18] = rs2Ok ? (rs2N | 0x100u) : rs2N;
+        gZf[19] = (rl2Ok ? 0x100u : 0) | rl2N;
+        gZf[20] = (reload2 ? 0x10000u : 0) | c62;
+        if (reload2) {
+            c6 = c62;
+            reload = 2;
+        }
+    }
     gZf[17] = hxReadU32(&g, 0x900000A8u);
     gZfPhase = 16;
     kprintf("zf wg a8=%08x\n", gZf[17]);
     gZf[21] = hxReadU32(&g, 0x10007000u);
     gZfPhase = 17;
     kprintf("zf wh h=%08x\n", gZf[21]);
-    zfWrite(&g, 0x20000000u, gFwImg + 0x25000, 0x1000);
-    gP[4] = zfCompare(&g, 0x20000000u, gFwImg + 0x25000, 0x1000, 256);
-    gP[5] = gZfFirst;
-    zfWrite(&g, 0x10000F00u, gFwImg + 0x25000, 0x1000);
-    gP[6] = zfCompare(&g, 0x10000F00u, gFwImg + 0x25000, 0x1000, 256);
-    gP[7] = gZfFirst;
-    kprintf("zf wi post is=%u/%x f0=%u/%x\n", gP[4], gP[5], gP[6], gP[7]);
     gZf[5] = reload;
     gZf[6] = c6;
     gZfPhase = 18;
@@ -1363,7 +1483,7 @@ static void hxPipeRead(Gpio *g, uint8_t pipe, uint8_t *out, unsigned len) {
     for (unsigned i = 0; i < len; i++) {
         unsigned b = 0;
         for (unsigned k = 0; k < 8; k++) {
-            unsigned pos = (i * 8 + k) + 23;
+            unsigned pos = (i * 8 + k) + gShift;
             b = (b << 1) | ((rx[pos >> 3] >> (7 - (pos & 7))) & 1u);
         }
         out[i] = (uint8_t)b;
@@ -1376,6 +1496,10 @@ static void hxPipeRead(Gpio *g, uint8_t pipe, uint8_t *out, unsigned len) {
 static void mapPoint(unsigned rotate, unsigned x, unsigned y, int *dx, int *dy) {
     unsigned a = x, b = y;
     switch (rotate & 3u) {
+    // diag391 calibration: center/left-top/right-top raw taps came back as
+    // (8270,13370), (730,830), (15440,460), which land on those corners only
+    // with no rotation at all. 90 deg put them on the right edge, which is
+    // also why swipes felt axis-swapped.
     case 0: a = x; b = y; break;
     case 1: a = 25600u - y; b = x; break;
     case 2: a = 16000u - x; b = 25600u - y; break;
@@ -1386,6 +1510,9 @@ static void mapPoint(unsigned rotate, unsigned x, unsigned y, int *dx, int *dy) 
     *dx = (int)((unsigned long long)a * 30480u / spanX);
     *dy = (int)((unsigned long long)b * 20320u / spanY);
 }
+
+static void hwProbe(void);
+static const char *bootArgValue(const char *key);
 
 static void himaxTouchThread(void *, wait_result_t) {
     for (unsigned i = 0; i < 120 && !gZfDone; i++) {
@@ -1409,16 +1536,56 @@ static void himaxTouchThread(void *, wait_result_t) {
     gCpha = 0;
 
     uint8_t v[4] = { 0, 0, 0, 0 };
+    // Stock DTS: spi-cpha, driver forces SPI_MODE_3. Probe (CPOL/CPHA,
+    // sampling position, reply shift) until the FW handshake reads C0 72.
+    unsigned md = 0;
+    {
+        uint8_t t[4] = { 0, 0, 0, 0 };
+        static const unsigned cps[2][2] = { { 0, 0 }, { 1, 1 } };
+        static const unsigned ats[3] = { 0, 1, 2 };
+        for (unsigned m = 0; m < 2 && !md; m++) {
+            for (unsigned a = 0; a < 3 && !md; a++) {
+                for (unsigned sh = 23; sh <= 24 && !md; sh++) {
+                    gCpol = cps[m][0];
+                    gCpha = cps[m][1];
+                    gRxAt = ats[a];
+                    gShift = sh;
+                    hxRegRead(&g, 0x100006C0u, t, 4);
+                    if (t[0] == 0xC0 && t[1] == 0x72) {
+                        md = 1 + m * 10 + a * 2 + (sh - 23);
+                    }
+                }
+                if (!md) {
+                    gShift = 23;
+                }
+            }
+        }
+        if (!md) {
+            gCpol = 0;
+            gCpha = 0;
+            gRxAt = 0;
+            gShift = 23;
+        }
+        kprintf("TSP md m=%u\n", md);
+    }
     unsigned up = 0;
     // The vendor power_on_init polls this register for the reload-done
     // signature after the IC reset; 0x72C0 is the only proof the FW runs.
-    for (unsigned i = 0; i < 60; i++) {
+    for (unsigned i = 0; i < 10; i++) {
         hxRegRead(&g, 0x100006C0u, v, 4);
         if (v[0] == 0xC0 && v[1] == 0x72) {
             up = 1;
             break;
         }
-        busDelay(nullptr, 1000);
+        busDelay(nullptr, 2000);
+    }
+    if (!up) {
+        uint8_t a8p[4] = { 0, 0, 0, 0 }, ptp[4] = { 0, 0, 0, 0 };
+        hxRegRead(&g, 0x900000A8u, a8p, 4);
+        hxRegRead(&g, 0x100004F8u, ptp, 4);
+        if (a8p[0] == 0x05 || ptp[0] == 10) {
+            up = 2;
+        }
     }
     if (!up) {
         uint8_t a8[4] = { 0, 0, 0, 0 }, f0[4] = { 0, 0, 0, 0 }, f4[4] = { 0, 0, 0, 0 };
@@ -1436,18 +1603,7 @@ static void himaxTouchThread(void *, wait_result_t) {
         // Keep watching the event stack without publishing: if a stock FW is
         // alive the count byte moves on touch and the gTx counters carry that
         // into the heartbeat line.
-        for (unsigned frames = 0;; frames++) {
-            uint8_t buf[128];
-            hxPipeRead(&g, 0x30, buf, 128);
-            gTxFrames = frames + 1;
-            gTxLastN = buf[40];
-            gTxSink = native_touch_sink_ready;
-            if (frames < 3) {
-                kprintf("TSP tx f=%u cb=%02x raw=%02x%02x%02x%02x\n",
-                    frames, buf[40], buf[0], buf[1], buf[2], buf[3]);
-            }
-            IOSleep(20);
-        }
+        kprintf("TSP tx nh fallthrough\n");
     }
     hxRegRead(&g, 0x100004F8u, v, 4);
     unsigned maxPt = v[0] ? v[0] : 10;
@@ -1459,37 +1615,182 @@ static void himaxTouchThread(void *, wait_result_t) {
     gTxSink = native_touch_sink_ready;
     kprintf("TSP tx up maxpt=%u rot=%u sink=%u\n", maxPt, rotate & 3u, native_touch_sink_ready);
 
+    hwProbe();
+
+    // diag334: the stack is FW-fed, so the slow 500 kHz bit clock may be
+    // outside its service window. Raise the clock while proving register
+    // round-trips still work, then run the stack tests at that speed.
+    {
+        static const unsigned ladder[3] = { 6, 8, 4 };
+        unsigned ok = 0, used = 0;
+        for (unsigned s = 0; s < 3 && !ok; s++) {
+            gHalfTicks = ladder[s];
+            uint8_t pat[4] = { 0x5A, 0xA5, 0x3C, 0xC3 };
+            uint8_t rb[4] = { 0, 0, 0, 0 };
+            hxRegWrite(&g, 0x20000040u, pat, 4);
+            hxRegReadN(&g, 0x20000040u, rb, 4);
+            ok = rb[0] == 0x5A && rb[1] == 0xA5 && rb[2] == 0x3C && rb[3] == 0xC3;
+            used = gHalfTicks;
+        }
+        if (!ok) {
+            gHalfTicks = 0;
+        }
+        gTlm[5] = gHalfTicks;
+        kprintf("TSP hs t=%u ok=%u\n", used, ok);
+    }
+
+    // diag331: pristine one-shot stack snapshots. Nothing touches pipe 0x30
+    // before these reads; each snapshot samples the INT pin first, then pops
+    // exactly one frame, so the first-ever stack access of the boot is clean.
+    {
+        gLab1[0] = hxReadU32(&g, 0x10000404u);   // fw_ver
+        gLab1[1] = hxReadU32(&g, 0x10000484u);   // fw_cfg
+        gLab1[2] = hxReadU32(&g, 0x10000400u);   // fw_vendor
+        gLab1[3] = hxReadU32(&g, 0x10000408u);   // cus_info
+        gLab1[4] = hxReadU32(&g, 0x10000414u);   // proj_info
+        gLab1[5] = hxReadU32(&g, 0x900000F8u);   // fw_state
+        gLab1[6] = hxReadU32(&g, 0x10000140u);   // fw_dbg_msg
+        gLab1[7] = hxReadU32(&g, 0x10000488u);   // fw_mode_status/chk_irq_edge
+        gLab1[8] = hxReadU32(&g, 0x900000A0u);   // psl
+        gLab4[0] = hxReadU32(&g, 0x1000059Cu);   // info_def_stylus
+        static const unsigned waits[4] = { 0, 5000, 15000, 25000 };
+        for (unsigned dsm = 0; dsm < 4; dsm++) {
+            if (waits[dsm]) {
+                IOSleep(waits[dsm]);
+            }
+            unsigned lo = 0;
+            for (unsigned t = 0; t < 200; t++) {
+                if (!g.getIn(4)) {
+                    lo++;
+                }
+            }
+            uint8_t b[68];
+            hxPipeRead(&g, 0x30, b, 68);
+            unsigned sum = 0, nz = 0;
+            for (unsigned k = 0; k < 68; k++) {
+                sum += b[k];
+                if (b[k]) {
+                    nz++;
+                }
+            }
+            unsigned w0 = ((unsigned)b[0] << 24) | ((unsigned)b[1] << 16) |
+                ((unsigned)b[2] << 8) | b[3];
+            unsigned w1 = ((unsigned)b[4] << 24) | ((unsigned)b[5] << 16) |
+                ((unsigned)b[6] << 8) | b[7];
+            gLab2[dsm] = w0;
+            gLab4[1 + dsm] = nz | (lo << 8);
+            kprintf("TSP os%u w=%08x%08x sum=%u nz=%u lo=%u\n",
+                dsm, w0, w1, sum, nz, lo);
+        }
+        gLab4[5] = hxReadU32(&g, 0x10000700u);
+        gT2 = 1;
+        gTlm[11] = 1;
+    }
+
+    g.setMode(4, 0);
+    g.setDirIn(4);
     int ids[10], xs[10], ys[10];
     unsigned frames = 0, reports = 0, contacts = 0;
-    const unsigned infoSize = (maxPt + maxPt / 4 + 2) * 4;
+    static unsigned lastInt;
+    lastInt = g.getIn(4);
+    {
+        // One-shot read-latency probe plus breadcrumbs.
+        uint64_t t0 = 0, t1 = 0;
+        uint8_t lv[4] = { 0, 0, 0, 0 };
+        __asm__ volatile("isb; mrs %0, cntpct_el0" : "=r"(t0));
+        hxRegRead(&g, 0x900000A8u, lv, 4);
+        __asm__ volatile("isb; mrs %0, cntpct_el0" : "=r"(t1));
+        uint64_t tf = 0;
+        __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(tf));
+        kprintf("TSP ml t=%u/%u a8=%02x\n",
+            tf ? (unsigned)((t1 - t0) * 1000000u / tf) : 0u, (unsigned)(t1 - t0), lv[0]);
+    }
+    const unsigned stylus = (hxReadU32(&g, 0x1000059Cu) >> 24) & 0xFFu;
+    const unsigned infoSize = stylus ? 68u : 56u;
+    kprintf("TSP sz styl=%u len=%u\n", stylus, infoSize);
     bool down = false;
+    lastInt = g.getIn(4);
     for (;;) {
         uint8_t buf[128];
-        hxPipeRead(&g, 0x30, buf, infoSize);
-        {
+        for (unsigned k = 0; k < 128; k++) {
+            buf[k] = 0;
+        }
+        // IRQ-gated pop: read one frame only while the INT pin is asserted
+        // (active low), the way the vendor handler consumes the stack,
+        // instead of hammering it between events.
+        unsigned lvl = g.getIn(4);
+        if (lvl != lastInt) {
+            lastInt = lvl;
+            gIntEdges++;
+        }
+        bool popped = false;
+        if (lvl == 0) {
             unsigned s0 = 0;
+            hxPipeRead(&g, 0x30, buf, infoSize);
+            popped = true;
             for (unsigned k = 0; k < infoSize; k++) {
                 s0 += buf[k];
             }
             if (!s0) {
-                hxPipeRead(&g, 0x30, buf, infoSize);
+                // diag333: the stack pipe yields all-zero frames, so also
+                // fetch the DSRAM event window and use it when it carries data.
+                uint8_t db[68];
+                hxRegReadN(&g, 0x10000700u, db, 68);
+                unsigned s1 = 0;
+                for (unsigned k = 0; k < 68; k++) {
+                    s1 += db[k];
+                    buf[k] = db[k];
+                }
+                if (s1) {
+                    gRnz++;
+                }
+            } else {
+                gRnz++;
             }
+        } else {
+            busDelay(nullptr, 500);
         }
-        // Vendor himax_parse_report_data: the byte after the coordinate block
-        // is the point count in its low nibble; 0xFF and 0 mean "no contact".
+        // Mainline hx83112b/hx83102J event layout: the frame sums to 0 mod
+        // 256, point count sits at len-16 (0xFF = none), x/y big endian.
+        unsigned cks = 0;
+        for (unsigned k = 0; k < infoSize; k++) {
+            cks += buf[k];
+        }
         unsigned count = 0;
-        const uint8_t countByte = buf[maxPt * 4];
-        if (countByte != 0xFF) {
-            count = countByte & 0x0Fu;
+        const uint8_t countByte = buf[infoSize - 16];
+        if ((cks & 0xFF) == 0 && countByte != 0xFF) {
+            const unsigned c = countByte & 0x0Fu;
+            count = c <= maxPt ? c : 0;
         }
-        if (count > maxPt) {
-            count = maxPt;
+        // First frame that passes the full event validation: dump the raw 56
+        // bytes once so the layout can be confirmed against the mainline one.
+        static unsigned evDumped;
+        if (!evDumped && (cks & 0xFF) == 0 && count > 0) {
+            evDumped = 1;
+            kprintf("TSP ev0 %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x\n",
+                (unsigned)buf[0] | ((unsigned)buf[1] << 8) | ((unsigned)buf[2] << 16) | ((unsigned)buf[3] << 24),
+                (unsigned)buf[4] | ((unsigned)buf[5] << 8) | ((unsigned)buf[6] << 16) | ((unsigned)buf[7] << 24),
+                (unsigned)buf[8] | ((unsigned)buf[9] << 8) | ((unsigned)buf[10] << 16) | ((unsigned)buf[11] << 24),
+                (unsigned)buf[12] | ((unsigned)buf[13] << 8) | ((unsigned)buf[14] << 16) | ((unsigned)buf[15] << 24),
+                (unsigned)buf[16] | ((unsigned)buf[17] << 8) | ((unsigned)buf[18] << 16) | ((unsigned)buf[19] << 24),
+                (unsigned)buf[20] | ((unsigned)buf[21] << 8) | ((unsigned)buf[22] << 16) | ((unsigned)buf[23] << 24),
+                (unsigned)buf[24] | ((unsigned)buf[25] << 8) | ((unsigned)buf[26] << 16) | ((unsigned)buf[27] << 24),
+                (unsigned)buf[28] | ((unsigned)buf[29] << 8) | ((unsigned)buf[30] << 16) | ((unsigned)buf[31] << 24),
+                (unsigned)buf[32] | ((unsigned)buf[33] << 8) | ((unsigned)buf[34] << 16) | ((unsigned)buf[35] << 24),
+                (unsigned)buf[36] | ((unsigned)buf[37] << 8) | ((unsigned)buf[38] << 16) | ((unsigned)buf[39] << 24),
+                (unsigned)buf[40] | ((unsigned)buf[41] << 8) | ((unsigned)buf[42] << 16) | ((unsigned)buf[43] << 24),
+                (unsigned)buf[44] | ((unsigned)buf[45] << 8) | ((unsigned)buf[46] << 16) | ((unsigned)buf[47] << 24),
+                (unsigned)buf[48] | ((unsigned)buf[49] << 8) | ((unsigned)buf[50] << 16) | ((unsigned)buf[51] << 24),
+                (unsigned)buf[52] | ((unsigned)buf[53] << 8) | ((unsigned)buf[54] << 16) | ((unsigned)buf[55] << 24),
+                (unsigned)buf[56] | ((unsigned)buf[57] << 8) | ((unsigned)buf[58] << 16) | ((unsigned)buf[59] << 24),
+                (unsigned)buf[60] | ((unsigned)buf[61] << 8) | ((unsigned)buf[62] << 16) | ((unsigned)buf[63] << 24));
         }
         unsigned n = 0;
         for (unsigned i = 0; i < count; i++) {
             const unsigned x = ((unsigned)buf[i * 4] << 8) | buf[i * 4 + 1];
             const unsigned y = ((unsigned)buf[i * 4 + 2] << 8) | buf[i * 4 + 3];
-            if (x == 0 || y == 0 || x > 16000u || y > 25600u) {
+            if (x == 0 || y == 0 || x == 0xFFFFu || y == 0xFFFFu ||
+                x > 16000u || y > 25600u) {
                 continue;
             }
             ids[n] = (int)i;
@@ -1503,7 +1804,7 @@ static void himaxTouchThread(void *, wait_result_t) {
                 contacts++;
                 down = true;
             }
-        } else if (down) {
+        } else if (down && popped) {
             native_touch_publish(0, ids, xs, ys);
             reports++;
             down = false;
@@ -1518,7 +1819,12 @@ static void himaxTouchThread(void *, wait_result_t) {
         gTxReports = reports;
         gTxLastN = n;
         gTxSink = native_touch_sink_ready;
-        if ((frames % 2000) == 0) {
+        static unsigned tickAcc;
+        if (++tickAcc >= 2000) {
+            tickAcc = 0;
+            gTkCnt++;
+            gTlm[0] = frames;
+            kprintf("TSP tk f=%u\n", frames);
             uint8_t ch[4] = { 0, 0, 0, 0 }, pt[4] = { 0, 0, 0, 0 }, ie[4] = { 0, 0, 0, 0 };
             uint8_t mk[4] = { 0, 0, 0, 0 }, a8[4] = { 0, 0, 0, 0 }, f0[4] = { 0, 0, 0, 0 };
             uint8_t id[4] = { 0, 0, 0, 0 }, buf2[128];
@@ -1550,9 +1856,10 @@ static void himaxTouchThread(void *, wait_result_t) {
             // Fast burst: the stack may be a mailbox that empties quickly.
             unsigned nz = 0, maxSum = 0, firstW = 0, firstW2 = 0, excB = 0;
             unsigned cbW = 0, cbW2 = 0;
+            unsigned edges = gIntEdges;
             {
-                uint8_t b3[64];
-                for (unsigned i = 0; i < 200; i++) {
+                uint8_t b3[128];
+                for (unsigned i = 0; i < 50; i++) {
                     hxPipeRead(&g, 0x30, b3, infoSize);
                     unsigned s = 0;
                     bool same = true;
@@ -1585,33 +1892,112 @@ static void himaxTouchThread(void *, wait_result_t) {
                     }
                 }
             }
-            // Pipe sweep: find any pipe that returns non-zero bytes, in case
-            // this FW parks reports outside the configured event stack.
-            unsigned bestPipe = 0xFF, bestSum = 0;
+            // diag333: live sweep of the candidate DSRAM event windows, so a
+            // real touch moves these statistics in the printed summary.
             {
-                uint8_t b3[16];
-                for (unsigned p = 0; p < 0x80; p++) {
-                    hxPipeRead(&g, (uint8_t)p, b3, 8);
-                    unsigned s = 0;
-                    for (unsigned k = 0; k < 8; k++) {
-                        s += b3[k];
+                uint8_t w7[64];
+                unsigned tnz = 0, td0 = 0, td1 = 0;
+                for (unsigned c = 0; c < 3; c++) {
+                    unsigned chunk = c < 2 ? 64u : 52u;
+                    hxRegReadN(&g, 0x10000700u + c * 64u, w7, chunk);
+                    for (unsigned k = 0; k < chunk; k++) {
+                        if (w7[k]) {
+                            tnz++;
+                        }
                     }
-                    if (s > bestSum) {
-                        bestSum = s;
-                        bestPipe = p;
-                    }
-                }
-                for (unsigned p = 0xD0; p < 0xE0; p++) {
-                    hxPipeRead(&g, (uint8_t)p, b3, 8);
-                    unsigned s = 0;
-                    for (unsigned k = 0; k < 8; k++) {
-                        s += b3[k];
-                    }
-                    if (s > bestSum) {
-                        bestSum = s;
-                        bestPipe = p;
+                    if (c == 0) {
+                        td0 = ((unsigned)w7[0] << 24) | ((unsigned)w7[1] << 16) |
+                            ((unsigned)w7[2] << 8) | w7[3];
+                        td1 = ((unsigned)w7[4] << 24) | ((unsigned)w7[5] << 16) |
+                            ((unsigned)w7[6] << 8) | w7[7];
                     }
                 }
+                gLab5[0] = tnz;
+                gLab5[1] = td0;
+                gLab5[2] = td1;
+                uint8_t w6[16];
+                hxRegReadN(&g, 0x100006F0u, w6, 16);
+                unsigned n6 = 0;
+                for (unsigned k = 0; k < 16; k++) {
+                    if (w6[k]) {
+                        n6++;
+                    }
+                }
+                gLab5[3] = n6;
+                gLab5[4] = ((unsigned)w6[0] << 24) | ((unsigned)w6[1] << 16) |
+                    ((unsigned)w6[2] << 8) | w6[3];
+                uint8_t wa3[32];
+                hxRegReadN(&g, 0x10000A00u, wa3, 32);
+                unsigned na = 0;
+                for (unsigned k = 0; k < 32; k++) {
+                    if (wa3[k]) {
+                        na++;
+                    }
+                }
+                gLab5[5] = na;
+                gLab5[6] = ((unsigned)wa3[0] << 24) | ((unsigned)wa3[1] << 16) |
+                    ((unsigned)wa3[2] << 8) | wa3[3];
+            }
+            unsigned bestPipe = 0xFF, bestSum = 0;
+            // Three-window probe of the 0x90060000 buffer: 0x00/0x40/0x80.
+            {
+                uint8_t wq[64];
+                hxRegReadN(&g, 0x90060000u, wq, 56);
+                unsigned sA = 0;
+                for (unsigned i = 0; i < 56; i++) {
+                    sA += wq[i];
+                }
+                unsigned cA = wq[52];
+                unsigned kA = (sA & 0xFF) == 0 ? 1u : 0u;
+                gAb[5] = ((unsigned)wq[0] << 24) | ((unsigned)wq[1] << 16) |
+                    ((unsigned)wq[2] << 8) | wq[3];
+                hxRegReadN(&g, 0x90060040u, wq, 56);
+                unsigned sB = 0;
+                for (unsigned i = 0; i < 56; i++) {
+                    sB += wq[i];
+                }
+                unsigned cB = wq[52];
+                unsigned kB = (sB & 0xFF) == 0 ? 1u : 0u;
+                hxRegReadN(&g, 0x90060080u, wq, 56);
+                unsigned sC = 0;
+                for (unsigned i = 0; i < 56; i++) {
+                    sC += wq[i];
+                }
+                unsigned cC = wq[52];
+                unsigned kC = (sC & 0xFF) == 0 ? 1u : 0u;
+                gAb[0] = sA;
+                gAb[1] = sB;
+                gAb[2] = sC;
+                gAb[3] = (cA & 0xFF) | ((kA & 1u) << 8) | (((cB & 0xFF) | ((kB & 1u) << 8)) << 16);
+                gAb[4] = cC | ((kC & 1u) << 8);
+            }
+            // Variant A: HX83100-official path, AHB window at 0x90060000.
+            unsigned sumA = 0, firstA = 0;
+            {
+                uint8_t wa[128];
+                hxCmd(&g, 0x13, 0x31);
+                hxCmd(&g, 0x0D, 0x10);
+                hxRegReadN(&g, 0x90060000u, wa, infoSize);
+                for (unsigned i = 0; i < infoSize; i++) {
+                    sumA += wa[i];
+                }
+                firstA = ((unsigned)wa[0] << 24) | ((unsigned)wa[1] << 16) |
+                    ((unsigned)wa[2] << 8) | wa[3];
+            }
+            // Variant B: HX83112 path, burst off, pipe 0x30, burst on.
+            unsigned sumB = 0, firstB = 0;
+            {
+                uint8_t wb[128];
+                hxCmd(&g, 0x13, 0x00);
+                hxCmd(&g, 0x0D, 0x00);
+                hxPipeRead(&g, 0x30, wb, infoSize);
+                hxCmd(&g, 0x13, 0x31);
+                hxCmd(&g, 0x0D, 0x10);
+                for (unsigned i = 0; i < infoSize; i++) {
+                    sumB += wb[i];
+                }
+                firstB = ((unsigned)wb[0] << 24) | ((unsigned)wb[1] << 16) |
+                    ((unsigned)wb[2] << 8) | wb[3];
             }
             // One-shot post-boot experiments from the vendor table: idle
             // disable (para 0x17 -> 0x10000488), PSL reset (0x900000A0), and
@@ -1686,10 +2072,13 @@ static void himaxTouchThread(void *, wait_result_t) {
             gTlm[13] = firstW;
             gTlm[14] = firstW2;
             gTlm[15] = excB;
-            gTlm[8] = mk[0];
             gTlm[9] = i1;
             gTlm[10] = cbW;
-            gTlm[12] = cbW2;
+            gTlm[12] = edges;
+            gTlm[5] = gCpol | (gCpha << 1) | (gRxAt << 2) | (gShift << 4);
+            gTlm[13] = (sumA << 16) | (firstA & 0xFFFFu);
+            gTlm[14] = (sumB << 16) | (firstB & 0xFFFFu);
+            gTlm[15] = firstA;
             kprintf("TSP tq f=%u cb=%02x sm=%u/%u a8=%02x kh=%03x a8h=%08x rx=%u tx=%u pt=%u i1=%u\n",
                 frames, count, sum, sum2, a8[0], gTlm[11], gTlm[12], ch[2], ch[3], pt[0], i1);
             kprintf("TSP tq2 raw=%02x%02x%02x%02x%02x%02x%02x%02x b=%02x%02x%02x%02x%02x%02x%02x%02x f0=%02x%02x%02x%02x\n",
@@ -1703,6 +2092,10 @@ static void himaxTouchThread(void *, wait_result_t) {
 }
 
 static void startHimaxTouch(void) {
+    if (gSpi3Attached) {
+        kprintf("tsp enter spi3 skip\n");
+        return;
+    }
     thread_t thread = nullptr;
     if (kernel_thread_start(himaxTouchThread, nullptr, &thread) == KERN_SUCCESS) {
         thread_deallocate(thread);
@@ -2100,6 +2493,43 @@ extern "C" vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
 // transfers of up to 32 bytes per packet with CS held across packets.
 static volatile uint32_t *s3;
 static uint32_t s3cmd;
+static unsigned gS3Post;   // diag345: settle delay after the done poll, microseconds
+static unsigned gS3Mode;   // 0 poll 0x20, 1 poll CMD.ACT clear, 2 +RESUME, 4 PAUSE_EN hold
+static unsigned gS3DbgStat; // diag357: status snapshot of the first mode-4 packet
+static unsigned gS3St, gS3S20, gS3Wait;
+static unsigned gS3Err;     // diag357: timed-out / paused transfer count
+static unsigned gHw7[8];   // diag346: completion-mode sweep matches
+static unsigned gHw8[8];   // diag360: CS-held read/write suite matches
+
+// diag347: automatic BCB + reset so a test boot returns to fastboot without keys.
+extern "C" int native_ufs_bcb (const char *) __attribute__((weak_import));
+struct processor;   // opaque; cpu_to_processor's C-linkage return type below
+static char gBcb[32];
+static int gAutoMode = -1;   // TOPRGU reboot-mode value written before reset
+static unsigned gBcbDelay;
+static bool gBcbDone;
+
+static void systemReset(void) {
+    // PSCI SYSTEM_RESET returns unmapped on this platform; use MTK's TOPRGU
+    // watchdog software-reset instead (mainline mtk_wdt.c: WDT_SWRST=0x14,
+    // key 0x1209; DT watchdog@1c007000).
+    vm_offset_t wd = ml_io_map (0x1C007000ULL, 0x1000);
+    if (!wd) {
+        kprintf ("TSP wdt nomap\n");
+        return;
+    }
+    volatile uint32_t *p = reinterpret_cast<volatile uint32_t *>(wd);
+    if (gAutoMode >= 0) {
+        uint32_t r = (p[0x24 / 4] & ~0xfu) | (unsigned)(gAutoMode & 0xf);
+        p[0x24 / 4] = r;
+        __asm__ volatile("dsb sy" ::: "memory");
+        kprintf ("TSP mode=%d reg=%08x\n", gAutoMode, p[0x24 / 4]);
+    }
+    kprintf ("TSP wdt mode=%08x\n", p[0x00 / 4]);
+    p[0x14 / 4] = 0x1209;
+    __asm__ volatile("dsb sy" ::: "memory");
+    kprintf ("TSP wdt sent\n");
+}
 
 static void s3wr(unsigned off, uint32_t v) {
     s3[off / 4] = v;
@@ -2111,13 +2541,30 @@ static int s3transfer(const uint8_t *tx, uint8_t *rx, unsigned length) {
     if (!length || length > 519) {
         return -1;
     }
-    s3wr(0x18, s3cmd | (1u << 7));
+    // diag358: only reads hold CS across packets. The HX slave streams a
+    // reply only if CS stays low, but its ZF write path aborts/latches up
+    // when the clock pauses mid message (diag357: chip went silent after
+    // the first held 512-byte block). Writes therefore keep the per-packet
+    // ACT flow that diag356 proved can download the firmware image.
+    // diag361: reads hold CS across packets; writes pace each packet with a
+    // fixed transfer-time delay. STATUS0 bit1 works as a pause flag but the
+    // finish flags (0x1c/0x20) latch, so they cannot pace writes: polling
+    // them returned immediately, the next CFG1 write landed mid-packet and
+    // the write stopped after ~24 bytes.
+    const bool hold = (gS3Mode == 6 && rx != nullptr);
+    const bool fixedPace = (gS3Mode == 6 && rx == nullptr);
+    const bool poll20 = (gS3Mode == 0 || gS3Mode == 3);
+    if (hold) {
+        s3wr(0x18, s3cmd | 0x10u);
+    } else {
+        s3wr(0x18, s3cmd);
+    }
     for (unsigned off = 0; off < length;) {
         unsigned n = length - off;
         if (n > 32) {
             n = 32;
         }
-        s3wr(0x04, (s3rd(0x04) & 0xffu) | ((n - 1) << 16));
+        s3wr(0x04, (s3rd(0x04) & ~(0x3ffu << 16)) | ((n - 1) << 16));
         s3wr(0x68, 0);
         for (unsigned i = 0; i < n; i += 4) {
             uint32_t v = 0;
@@ -2126,19 +2573,53 @@ static int s3transfer(const uint8_t *tx, uint8_t *rx, unsigned length) {
             }
             s3wr(0x10, v);
         }
-        s3wr(0x18, s3cmd | (1u << 7) | 1u);
+        uint32_t cmd = s3cmd;
+        if (hold) {
+            cmd |= 0x10u | (off ? 2u : 1u);
+        } else if (gS3Mode >= 2 && gS3Mode != 4 && off != 0) {
+            cmd |= 2u;   // RESUME: continue the message, CS held
+        } else {
+            cmd |= 1u;   // ACT
+        }
+        s3wr(0x18, cmd);
         unsigned wait = 0;
-        for (; wait < 5000 && !s3rd(0x20); wait++) {
-            IODelay(1);
+        if (hold) {
+            for (; wait < 5000 && !(s3rd(0x1c) & 2u); wait++) {
+                IODelay(1);
+            }
+        } else if (fixedPace) {
+            // ~1 MHz SCK: n bytes take 8*n us. Wait that long plus margin so
+            // the next packet's CFG1/FIFO writes never land mid packet.
+            IODelay(n * 8u + 40u);
+        } else if (poll20) {
+            for (; wait < 5000 && !s3rd(0x20); wait++) {
+                IODelay(1);
+            }
+        } else {
+            for (; wait < 5000 && (s3rd(0x18) & 1u); wait++) {
+                IODelay(1);
+            }
         }
         if (wait == 5000) {
+            gS3Err++;
             s3wr(0x18, s3cmd);
             return -2;
         }
+        if (hold && !gS3DbgStat) {
+            gS3DbgStat = 1;
+            gS3St = s3rd(0x1c);
+            gS3S20 = s3rd(0x20);
+            gS3Wait = wait;
+            kprintf("TSP s3st st=%08x s20=%08x w=%u\n", gS3St, gS3S20, wait);
+        }
         uint32_t status = s3rd(0x1c);
-        if (status & 2u) {
+        if (!hold && !fixedPace && (status & 2u)) {
+            gS3Err++;
             s3wr(0x18, s3cmd);
             return -3;
+        }
+        if (gS3Post) {
+            IODelay(gS3Post);
         }
         for (unsigned i = 0; i < n; i += 4) {
             uint32_t v = s3rd(0x14);
@@ -2150,8 +2631,625 @@ static int s3transfer(const uint8_t *tx, uint8_t *rx, unsigned length) {
         }
         off += n;
     }
-    s3wr(0x18, s3cmd);
+    if (hold) {
+        // mainline mtk_spi_set_cs(disable): drop PAUSE_EN so CS rises, then
+        // reset the controller (RST pulse) before the next message.
+        s3wr(0x18, s3cmd);
+        s3wr(0x18, s3cmd | 4u);
+        s3wr(0x18, s3cmd);
+    } else {
+        // diag359: the ACT path needs the same reset. STATUS0/0x20 stay
+        // latched otherwise, so the next message raced a still-running one
+        // and its first packets were lost.
+        s3wr(0x18, s3cmd);
+        s3wr(0x18, s3cmd | 4u);
+        s3wr(0x18, s3cmd);
+    }
     return 0;
+}
+
+static volatile unsigned gHwDone;
+// diag341: sample INT (GPIO4) and pop the FW event stack over SPI3 while the
+// user touches the panel; the counters are reprinted in every summary.
+static void spi3EventThread(void *, wait_result_t) {
+    Gpio g;
+    if (!g.open()) {
+        return;
+    }
+    g.setMode(4, 0);
+    g.setDirIn(4);
+    // diag387: the touch INT is a short pulse; polling the pin misses nearly
+    // every report. MT6835 maps GPIO4 to EINT4 in instance 2 (eint-s at
+    // 0x11DE0000, pins table "4 2 4 1"), whose status register latches the
+    // falling edge until acked. Poll that instead (generic mtk-eint regs).
+    vm_offset_t eintMap = ml_io_map(0x11DE0000ULL, 0x1000);
+    volatile uint32_t *eint = reinterpret_cast<volatile uint32_t *>(eintMap);
+    const uint32_t eintBit = 1u << 4;
+    if (eint) {
+        eint[0x0C0 / 4] = eintBit;         // mask
+        eint[0x1C0 / 4] = eintBit;         // edge sensitive
+        eint[0x380 / 4] = eintBit;         // falling edge
+        eint[0x400 / 4] = 0xffffffffu;     // domain enable, port 0
+        eint[0x040 / 4] = eintBit;         // ack stale
+        eint[0x100 / 4] = eintBit;         // unmask
+    }
+    unsigned rotate = 1;
+    PE_parse_boot_argn("touch-rotate", &rotate, sizeof(rotate));
+    const unsigned infoSize = 68;
+    static int ids[16], xs[16], ys[16];
+    unsigned frames = 0, reports = 0;
+    bool down = false;
+    uint64_t lastTouchNs = 0;
+    uint8_t f[68];
+    unsigned prev = 1;
+    for (;;) {
+        uint64_t nowTicks = 0, nowNs = 0;
+        clock_get_uptime(&nowTicks);
+        absolutetime_to_nanoseconds(nowTicks, &nowNs);
+        unsigned v;
+        if (eint) {
+            // diag392: the controller either pulses INT (short edge, kept in
+            // EINT STAT) or holds it low until the stack is drained. Draining
+            // on the edge alone stalled the stack: the FW re-pulsed at 10 Hz
+            // and replayed one frame for 40 s. Pop while either says "data
+            // pending", and ack the edge as soon as it is seen.
+            const unsigned latch = (eint[0] & eintBit) ? 1u : 0u;
+            if (latch) {
+                eint[0x040 / 4] = eintBit;
+                gEvLowSamples++;
+            }
+            const unsigned pinHigh = g.getIn(4) ? 1u : 0u;
+            if (!pinHigh && !latch) {
+                gEvPinLow++;
+            }
+            v = (pinHigh && !latch) ? 1u : 0u;
+        } else {
+            v = g.getIn(4) ? 1u : 0u;
+            if (!v) {
+                gEvLowSamples++;
+            }
+        }
+        // The HX event stack reports on state changes, not at the report
+        // rate: during a hold or slow swipe the frames are sparse. A 50 ms
+        // silence released mid-gesture (taps only, no swipes); 300 ms keeps
+        // a gesture alive while staying below iOS's ~500 ms long-press.
+        if (down && lastTouchNs != 0 && nowNs > lastTouchNs + 300000000ULL) {
+            native_touch_publish(0, ids, xs, ys);
+            reports++;
+            down = false;
+            gTxReports = reports;
+            gTxLastN = 0;
+            kprintf("TSP p up t=%u\n", (unsigned)(nowNs / 1000000000ULL));
+        }
+        if (prev && !v) {
+            gEvLow++;
+        }
+        prev = v;
+        if (v) {
+            IOSleep(2);
+            continue;
+        }
+        // INT is a level: pop while the controller holds it low, one frame per
+        // loop, the way the vendor handler drains the stack during a touch.
+        // diag366: throttle to ~140 Hz. Each pop is a ~0.7 ms SPI message, so
+        // the unthrottled loop (IOSleep(1)) ran the only core at >60% and the
+        // userspace watchdog killed launchd (panic: initproc exited) as soon
+        // as a finger kept INT low.
+        for (unsigned i = 0; i < infoSize; i++) {
+            f[i] = 0;
+        }
+        hxPipeRead(&g, 0x30, f, infoSize);
+        unsigned nz = 0;
+        for (unsigned i = 0; i < infoSize; i++) {
+            if (f[i]) {
+                nz++;
+            }
+        }
+        if (nz) {
+            gEvNz += nz;
+            if (!gEvF0) {
+                gEvF0 = ((unsigned)f[0] << 24) | ((unsigned)f[1] << 16) |
+                    ((unsigned)f[2] << 8) | f[3];
+                gEvF1 = ((unsigned)f[4] << 24) | ((unsigned)f[5] << 16) |
+                    ((unsigned)f[6] << 8) | f[7];
+            }
+        }
+        gEvFrames++;
+        unsigned cks = 0;
+        bool blank = true;
+        for (unsigned i = 0; i < infoSize; i++) {
+            cks += f[i];
+            if (f[i] != 0xFF) {
+                blank = false;
+            }
+        }
+        unsigned count = 0;
+        const uint8_t cb = f[infoSize - 16];
+        // The vendor parser treats a point-count byte of 0xFF as "no touch"
+        // and 0xFF count with a valid checksum is the FW's leave frame; an
+        // empty stack read is all 0xFF (no coordinates, checksum not zero).
+        // Rejecting every 0xFF count dropped the leave frames and merged
+        // consecutive taps into one held drag; the 300 ms watchdog is now
+        // only the fallback when the FW sends nothing at all.
+        const bool validFrame = ((cks & 0xFF) == 0 && !blank);
+        if (validFrame && cb != 0xFF) {
+            const unsigned c = cb & 0x0Fu;
+            count = c <= 10 ? c : 0;
+        }
+        unsigned n = 0;
+        const unsigned x_raw0 = ((unsigned)f[0] << 8) | f[1];
+        const unsigned y_raw0 = ((unsigned)f[2] << 8) | f[3];
+        for (unsigned i = 0; i < count; i++) {
+            const unsigned x = ((unsigned)f[i * 4] << 8) | f[i * 4 + 1];
+            const unsigned y = ((unsigned)f[i * 4 + 2] << 8) | f[i * 4 + 3];
+            if (x == 0 || y == 0 || x == 0xFFFFu || y == 0xFFFFu ||
+                x > 16000u || y > 25600u) {
+                continue;
+            }
+            ids[n] = (int)i;
+            mapPoint(rotate, x, y, &xs[n], &ys[n]);
+            n++;
+        }
+        const bool newContact = (n > 0 && !down);
+        if (n) {
+            native_touch_publish(n, ids, xs, ys);
+            reports++;
+            down = true;
+            lastTouchNs = nowNs;
+            if (n == 1 && newContact) {
+                // diag389: log the raw and mapped finger so the corner-tap
+                // calibration can fit the panel's affine mapping exactly.
+                kprintf("TSP p dn rx=%u ry=%u dx=%d dy=%d t=%u\n",
+                    x_raw0, y_raw0, xs[0], ys[0], (unsigned)(nowNs / 1000000000ULL));
+            }
+        } else if (down && validFrame) {
+            native_touch_publish(0, ids, xs, ys);
+            reports++;
+            down = false;
+            kprintf("TSP p upf t=%u\n", (unsigned)(nowNs / 1000000000ULL));
+        }
+        frames++;
+        gTxFrames = frames;
+        gTxReports = reports;
+        gTxLastN = n;
+        gTxSink = native_touch_sink_ready;
+        static unsigned evDumps;
+        unsigned evDumpCount = 0;
+        PE_parse_boot_argn("touch-debug", &evDumpCount, sizeof(evDumpCount));
+        // diag390: dump the whole 68-byte frame for the first N downs while
+        // touch-debug=N, so known positions (center vs corner) reveal which
+        // bytes carry the coordinates.
+        if (evDumpCount && evDumps < evDumpCount) {
+            evDumps++;
+            kprintf("TSP sp%u %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x\n",
+                    evDumps,
+                    (unsigned)f[0] | ((unsigned)f[1] << 8) | ((unsigned)f[2] << 16) | ((unsigned)f[3] << 24),
+                    (unsigned)f[4] | ((unsigned)f[5] << 8) | ((unsigned)f[6] << 16) | ((unsigned)f[7] << 24),
+                    (unsigned)f[8] | ((unsigned)f[9] << 8) | ((unsigned)f[10] << 16) | ((unsigned)f[11] << 24),
+                    (unsigned)f[12] | ((unsigned)f[13] << 8) | ((unsigned)f[14] << 16) | ((unsigned)f[15] << 24),
+                    (unsigned)f[16] | ((unsigned)f[17] << 8) | ((unsigned)f[18] << 16) | ((unsigned)f[19] << 24),
+                    (unsigned)f[20] | ((unsigned)f[21] << 8) | ((unsigned)f[22] << 16) | ((unsigned)f[23] << 24),
+                    (unsigned)f[24] | ((unsigned)f[25] << 8) | ((unsigned)f[26] << 16) | ((unsigned)f[27] << 24),
+                    (unsigned)f[28] | ((unsigned)f[29] << 8) | ((unsigned)f[30] << 16) | ((unsigned)f[31] << 24),
+                    (unsigned)f[32] | ((unsigned)f[33] << 8) | ((unsigned)f[34] << 16) | ((unsigned)f[35] << 24),
+                    (unsigned)f[36] | ((unsigned)f[37] << 8) | ((unsigned)f[38] << 16) | ((unsigned)f[39] << 24),
+                    (unsigned)f[40] | ((unsigned)f[41] << 8) | ((unsigned)f[42] << 16) | ((unsigned)f[43] << 24),
+                    (unsigned)f[44] | ((unsigned)f[45] << 8) | ((unsigned)f[46] << 16) | ((unsigned)f[47] << 24),
+                    (unsigned)f[48] | ((unsigned)f[49] << 8) | ((unsigned)f[50] << 16) | ((unsigned)f[51] << 24),
+                    (unsigned)f[52] | ((unsigned)f[53] << 8) | ((unsigned)f[54] << 16) | ((unsigned)f[55] << 24),
+                    (unsigned)f[56] | ((unsigned)f[57] << 8) | ((unsigned)f[58] << 16) | ((unsigned)f[59] << 24),
+                    (unsigned)f[60] | ((unsigned)f[61] << 8) | ((unsigned)f[62] << 16) | ((unsigned)f[63] << 24),
+                    (unsigned)f[64] | ((unsigned)f[65] << 8) | ((unsigned)f[66] << 16) | ((unsigned)f[67] << 24));
+        }
+        // diag392: a frame that repeats the same finger position was replayed
+        // for minutes in diag391 while the panel was tapped elsewhere. Track
+        // the run so the log shows whether the FW is stalled or the user is
+        // simply holding still.
+        static uint8_t sameXY[8];
+        static unsigned sameN, sameRun;
+        const bool samePos = (n > 0 && n == sameN && f[0] == sameXY[0] &&
+            f[1] == sameXY[1] && f[2] == sameXY[2] && f[3] == sameXY[3]);
+        if (samePos) {
+            sameRun++;
+        } else {
+            sameRun = 0;
+            for (unsigned i = 0; i < 8; i++) {
+                sameXY[i] = f[i];
+            }
+        }
+        sameN = n;
+        if (sameRun && (sameRun % 200) == 0) {
+            kprintf("TSP stuck r=%u t=%u\n", sameRun, (unsigned)(nowNs / 1000000000ULL));
+        }
+        if (frames <= 6 || (frames % 200) == 0) {
+            kprintf("TSP sp3 f=%u cnt=%u n=%u r=%02x%02x%02x%02x%02x%02x%02x%02x\n",
+                frames, count, n, f[0], f[1], f[2], f[3], f[4], f[5], f[6], f[7]);
+        }
+        // diag386: INT is level while the stack holds data; sleeping 6 ms
+        // after every frame missed most of a movement burst. Read data
+        // frames back-to-back and throttle only on an empty read.
+        const bool emptyFrame = (f[0] == 0xFF && f[1] == 0xFF && f[2] == 0xFF);
+        IOSleep(emptyFrame ? 6 : 1);
+    }
+}
+// diag338: the persistent log is a ring, so the one-shot matrix result is
+// reprinted in every summary.
+static unsigned gHw2Pad, gHw2Cpha, gHw2Pol, gHw2Rb, gHw2C6, gHw2OkCount;
+static unsigned gHw3[8];   // diag339: identity reads over the working SPI3 path
+static unsigned gHw5[8];   // diag343: multi-packet transfer match counts
+static unsigned gHw6[8];   // diag345: settle-delay sweep results
+// diag359: one pass of the read/write suite; out[] = matches for
+// 16/32/64/68/71-byte round trips, event-stack non-zero bytes, and the
+// 16-byte-slice readback of a 71-byte write (write truncation detector).
+static void hwSuite(Gpio *g, const char *tag, unsigned *out) {
+    // diag362: write a known 128-byte pattern with single-packet messages,
+    // then read it back at several lengths. This isolates the read path: a
+    // wrong m here means the read lost bytes, not the write.
+    uint8_t pat[128];
+    for (unsigned i = 0; i < 128; i++) {
+        pat[i] = (uint8_t)(0x6Du ^ (i * 3u + 11u));
+    }
+    for (unsigned o = 0; o < 128; o += 16) {
+        hxRegWrite(g, 0x20000800u + o, pat + o, 16);
+    }
+    static const unsigned lens[5] = { 16, 32, 64, 68, 71 };
+    for (unsigned li = 0; li < 5; li++) {
+        unsigned L = lens[li];
+        uint8_t got[128];
+        hxRegReadN(g, 0x20000800u, got, L);
+        unsigned m = 0;
+        for (unsigned i = 0; i < L; i++) {
+            if (got[i] == pat[i]) {
+                m++;
+            }
+        }
+        out[li] = m;
+        kprintf("TSP len4%s l=%u m=%u\n", tag, L, m);
+    }
+    // The 68-byte read is the event-stack size; sample it twice to see if
+    // the earlier m=0 was a one-off.
+    for (unsigned k = 0; k < 2; k++) {
+        uint8_t g68[68];
+        hxRegReadN(g, 0x20000800u, g68, 68);
+        unsigned m = 0;
+        for (unsigned i = 0; i < 68; i++) {
+            if (g68[i] == pat[i]) {
+                m++;
+            }
+        }
+        kprintf("TSP len468%s #%u m=%u\n", tag, k, m);
+    }
+    {
+        uint8_t raw[68];
+        hxPipeRead(g, 0x30, raw, 68);
+        unsigned nz = 0;
+        for (unsigned i = 0; i < 68; i++) {
+            if (raw[i]) {
+                nz++;
+            }
+        }
+        out[5] = nz;
+        kprintf("TSP pipe3%s nz=%u b=%02x%02x%02x%02x\n", tag, nz, raw[0], raw[1], raw[2], raw[3]);
+    }
+    {
+        // One 71-byte multi-packet write; its 16-byte readback shows whether
+        // a long message still truncates (information only).
+        uint8_t p[71];
+        for (unsigned i = 0; i < 71; i++) {
+            p[i] = (uint8_t)(0x5Au ^ (i * 7u + 3u));
+        }
+        hxRegWrite(g, 0x20000700u, p, 71);
+        unsigned m = 0;
+        for (unsigned o = 0; o < 71; o += 16) {
+            unsigned n = 71 - o > 16 ? 16 : 71 - o;
+            uint8_t t[16];
+            hxRegReadN(g, 0x20000700u + o, t, n);
+            for (unsigned i = 0; i < n; i++) {
+                if (t[i] == p[o + i]) {
+                    m++;
+                }
+            }
+        }
+        out[6] = m;
+        kprintf("TSP l5%s w71 m16=%u\n", tag, m);
+    }
+}
+
+static void hwProbe(void) {
+    if (gHwDone) {
+        return;
+    }
+    gHwDone = 1;
+    const char *hp = bootArgValue ("hw-probe");
+    if (hp && hp[0] == '0') {
+        kprintf ("TSP hw skipped\n");
+        return;
+    }
+    vm_offset_t base = ml_io_map(0x11013000ULL, 0x1000);
+    vm_offset_t inf = ml_io_map(0x10001000ULL, 0x1000);
+    vm_offset_t lm = ml_io_map(0x11B10000ULL, 0x1000);
+    vm_offset_t bm = ml_io_map(0x11D30000ULL, 0x1000);
+    if (!base || !inf) {
+        kprintf("TSP hw nomap\n");
+        return;
+    }
+    s3 = reinterpret_cast<volatile uint32_t *>(base);
+    volatile uint32_t *inao = reinterpret_cast<volatile uint32_t *>(inf);
+    Gpio g;
+    if (!g.open()) {
+        kprintf("TSP hw nogpio\n");
+        return;
+    }
+    unsigned modeBefore = g.rd(0x380);
+    // MT6835 pinctrl (pinctrl-mt6835.c): SPICLK/CS/MO/MI IES live in
+    // IOCFG_LM+0x50 bits 13/14/16/15; INT GPIO4 IES is IOCFG_BM+0x30 bit14.
+    // Without these the pads read a constant zero (false INT low, dead MISO).
+    if (lm) {
+        volatile uint32_t *p = reinterpret_cast<volatile uint32_t *>(lm);
+        uint32_t v = p[0x50 / 4] | (1u << 13) | (1u << 14) | (1u << 15) | (1u << 16);
+        p[0x50 / 4] = v;
+        __asm__ volatile("dsb sy" ::: "memory");
+    }
+    if (bm) {
+        volatile uint32_t *p = reinterpret_cast<volatile uint32_t *>(bm);
+        uint32_t v = p[0x30 / 4] | (1u << 14);
+        p[0x30 / 4] = v;
+        __asm__ volatile("dsb sy" ::: "memory");
+    }
+    g.setMode(4, 0);
+    g.setDirIn(4);
+    unsigned gateBefore = inao[0xa8 / 4];
+    // Vendor himax_mcu_pin_reset(3): RST low 2 ms, high 1 ms, then let the
+    // chip's ROM boot before the first transaction (DT: rst-gpio = GPIO43).
+    g.setMode(kRst, 0);
+    g.setDirOut(kRst);
+    g.setOut(kRst, 0);
+    IODelay(2000);
+    g.setOut(kRst, 1);
+    IODelay(1000);
+    IODelay(10000);
+    // ruby (ruby-ios-bringup/touch): the SPI3 gate is active-low; writing the
+    // bit to the CLR register at INFRA_AO+0xa8 enables the clock.
+    inao[0xa8 / 4] = 1u << 10;
+    IODelay(5);
+    unsigned gateAfter = inao[0xa8 / 4];
+    // Pads 68..71 -> SPI3 function 2 (stock DTS: 0x4402 0x4502 0x4602 0x4702).
+    g.wr(0x380, (modeBefore & 0x0000ffffu) | 0x22220000u);
+    IODelay(2);
+    unsigned modeAfter = g.rd(0x380);
+    // SPI_CMD: CPHA(bit8) comes from the DT's spi-cpha, MSB first for both
+    // directions. CS_POL/SAMPLE_SEL stay clear; the old code drove CS_POL as
+    // a pseudo chip-select, which selects the wrong CS level.
+    uint32_t baseCmd = s3rd(0x18);
+    baseCmd &= ~((1u << 0) | (1u << 1) | (1u << 2) | (1u << 4) | (1u << 5) |
+                 (1u << 6) | (1u << 7) | (1u << 10) | (1u << 11));
+    baseCmd |= (1u << 12) | (1u << 13) | (1u << 16) | (1u << 17);
+    // CFG2: sck_time = (div + 1) / 2 for the 208 MHz parent; 103 -> ~1 MHz.
+    s3wr(0x00, 0);
+    s3wr(0x04, 0);
+    s3wr(0x28, 0x00670067u);
+    gHwXfer = s3transfer;
+    static const unsigned combos[4][3] = {
+        { 0, 1, 0 },   // DT: PAD_SEL 0, CPHA 1, CS active-low
+        { 0, 1, 1 },   // CPHA 1, CS_POL 1
+        { 0, 0, 0 },   // CPHA 0
+        { 1, 1, 0 },   // old PAD_SEL 1
+    };
+    unsigned best = 0;
+    gHw2OkCount = 0;
+    for (unsigned i = 0; i < 4; i++) {
+        s3cmd = baseCmd;
+        if (combos[i][1]) {
+            s3cmd |= 1u << 8;
+        }
+        if (combos[i][2]) {
+            s3cmd |= 1u << 7;
+        }
+        s3wr(0x24, combos[i][0]);
+        s3wr(0x18, s3cmd);
+        uint8_t pat[4] = { 0x5A, 0xA5, 0x3C, 0xC3 }, got[4] = { 0, 0, 0, 0 };
+        uint8_t c[4] = { 0, 0, 0, 0 };
+        hxRegWrite(&g, 0x20000040u, pat, 4);
+        hxRegReadN(&g, 0x20000040u, got, 4);
+        unsigned rb = (unsigned)got[0] | ((unsigned)got[1] << 8) |
+            ((unsigned)got[2] << 16) | ((unsigned)got[3] << 24);
+        hxRegRead(&g, 0x100006C0u, c, 4);
+        unsigned c6 = ((unsigned)c[0] << 8) | c[1];
+        unsigned ok = (c[0] == 0xC0 && c[1] == 0x72) ? 1u : 0u;
+        if (ok) {
+            best = 1;
+            gHw2OkCount++;
+        }
+        if (i == 0) {
+            gHw2Pad = combos[i][0];
+            gHw2Cpha = combos[i][1];
+            gHw2Pol = combos[i][2];
+            gHw2Rb = rb;
+            gHw2C6 = c6;
+        }
+        kprintf("TSP hw2 pad=%u cpha=%u pol=%u cmd=%08x ps=%08x c2=%08x rb=%08x c6=%04x ok=%u\n",
+            combos[i][0], combos[i][1], combos[i][2], s3rd(0x18), s3rd(0x24),
+            s3rd(0x28), rb, c6, ok);
+    }
+    gHwXfer = nullptr;
+    unsigned st = s3rd(0x20);
+    // diag339: restore the DT combo (the one whose loopback matched) and read
+    // the bootloader/firmware identity registers over the same transport.
+    s3cmd = baseCmd | (1u << 8);
+    s3wr(0x24, 0);
+    s3wr(0x18, s3cmd);
+    gHwXfer = s3transfer;
+    // diag343: the event-stack pop is 71 bytes, i.e. three 32-byte packets.
+    // Prove multi-packet transfers before blaming the firmware.
+    {
+        static const unsigned lens[4] = { 4, 16, 32, 64 };
+        for (unsigned li = 0; li < 4; li++) {
+            unsigned L = lens[li];
+            uint8_t pat[64], got[64];
+            for (unsigned i = 0; i < L; i++) {
+                pat[i] = (uint8_t)(0xA0u ^ (i * 13u + L));
+                got[i] = 0;
+            }
+            hxRegWrite(&g, 0x20000200u, pat, L);
+            hxRegReadN(&g, 0x20000200u, got, L);
+            unsigned m = 0;
+            for (unsigned i = 0; i < L; i++) {
+                if (got[i] == pat[i]) {
+                    m++;
+                }
+            }
+            gHw5[li] = m;
+            kprintf("TSP len l=%u m=%u h=%02x%02x t=%02x%02x\n", L, m,
+                got[0], got[1], got[L - 1], got[L > 1 ? L - 2 : 0]);
+        }
+        uint8_t raw[68];
+        hxPipeRead(&g, 0x30, raw, 68);
+        unsigned nz = 0;
+        for (unsigned i = 0; i < 68; i++) {
+            if (raw[i]) {
+                nz++;
+            }
+        }
+        gHw5[4] = nz;
+        kprintf("TSP pipe nz=%u b=%02x%02x%02x%02x\n", nz, raw[0], raw[1], raw[2], raw[3]);
+    }
+    // diag345: sweep the read settle delay; the FIFO may not be full when the
+    // done poll fires, which would explain the 24-byte truncation.
+    {
+        static const unsigned delays[3] = { 0, 100, 500 };
+        static const unsigned lens2[2] = { 32, 64 };
+        for (unsigned di = 0; di < 3; di++) {
+            gS3Post = delays[di];
+            for (unsigned li = 0; li < 2; li++) {
+                unsigned L = lens2[li];
+                uint8_t pat[64], got[64];
+                for (unsigned i = 0; i < L; i++) {
+                    pat[i] = (uint8_t)(0x5Au ^ (i * 7u + L));
+                    got[i] = 0;
+                }
+                hxRegWrite(&g, 0x20000200u, pat, L);
+                hxRegReadN(&g, 0x20000200u, got, L);
+                unsigned m = 0;
+                for (unsigned i = 0; i < L; i++) {
+                    if (got[i] == pat[i]) {
+                        m++;
+                    }
+                }
+                gHw6[1 + di * 2 + li] = m;
+                kprintf("TSP len2 d=%u l=%u m=%u t=%02x%02x\n", delays[di], L, m,
+                    got[L - 1], got[L > 1 ? L - 2 : 0]);
+            }
+            gS3Post = 0;
+        }
+        gS3Post = 500;
+        {
+            uint8_t raw[68];
+            hxPipeRead(&g, 0x30, raw, 68);
+            unsigned nz = 0;
+            for (unsigned i = 0; i < 68; i++) {
+                if (raw[i]) {
+                    nz++;
+                }
+            }
+            gHw6[7] = nz;
+            kprintf("TSP pipe2 nz=%u b=%02x%02x%02x%02x\n", nz, raw[0], raw[1], raw[2], raw[3]);
+        }
+        gS3Post = 0;
+    }
+    // diag346: completion-condition sweep (CMD.ACT clear, with/without RESUME).
+    {
+        static const unsigned modes[2] = { 1, 2 };
+        static const unsigned lens3[3] = { 16, 32, 64 };
+        for (unsigned mi = 0; mi < 2; mi++) {
+            gS3Mode = modes[mi];
+            for (unsigned li = 0; li < 3; li++) {
+                unsigned L = lens3[li];
+                uint8_t pat[64], got[64];
+                for (unsigned i = 0; i < L; i++) {
+                    pat[i] = (uint8_t)(0x11u * (i + 1) + L);
+                    got[i] = 0;
+                }
+                hxRegWrite(&g, 0x20000300u, pat, L);
+                hxRegReadN(&g, 0x20000300u, got, L);
+                unsigned m = 0;
+                for (unsigned i = 0; i < L; i++) {
+                    if (got[i] == pat[i]) {
+                        m++;
+                    }
+                }
+                gHw7[mi * 3 + li] = m;
+                kprintf("TSP len3 mo=%u l=%u m=%u t=%02x%02x\n", modes[mi], L, m,
+                    got[L - 1], got[L > 1 ? L - 2 : 0]);
+            }
+            gS3Mode = 0;
+        }
+    }
+    // diag361: reads hold CS; writes use per-packet ACT with a fixed
+    // transfer-time wait (STATUS0/0x20 are latched and cannot pace).
+    {
+        gS3Mode = 6;
+        hwSuite(&g, "6a", gHw8);
+        kprintf("TSP wmode=%u\n", gS3Mode);
+    }
+    gHw3[0] = hxReadU32(&g, 0x90000000u);
+    gHw3[1] = hxReadU32(&g, 0x90000004u);
+    gHw3[2] = hxReadU32(&g, 0x10000404u);
+    gHw3[3] = hxReadU32(&g, 0x10000484u);
+    gHw3[4] = hxReadU32(&g, 0x10000400u);
+    gHw3[5] = hxReadU32(&g, 0x100006C0u);
+    gHw3[6] = hxReadU32(&g, 0x900000F8u);
+    gHw3[7] = hxReadU32(&g, 0x10000488u);
+    kprintf("TSP id3 a=%08x b=%08x fw=%08x cf=%08x vd=%08x c6=%08x st=%08x ps=%08x\n",
+        gHw3[0], gHw3[1], gHw3[2], gHw3[3], gHw3[4], gHw3[5], gHw3[6], gHw3[7]);
+    // diag356: keep the SPI3 transport attached, download the vendor ZF
+    // firmware over it, then sample the event stack continuously while the
+    // panel is touched; the auto BCB/mode reset later returns to fastboot.
+    gSpi3Attached = true;
+    {
+        const char *r2 = bootArgValue("zf-reload2");
+        if (r2) {
+            unsigned v = 0;
+            while (*r2 >= '0' && *r2 <= '9') {
+                v = v * 10 + (unsigned)(*r2 - '0');
+                r2++;
+            }
+            gZfReload2 = (int)v;
+        }
+    }
+    kprintf("TSP zf3 begin\n");
+    runZfDownload();
+    kprintf("TSP zf3 end\n");
+    gHw3[0] = hxReadU32(&g, 0x90000000u);
+    gHw3[1] = hxReadU32(&g, 0x90000004u);
+    gHw3[2] = hxReadU32(&g, 0x10000404u);
+    gHw3[3] = hxReadU32(&g, 0x10000484u);
+    gHw3[4] = hxReadU32(&g, 0x10000400u);
+    gHw3[5] = hxReadU32(&g, 0x100006C0u);
+    gHw3[6] = hxReadU32(&g, 0x900000F8u);
+    gHw3[7] = hxReadU32(&g, 0x10000488u);
+    kprintf("TSP id3b a=%08x b=%08x fw=%08x cf=%08x vd=%08x c6=%08x st=%08x ps=%08x\n",
+        gHw3[0], gHw3[1], gHw3[2], gHw3[3], gHw3[4], gHw3[5], gHw3[6], gHw3[7]);
+    {
+        thread_t et = nullptr;
+        if (kernel_thread_start(spi3EventThread, nullptr, &et) == KERN_SUCCESS) {
+            thread_deallocate(et);
+        }
+    }
+    kprintf("TSP pads lm=%08x bm=%08x int=%u\n",
+        lm ? *reinterpret_cast<volatile uint32_t *>(lm + 0x50) : 0u,
+        bm ? *reinterpret_cast<volatile uint32_t *>(bm + 0x30) : 0u,
+        g.getIn(4) ? 1u : 0u);
+    kprintf("TSP smp mem=%lluMB boot=%lluMB step=%u/%u/%u/%u/%u/%u/%u/%u fail=%u/%u/%u/%u rc=%d/%d/%d\n",
+        (unsigned long long)(mem_size >> 20),
+        (unsigned long long)(ml_get_booter_memory_size() >> 20),
+        armcpu_smp_step[0], armcpu_smp_step[1], armcpu_smp_step[2], armcpu_smp_step[3],
+        armcpu_smp_step[4], armcpu_smp_step[5], armcpu_smp_step[6], armcpu_smp_step[7],
+        armcpu_smp_fail[1], armcpu_smp_fail[2], armcpu_smp_fail[3], armcpu_smp_fail[4],
+        (int)armcpu_smp_psci_rc[1], (int)armcpu_smp_psci_rc[2], (int)armcpu_smp_psci_rc[3]);
+    g.close();
+    gTlm[6] = best;
+    kprintf("TSP hw g=%08x/%08x st=%08x p=%08x ok=%u spi3=1\n",
+        gateBefore, gateAfter, st, modeAfter, best);
 }
 
 static void runSpiHimax(void) {
@@ -2543,12 +3641,39 @@ static void printSummary(unsigned) {
         kprintf("TSP zf2 pn=%u fs=%u cs=%u fw=%08x cf=%08x rl=%u c6=%04x up=%u ra=%x/%04x\n",
             gZf[0], gZf[1], gZf[2], gZf[3], gZf[4], gZf[5], gZf[6], gZf[7],
             gZf[22], gZf[23]);
-        kprintf("TSP tq f=%u cb=%02x a8=%02x fb=%u/%u ev=%03x f8=%08x,%08x c8=%08x,%08x\n",
-            gTlm[0], gTlm[1], gTlm[4],
-            gTlm[7] & 0xFFFFu, gTlm[7] >> 16, gTlm[15], gTlm[13], gTlm[14], gTlm[10], gTlm[12]);
-        kprintf("TSP st ph=%u fw=%08x cf=%08x rl=%u c6=%04x up=%u st=%04x mp=%u tx=%u/%u n=%u s=%u %s\n",
+        kprintf("TSP tq f=%u cb=%02x a8=%02x ie=%u m=%02x fb=%u/%u f8=%08x\n",
+            gTlm[0], gTlm[1], gTlm[4], gTlm[12], gTlm[5],
+            gTlm[7] & 0xFFFFu, gTlm[7] >> 16, gTlm[15]);
+        kprintf("TSP ab s=%u/%u/%u c=%02x/%02x k=%u/%u c3=%02x k3=%u f8=%08x\n",
+            gAb[0], gAb[1], gAb[2], gAb[3] & 0xFF, (gAb[3] >> 16) & 0xFF,
+            (gAb[3] >> 8) & 1u, (gAb[3] >> 24) & 1u, gAb[4] & 0xFF, (gAb[4] >> 8) & 1u, gAb[5]);
+        kprintf("TSP lab1 v=%08x cf=%08x vd=%08x cu=%08x pr=%08x fs=%08x dm=%08x me=%08x psl=%08x\n",
+            gLab1[0], gLab1[1], gLab1[2], gLab1[3], gLab1[4], gLab1[5],
+            gLab1[6], gLab1[7], gLab1[8]);
+        kprintf("TSP lab2 s=%08x/%08x/%08x/%08x\n",
+            gLab2[0], gLab2[1], gLab2[2], gLab2[3]);
+        kprintf("TSP lab4 nz=%u/%u/%u/%u lo=%u/%u/%u/%u d7=%08x\n",
+            gLab4[1] & 0xFF, gLab4[2] & 0xFF, gLab4[3] & 0xFF, gLab4[4] & 0xFF,
+            gLab4[1] >> 8, gLab4[2] >> 8, gLab4[3] >> 8, gLab4[4] >> 8,
+            gLab4[5]);
+        kprintf("TSP lensum m4=%u m16=%u m32=%u m64=%u pipe=%u\n",
+            gHw5[0], gHw5[1], gHw5[2], gHw5[3], gHw5[4]);
+        kprintf("TSP l2sum m32=%u/%u/%u m64=%u/%u/%u p2=%u\n",
+            gHw6[1], gHw6[3], gHw6[5], gHw6[2], gHw6[4], gHw6[6], gHw6[7]);
+        kprintf("TSP l3sum a=%u/%u/%u b=%u/%u/%u\n",
+            gHw7[0], gHw7[1], gHw7[2], gHw7[3], gHw7[4], gHw7[5]);
+        kprintf("TSP l4sum %u/%u/%u/%u/%u p3=%u w71=%u st=%08x s20=%08x w=%u err=%u\n",
+            gHw8[0], gHw8[1], gHw8[2], gHw8[3], gHw8[4], gHw8[5], gHw8[6],
+            gS3St, gS3S20, gS3Wait, gS3Err);
+        kprintf("TSP evsum low=%u fr=%u nz=%u f=%08x/%08x\n",
+            gEvLow, gEvFrames, gEvNz, gEvF0, gEvF1);
+        kprintf("TSP hwsum pad=%u cpha=%u pol=%u rb=%08x c6=%04x nok=%u\n",
+            gHw2Pad, gHw2Cpha, gHw2Pol, gHw2Rb, gHw2C6, gHw2OkCount);
+        kprintf("TSP id3sum a=%08x b=%08x fw=%08x cf=%08x vd=%08x c6=%08x st=%08x ps=%08x\n",
+            gHw3[0], gHw3[1], gHw3[2], gHw3[3], gHw3[4], gHw3[5], gHw3[6], gHw3[7]);
+        kprintf("TSP st ph=%u fw=%08x cf=%08x rl=%u c6=%04x up=%u st=%04x mp=%u tx=%u/%u n=%u s=%u tk=%u nz=%u %s\n",
             gZfPhase, gZf[3], gZf[4], gZf[5], gZf[6], gZf[7], gZf[9], gZf[10],
-            gTxFrames, gTxReports, gTxLastN, gTxSink, dg);
+            gTxFrames, gTxReports, gTxLastN, gTxSink, gTkCnt, gRnz, dg);
     }
 }
 
@@ -2623,14 +3748,122 @@ static void zfThreadMain(void *, wait_result_t) {
     }
 }
 static unsigned gStage;
+static unsigned gMaliTick = 90;
 
 // Timeline after the probe: baseline attempt, pad readback, a traced repeat,
 // then every SPI mode. One experiment per step, one bracket print per phase.
+// diag348: parse the boot-args string directly; PE_parse_boot_argn's name
+// matching is opaque for dashed keys in this kernel.
+static const char *bootArgValue(const char *key)
+{
+    static char wanted[48];
+    unsigned n = 0;
+    while (key[n] && n < sizeof (wanted) - 2) {
+        wanted[n] = key[n];
+        n++;
+    }
+    wanted[n++] = '=';
+    wanted[n] = 0;
+    const char *p = PE_boot_args ();
+    if (!p) {
+        return nullptr;
+    }
+    while (*p) {
+        while (*p == ' ') {
+            p++;
+        }
+        if (!strncmp (p, wanted, n)) {
+            return p + n;
+        }
+        while (*p && *p != ' ') {
+            p++;
+        }
+    }
+    return nullptr;
+}
+
 static void lateLoop(void *, wait_result_t) {
+    const char *v = bootArgValue ("auto-bcb");
+    if (v) {
+        unsigned i = 0;
+        while (v[i] && v[i] != ' ' && i < sizeof gBcb - 1) {
+            gBcb[i] = v[i];
+            i++;
+        }
+        gBcb[i] = 0;
+    }
+    v = bootArgValue ("auto-bcb-delay");
+    if (v) {
+        unsigned d = 0;
+        while (*v >= '0' && *v <= '9') {
+            d = d * 10 + (unsigned)(*v - '0');
+            v++;
+        }
+        gBcbDelay = d;
+    }
+    v = bootArgValue ("auto-mode");
+    if (v) {
+        int m = 0;
+        while (*v >= '0' && *v <= '9') {
+            m = m * 10 + (int)(*v - '0');
+            v++;
+        }
+        gAutoMode = m;
+    }
+    v = bootArgValue ("malit");
+    if (v) {
+        unsigned m = 0;
+        while (*v >= '0' && *v <= '9') {
+            m = m * 10 + (unsigned)(*v - '0');
+            v++;
+        }
+        if (m >= 10) {
+            gMaliTick = (m / 10) * 10;
+        }
+    }
+    kprintf ("TSP args bcb='%s' d=%u m=%d mt=%u\n", gBcb, gBcbDelay, gAutoMode, gMaliTick);
+    // Wall clock for boot-phase timing: every ev line reports seconds since
+    // lateLoop started, and the mcopy/SpringBoard lines interleave with it.
+    uint64_t t0ticks = 0, t0ns = 0;
+    clock_get_uptime(&t0ticks);
+    absolutetime_to_nanoseconds(t0ticks, &t0ns);
     bool padDone = false;
     for (unsigned i = 0; ; i++) {
         IOSleep(10000);
         unsigned t = (i + 1) * 10;
+        // diag724: the reset deadline uses the real wall clock, not the tick
+        // count. If a kernel stall (the diag722 ml_io_map storm) makes IOSleep
+        // overshoot, (i+1)*10 lags real time and the reset would fire late;
+        // the wall clock lets a delayed tick fire it immediately. Every other
+        // t == X test below stays on the tick count so the boot stages keep
+        // their exact ticks.
+        uint64_t nowTicks = 0, nowNs = 0;
+        clock_get_uptime(&nowTicks);
+        absolutetime_to_nanoseconds(nowTicks, &nowNs);
+        unsigned wallT = (unsigned)((nowNs - t0ns) / 1000000000ULL);
+        if ((gBcb[0] || gAutoMode >= 0) &&
+            (t >= (gBcbDelay ? gBcbDelay : 120) ||
+             wallT >= (gBcbDelay ? gBcbDelay : 120))) {
+            if (!gBcbDone) {
+                gBcbDone = true;
+                if (gBcb[0]) {
+                    int ok = native_ufs_bcb ? native_ufs_bcb(gBcb) : 0;
+                    kprintf("TSP bcb %s ok=%d\n", gBcb, ok);
+                    if (!ok) {
+                        gBcb[0] = 0;
+                    }
+                }
+            }
+            if (gBcb[0] || gAutoMode >= 0) {
+                systemReset();
+            }
+        }
+        // diag338: run the SPI3 transport matrix on the first tick no matter
+        // which stage the kernel has reached, so one boot yields the result.
+        if (t == 10) {
+            kprintf("tsp b10 hw\n");
+            hwProbe();
+        }
         if (gStage == 4) {
             // Run the firmware download only after userland has settled: the
             // bit-banged transfer would otherwise starve the single core and
@@ -2638,7 +3871,7 @@ static void lateLoop(void *, wait_result_t) {
             if (t == 600) {
                 unsigned zfOn = 0;
                 PE_parse_boot_argn("zf", &zfOn, sizeof zfOn);
-                if (zfOn == 1) {
+                if (zfOn == 1 && !gSpi3Attached) {
                     kprintf("tsp b600 zf\n");
                     thread_t zt = nullptr;
                     if (kernel_thread_start(zfThreadMain, nullptr, &zt) == KERN_SUCCESS) {
@@ -2647,11 +3880,34 @@ static void lateLoop(void *, wait_result_t) {
                 } else {
                     kprintf("tsp b600 zf off\n");
                 }
+            } else if (t == gMaliTick) {
+                // Publish the Mali services from the settled heartbeat thread,
+                // long after the boot log writer's first snapshot: a freeze
+                // here still leaves its breadcrumbs in the persistent log.
+                // The GPU bring-up itself was started by the display probe.
+                native_mali_service_start();
             } else if (t == 610) {
                 startHimaxTouch();
             } else if (t >= 60) {
-                printSummary(t);
+                // Keep the desktop visible and any panic screen readable:
+                // one compact line instead of the 30-line dump.
+                if (gSpi3Attached) {
+                    uint64_t nt = 0, nns = 0;
+                    clock_get_uptime(&nt);
+                    absolutetime_to_nanoseconds(nt, &nns);
+                    kprintf("TSP ev t=%u up=%llu low=%u ls=%u pl=%u fr=%u nz=%u tx=%u/%u n=%u smp=%u/%u/%u/%u s=%u h=%u uc=%u/%u\n",
+                        t, (unsigned long long)((nns - t0ns) / 1000000000ULL),
+                        gEvLow, gEvLowSamples, gEvPinLow, gEvFrames, gEvNz, gTxFrames, gTxReports, gTxLastN,
+                        armcpu_smp_step[1], armcpu_smp_step[2], armcpu_smp_step[3],
+                        armcpu_smp_step[4], gTxSink, native_touch_hid_reports,
+                        native_mali_uc_calls(5), native_mali_uc_calls(14));
+                } else {
+                    printSummary(t);
+                }
             }
+            continue;
+        }
+        if (gSpi3Attached) {
             continue;
         }
         if (t == 20) {
