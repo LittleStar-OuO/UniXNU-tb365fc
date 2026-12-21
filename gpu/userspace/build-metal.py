@@ -41,7 +41,9 @@ def main():
     verify(header, LOCK['external']['Mali/mali_uapi.h'])
     out = args.out.resolve()
     out.mkdir()
-    m2v, metal, mesa, bridge = (out / n for n in ('m2v', 'metal', 'mesa', 'bridge'))
+    metal, mesa, bridge = (out / n for n in ('metal', 'mesa', 'bridge'))
+    bridge.mkdir()
+    m2v = bridge / 'm2v'
     export(args.m2v, 'metal2vulkan-ref', m2v, 'Cargo.toml', 'crates', 'LICENSE*', 'README.md')
     export(args.metal, 'MaliMetal', metal, 'metal-plugin')
     export(args.mesa, 'mesa-git', mesa, 'include')
@@ -62,11 +64,16 @@ def main():
                CC_aarch64_apple_ios='clang-19', AR_aarch64_apple_ios='llvm-ar-19',
                CFLAGS_aarch64_apple_ios=f'-target arm64-apple-ios17.0 -isysroot "{sdk}"',
                CARGO_TARGET_AARCH64_APPLE_IOS_LINKER='clang-19', CARGO_TARGET_DIR=str(bridge / 'target'))
+    # Cargo includes RUSTFLAGS in crate IDs, so expand the path only after Cargo invokes rustc.
+    wrapper = out / 'rustc-remap'
+    wrapper.write_text('#!/bin/sh\nexec "$@" "--remap-path-prefix=$TB365FC_BUILD_ROOT=/tb365fc"\n')
+    wrapper.chmod(0o700)
+    env.update(RUSTC_WRAPPER=str(wrapper), TB365FC_BUILD_ROOT=str(out))
     for key, source in [('NMB_FIXTURE_AIR', fixtures / 'examples/runtime_examples.ll'),
                         ('NMB_FC_AIR', fixtures / 'kernel_function_constant_gate_fold.ll'),
                         ('NMB_SCANOUT_AIR', bridge / 'src/scanout_convert.ll')]:
         target = bridge / (source.stem + '.air')
-        subprocess.run(['llvm-as-19', source, '-o', target], check=True)
+        subprocess.run(['llvm-as-19', source.relative_to(out), '-o', target], cwd=out, check=True)
         env[key] = str(target)
     subprocess.run(['cargo', 'build', '--locked', '--offline', '--release', '--target', 'aarch64-apple-ios'],
                    cwd=bridge, env=env, check=True)
@@ -74,14 +81,14 @@ def main():
     bundle.mkdir()
     lib = bridge / 'target/aarch64-apple-ios/release/libnative_metal_bridge.a'
     subprocess.run(['clang++-19', '-target', 'arm64-apple-ios17.0', '-isysroot', sdk, '-O2', '-g0', '-std=c++17',
-                    '-fobjc-arc', '-Wno-deprecated-declarations', '-I', src, '-I', src / 'frontend', '-I', header.parent,
+                    '-fobjc-arc', f'-ffile-prefix-map={out}=/tb365fc', '-Wno-deprecated-declarations', '-I', src, '-I', src / 'frontend', '-I', header.parent,
                     '-I', mesa / 'include', '-I', mesa / 'include/drm-uapi', '-bundle', '-fuse-ld=lld',
                     '-B' + str(Path(shutil.which('ld64.lld-19')).resolve().parent), '-Wl,-adhoc_codesign', '-Wl,-dead_strip',
                     '-Wl,-U,_MGCopyAnswer', '-Wl,-U,_IOConnectCallMethod', '-Wl,-U,_IOConnectCallStructMethod',
                     '-x', 'objective-c++', src / 'NativeMaliMetalPlugin.mm', src / 'frontend/NativeBridgeMetalFrontend.mm',
-                    '-x', 'none', lib, '-lobjc', '-lc++', '-framework', 'Foundation', '-framework', 'Metal',
+                    '-x', 'none', lib.relative_to(out), '-Wl,-S', '-lobjc', '-lc++', '-framework', 'Foundation', '-framework', 'Metal',
                     '-framework', 'IOSurface', '-framework', 'ImageIO', '-framework', 'CoreGraphics',
-                    '-o', bundle / 'NativeMaliMetal'], check=True)
+                    '-o', bundle / 'NativeMaliMetal'], cwd=out, check=True)
     (bundle / 'Info.plist').write_bytes(plistlib.dumps(dict(CFBundleIdentifier='io.github.ken-u.NativeMaliMetal',
         CFBundleExecutable='NativeMaliMetal', CFBundlePackageType='BNDL', CFBundleVersion='1',
         CFBundleShortVersionString='1', NSPrincipalClass='NativeMaliMetalDevice', MinimumOSVersion='17.0')))
