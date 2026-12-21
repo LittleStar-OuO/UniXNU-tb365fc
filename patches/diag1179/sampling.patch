@@ -1,0 +1,69 @@
+--- a/NativeMaliMetalPlugin.mm
++++ b/NativeMaliMetalPlugin.mm
+@@ -2432,5 +2432,5 @@
+     //            content was stale at submit time; if dst6 stays old, the
+     //            second copy hits the same condition.
+-    struct MismatchPoint { unsigned char i; unsigned char kind; uint32_t before, src, dst, dstb, src2, dst2, src3, dst3, prev, dst4, scratch, dst5, dstgpu, dst6; };
++    struct MismatchPoint { uint16_t i; unsigned char kind; uint32_t before, src, dst, dstb, src2, dst2, src3, dst3, prev, dst4, scratch, dst5, dstgpu, dst6; };
+     struct MismatchFrame {
+         uint64_t time; uint64_t sequence;
+@@ -2439,5 +2439,5 @@
+     };
+     static MismatchFrame gMismatch;
+-    static std::atomic<unsigned> gMismatchSeen{0};
++    static std::atomic<unsigned> gMismatchSeen{0}, gMismatchReady{0};
+     // diag1101: diag1100 saw the first all-black scanout frame in phase 0
+     // (gop-sum due=620 phase=0 black=1 partial=15, no fault line, every
+@@ -2446,5 +2446,5 @@
+     // samples were black in both buffers, and up to 64 points with the
+     // source, destination and previous-frame values.
+-    struct BlackPoint { unsigned char i; uint32_t src, dst, prev, dstb; };
++    struct BlackPoint { uint16_t i; uint32_t src, dst, prev, dstb; };
+     struct BlackFrame {
+         uint64_t time; uint64_t sequence;
+@@ -2453,5 +2453,5 @@
+     };
+     static BlackFrame gBlack;
+-    static std::atomic<unsigned> gBlackSeen{0};
++    static std::atomic<unsigned> gBlackSeen{0}, gBlackReady{0};
+     // diag1087: aggregate the pre-copy source line flush (diag1086 logged only the
+     // first 8 frames and the ring overwrote them): frames, frames with changed
+@@ -2461,5 +2461,5 @@
+     static std::atomic<unsigned long long> srcFlushSum{0}, srcFlushFirstT{0};
+     auto gopMismatchPrint = [](const char *when) {
+-        if (!gMismatchSeen.load(std::memory_order_acquire)) return;
++        if (!gMismatchReady.load(std::memory_order_acquire)) return;
+         mlog("gop-mismatch %s t=%llu seq=%llu diff=%u bands=%08x srcBlack=%08x dstBlack=%08x changed=%u changedBands=%08x stable=%u old=%u npoints=%u dstEqPrev=%u",
+              when, (unsigned long long)gMismatch.time, (unsigned long long)gMismatch.sequence,
+@@ -2475,5 +2475,5 @@
+     };
+     auto gopBlackPrint = [](const char *when) {
+-        if (!gBlackSeen.load(std::memory_order_acquire)) return;
++        if (!gBlackReady.load(std::memory_order_acquire)) return;
+         mlog("gop-black %s t=%llu seq=%llu srcBlack=%08x dstBlack=%08x blackPoints=%u sameBlack=%u changed=%u diff=%u npoints=%u",
+              when, (unsigned long long)gBlack.time, (unsigned long long)gBlack.sequence,
+@@ -2650,9 +2650,10 @@
+                             if (!d) {
+                                 auto &pt = gBlack.points[gBlack.npoints++];
+-                                pt.i = (unsigned char)i;
++                                pt.i = static_cast<uint16_t>(i);
+                                 pt.src = s; pt.dst = d; pt.dstb = dstBefore[i];
+                                 pt.prev = prevValid ? prevSrc[i] : 0;
+                             }
+                         }
++                        gBlackReady.store(1, std::memory_order_release);
+                         mlog("gop-black first t=%llu seq=%llu srcBlack=%08x dstBlack=%08x blackPoints=%u sameBlack=%u changed=%u diff=%u",
+                              (unsigned long long)began, (unsigned long long)swap.sequence, srcBlack, dstBlack,
+@@ -2670,5 +2671,5 @@
+                                 if (s != d) {
+                                     auto &pt = gMismatch.points[gMismatch.npoints++];
+-                                    pt.i = (unsigned char)i;
++                                    pt.i = static_cast<uint16_t>(i);
+                                     pt.kind = before[i] == s ? 0 : (before[i] == d ? 1 : 2);
+                                     pt.before = before[i]; pt.src = s; pt.dst = d;
+@@ -2829,4 +2830,5 @@
+                             }
+                         }
++                        gMismatchReady.store(1, std::memory_order_release);
+                     }
+                     for (unsigned i = 0; i < 1024; ++i) prevSrc[i] = before[i];
