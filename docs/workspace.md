@@ -47,9 +47,12 @@
 D=../UniXNU-tb365fc
 T=out/tb365fc/ipados-17.7.11-21H461/tb365fc/tree
 python3 -I scripts/unixnu/test_profiles.py
+python3 -I "$D/scripts/stage-abi-reference.py" --tree "$T" --input "$ABI_INPUTS"
 python3 -I "$D/patches/diag1178/test_guard.py"
 python3 -I "$D/scripts/prepare-diagnostic.py" --tree "$T" --output out/diag-export
 ```
+
+`$ABI_INPUTS` 是本机受控的 ABI 参考目录，包含 `xnu-prelink/` 的显示和 HID 两组 Mach-O/JSON 及 `darwinboot-owner-hvf-mobile-graphics-legacy-class/gdb-stop.json`。先在 `tree` 后、`build kernel` 前导入。缺少这些历史证据时不能宣称仅凭 IPSW 完整重建；参考文件不参与链接。
 
 `diag-export` 是一次性源覆盖目录，不是独立内核或可直接部署的树。主路径不启用 SPI 600。`patches/diag1178/kernel-args.txt` 是旧实验完整参数，不能盲目应用。固件包和无 ramdisk 的 bootimg 仅能验证主机封装，不验证 XNU 或复位。
 
