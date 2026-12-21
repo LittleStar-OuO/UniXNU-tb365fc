@@ -1,0 +1,14 @@
+--- a/NativeMali.cpp
++++ b/NativeMali.cpp
+@@ -2105,4 +2105,5 @@
+     return &iconIntervals[(t - 405000000ULL) / 2000000ULL];
+ }
++extern "C" unsigned tb365fc_reset_remaining();
+ extern "C" void reportWidgetGpu(unsigned sec) {
+     if(sec>=560) {
+@@ -2126,4 +2127,5 @@
+             __atomic_load_n(&gXcallUs, __ATOMIC_RELAXED));
+         {
++            kprintf("d2irqguard sec=%u remaining=%u\n", sec, tb365fc_reset_remaining());
+             extern volatile uint64_t armcpu_ipi_interrupts, armcpu_ipi_sent;
+             extern volatile uint32_t armcpu_core_sgi[8], armcpu_core_timer[8];

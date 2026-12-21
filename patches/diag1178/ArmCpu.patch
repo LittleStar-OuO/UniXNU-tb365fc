@@ -1,0 +1,15 @@
+--- a/ArmCpu.cpp
++++ b/ArmCpu.cpp
+@@ -133,2 +133,4 @@
+
++#include "ResetGuard.hpp"
++
+ static bool waitClear (uintptr_t base, unsigned offset, uint32_t mask)
+@@ -430,2 +432,3 @@
+   gController = controller;
++  if (!skipGic) armResetGuard();
+   initCPU (true);
+@@ -566,2 +569,3 @@
+   for (;;) {
++    checkResetGuard();
+     armcpu_irq_phase=1;
