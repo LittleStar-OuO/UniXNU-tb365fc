@@ -1,0 +1,27 @@
+--- a/pexpert/arm/pe_kprintf.c
++++ b/pexpert/arm/pe_kprintf.c
+@@ -107,6 +107,13 @@
+ 	if (!disable_serial_output && !disable_kprintf_output) {
+ 		va_start(listp, fmt);
+ 		va_copy(listp2, listp);
++		extern void native_boot_log_vput(const char *, va_list) __attribute__((weak_import));
++		if (native_boot_log_vput) {
++			va_list log_args;
++			va_copy(log_args, listp);
++			native_boot_log_vput(fmt, log_args);
++			va_end(log_args);
++		}
+ 		/*
+ 		 * Spin to get kprintf lock but re-enable interrupts while failing.
+ 		 * This allows interrupts to be handled while waiting but
+--- a/osfmk/arm64/start.s
++++ b/osfmk/arm64/start.s
+@@ -145,7 +145,7 @@
+ 	adrp	x19, EXT(ResetHandlerData)@page			// Get address of the reset handler data
+ 	add		x19, x19, EXT(ResetHandlerData)@pageoff
+ 	mrs		x15, MPIDR_EL1						// Load MPIDR to get CPU number
+-#if HAS_CLUSTER
++#if HAS_CLUSTER || defined(ARM64_BOARD_CONFIG_BCM2837)
+ 	and		x0, x15, #0xFFFF					// CPU number in Affinity0, cluster ID in Affinity1
+ #else
+ 	and		x0, x15, #0xFF						// CPU number is in MPIDR Affinity Level 0

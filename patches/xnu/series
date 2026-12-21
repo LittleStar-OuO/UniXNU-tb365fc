@@ -1,2 +1,5 @@
 # Board patch paths, one per line in application order.
 tb365fc-mali-addon-window.patch
+offline-owner-root-wait-timeout.patch
+sheng-platform-power.patch
+tb365fc-early-boot.patch

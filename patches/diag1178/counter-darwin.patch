@@ -1,0 +1,9 @@
+--- a/ArmCpu.cpp
++++ b/ArmCpu.cpp
+@@ -128,5 +128,5 @@
+ {
+   uint64_t value;
+-  __asm__ volatile ("isb; mrs %0, cntvct_el0" : "=r" (value));
++  __asm__ volatile ("isb\n\tmrs %0, cntvct_el0" : "=r" (value));
+   return value;
+ }

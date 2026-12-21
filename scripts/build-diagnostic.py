@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
-"""Build the isolated diag1178 kernel after defconfig and offline source staging."""
+"""Build an isolated diagnostic kernel with the Darwin counter fix."""
 import argparse
+import hashlib
 from pathlib import Path
 import subprocess
 import sys
@@ -34,6 +35,11 @@ def main():
     overlay = ctx.work / 'diag1178'
     subprocess.run([sys.executable, '-I', BOARD / 'scripts/prepare-diagnostic.py',
                     '--tree', tree, '--output', overlay], check=True)
+    cpu = overlay / 'drivers/ArmCpu/ArmCpu.cpp'
+    subprocess.run(['patch', '--batch', '--forward', '--fuzz=0', cpu, '-i',
+                    BOARD / 'patches/diag1178/counter-darwin.patch'], cwd=overlay, check=True)
+    if hashlib.sha256(cpu.read_bytes()).hexdigest() != '367bdef0ea92875df214af91a467e90265fd96c23e559f78b6e1f31efcf634fd':
+        parser.error('unexpected ArmCpu counter source')
     subprocess.run([sys.executable, '-I', BOARD / 'scripts/stage-abi-reference.py',
                     '--tree', tree, '--input', args.abi], check=True)
     for name in ('drivers/ArmCpu', 'drivers/GopFramebuffer', 'kits/tb365fc'):
@@ -45,6 +51,7 @@ def main():
     (overlay / 'scripts/build-arm-driver.py').replace(tree / 'scripts/build-arm-driver.py')
     kernel.build(ctx, modules)
     kernel.prelink(ctx)
+    subprocess.run([sys.executable, '-I', BOARD / 'scripts/audit-diagnostic-kernel.py', '--tree', tree], check=True)
 
 
 if __name__ == '__main__':

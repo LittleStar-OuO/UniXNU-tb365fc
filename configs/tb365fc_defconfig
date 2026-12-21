@@ -5,6 +5,8 @@
 # mockfs and panic paths. This file only records board/SoC decisions that differ.
 
 CONFIG_XNU_ARM_DT_PLATFORM=y
+# MT6835 cannot use BCM2837's fixed panic buffer at 0x3c0fc000.
+CONFIG_XNU_DT_PANIC_REGION=y
 CONFIG_XNU_ARMCPU=y
 CONFIG_XNU_NATIVE_ARCH_TIMER=y
 CONFIG_XNU_NATIVE_PAN=y
