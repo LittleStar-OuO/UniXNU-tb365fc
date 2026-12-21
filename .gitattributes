@@ -6,3 +6,6 @@
 *.jpg binary
 *.bin binary
 *.dtb binary
+
+# Unified diff context adds a space before XNU tabs and blank lines.
+patches/xnu/tb365fc-mali-addon-window.patch whitespace=-space-before-tab,-blank-at-eol

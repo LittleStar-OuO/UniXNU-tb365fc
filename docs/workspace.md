@@ -14,7 +14,7 @@
 
 - `UniXNU`：`ea7ae06`，原框架上移植官方 `733ec93c` 的 OS 覆盖语义。DarwinBoot `90acb0c` 和 GopFramebuffer `cefb351` 仍需本地仓库对象，公开 URL 不保证提供这些提交。
 - `UniXNU-mt6835-common`：`feeds.toml` 固定 `694324c`，不使用机器私有的 `local.toml`。`unixnu.lock` 由 `fetch` 生成，子模块以 gitlink 为准。
-- `TB365FC-ShengUfs`：保留板仓原文件历史的同级 Git 源，提交 `b71c873`。从受信任的本地源克隆板仓时须同时准备该仓并初始化 `drivers/ShengUfs`。不要全局开启任意本地协议。
+- `TB365FC-ShengUfs`：保留板仓原文件历史的同级 Git 源，提交 `9e24cf3`。从受信任的本地源克隆板仓时须同时准备该仓并初始化 `drivers/ShengUfs`。不要全局开启任意本地协议。
 - `uefi-tb365fc`：`c399733`。事先核对忽略目录下的 `Resources/DTBs/tb365fc.dtb`，不要用骨架 DTS 冒充。`board.toml` 临时应用 `Resources/MuPatches/TB365FC.patch` 到锁定的 edk2，而非手改 Mu 子模块。
 
 ## 构建及运行关系
@@ -109,3 +109,9 @@ python3 -I "$D/scripts/build-diagnostic.py" --framework . --out "$DIAG" --kernel
 ```
 
 入口在 `cli.prepare` 后校验源覆盖与 ABI，物化 ArmCpu、GopFramebuffer 和板级包，再调用标准 build 和 prelink。输出为 `$DIAG/tb365fc/ipados-17.7.11-21H461/tb365fc/kernel/kernel.macho`。不要在此目录重新组树。仅做离线封装时另建输出目录，用 `--kernel` 指向该文件，逐行传 `--kernel-arg=...`，逐字核对 `payload.json` 的参数与 `patches/diag1178/kernel-args.txt` 的空格连接结果。该实验含 SPI 600，不是默认配置。
+
+### GPU 独立窗口与日志证据
+
+- `build-metal.py --diag1179` 在校验 1168 源后应用 1024 点采样修正，不传该参数保留原构建。重新生成插件和 owner 包，不能只更换其中之一。
+- 板级 XNU 补丁依赖 UFS `9e24cf3`。只有 `sheng-gpu-addon=1` 时才安装；`gpu-addon-lba=2605056` 只允许读取 10 GiB `unixnu` 分区的 `[2605056,2613248)` 4 KiB 块。未指定 LBA 时保留 RAM 载荷来源。常规参数不自动启用诊断插件。`ngpu-exec=1` 需要插件安装成功并验证联合挂载可见。旧 1178 的 Data 种子不是 Android userdata，也不提交到仓库。
+- 仅在主机离线解析：`python3 -I scripts/read-sheng-log.py --previous-window "$BEFORE" --decode "$AFTER" --out "$LOGDIR"`。输入是同台板测试前后的完整窗口。退出非零即停止；新日志缺少复位证据时仍保留现场。成功也只说明日志与标志检查通过，不替代自动进入 fastboot、回收时间、槽位或 Android 状态核验。

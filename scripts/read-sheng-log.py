@@ -241,6 +241,37 @@ def fetch(port_path, out, reboot, retries=6):
     return run_dir
 
 
+def checked_window(path):
+    if path.stat().st_size != LOG_BLOCKS * BLOCK:
+        raise SystemExit(f'{path}: expected a complete 32 MiB window')
+    blob = path.read_bytes()
+    h = header(blob)
+    if (len(blob) != LOG_BLOCKS * BLOCK or h['magic'] != b'SHLOG001' or h['version'] != 1 or
+            h['header_bytes'] != HEADER.size or h['tag'].rstrip(b'\0') != b'tb365fc' or not h['boot_id'] or
+            h['window_blocks'] != LOG_BLOCKS or h['msg_first'] != 1 or h['msg_blocks'] != 128 or
+            not 0 < h['msg_bytes'] <= 128 * BLOCK or h['slot_count'] or h['slots_written']):
+        raise SystemExit(f'{path}: unexpected TB365FC log header')
+    return h, blob
+
+
+def decode_new_window(previous, current, out):
+    old, before = checked_window(previous)
+    h, after = checked_window(current)
+    if h['first_lba'] != old['first_lba'] or h['boot_id'] == old['boot_id']:
+        raise SystemExit('log window moved or boot ID was reused')
+    msg = after[BLOCK:BLOCK + h['msg_bytes']]
+    if msg == before[BLOCK:BLOCK + old['msg_bytes']]:
+        raise SystemExit('unchanged console contents')
+    run = out / f'tb365fc-{h["boot_id"]:x}'
+    if run.exists() or run.is_symlink():
+        raise SystemExit(f'refusing to overwrite {run}')
+    decode(after, out)
+    if h['write_errors'] or h['uptime_s'] < 600 or not re.search(rb'TSP ev t=5[89]0 up=', msg) or not re.search(
+            rb'd2guard sec=\d+ armed=1 mapped=1 mode=3 delay=600\b', msg):
+        raise SystemExit('new log preserved, but reset evidence is incomplete')
+    print('Fresh log and reset markers only; verify host elapsed time, slots and Android recovery separately.')
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--port')
@@ -248,7 +279,13 @@ def main():
     ap.add_argument('--no-reboot', action='store_true')
     ap.add_argument('--wait', type=int, default=120)
     ap.add_argument('--decode', type=Path)
+    ap.add_argument('--previous-window', type=Path, help='check a pair of saved TB365FC windows offline')
     a = ap.parse_args()
+    if a.previous_window:
+        if not a.decode or a.port:
+            ap.error('--previous-window requires offline --decode without --port')
+        decode_new_window(a.previous_window, a.decode, a.out)
+        return
     if a.decode:
         decode(a.decode.read_bytes(), a.out)
         return

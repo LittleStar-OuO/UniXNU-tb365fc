@@ -1,0 +1,135 @@
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -7085,9 +7085,9 @@
+ #if !defined(XNU_OWNER_UNION_SYSTEMOS) || !XNU_OWNER_UNION_SYSTEMOS
+ #if defined(XNU_OWNER_CRYPTEX_FILES) && XNU_OWNER_CRYPTEX_FILES
+ 	const char *fallback = "DYLD_FALLBACK_LIBRARY_PATH=/private/preboot/usr/lib";
+-	user64_addr_t environment_vector[3] = {scratch + 0x400, scratch + 0x600, USER_ADDR_NULL};
++	user64_addr_t environment_vector[3] = {scratch + 0xd00, scratch + 0xf00, USER_ADDR_NULL};
+ #else
+-	user64_addr_t environment_vector[2] = {scratch + 0x400, USER_ADDR_NULL};
++	user64_addr_t environment_vector[2] = {scratch + 0xd00, USER_ADDR_NULL};
+ #endif
+ #endif
+ 	struct mount_args request = {.type = scratch + 0x100, .path = scratch + 0x120,
+@@ -7144,11 +7144,11 @@
+ 	native_owner_cache_stage = 5;
+ #if !defined(XNU_OWNER_UNION_SYSTEMOS) || !XNU_OWNER_UNION_SYSTEMOS
+ 	if ((error = copyout(environment, environment_vector[0], strlen(environment) + 1)) != 0 ||
+-	    (error = copyout(environment_vector, scratch + 0x500, sizeof(environment_vector))) != 0) goto done;
++	    (error = copyout(environment_vector, scratch + 0xe00, sizeof(environment_vector))) != 0) goto done;
+ #if defined(XNU_OWNER_CRYPTEX_FILES) && XNU_OWNER_CRYPTEX_FILES
+-	if ((error = copyout(fallback, scratch + 0x600, strlen(fallback) + 1)) != 0) goto done;
+-#endif
+-	*envp = scratch + 0x500;
++	if ((error = copyout(fallback, scratch + 0xf00, strlen(fallback) + 1)) != 0) goto done;
++#endif
++	*envp = scratch + 0xe00;
+ #else
+ 	*envp = USER_ADDR_NULL;
+ #endif
+@@ -7200,7 +7200,7 @@
+ char native_owner_data_device_path[64];
+ 
+ /* Boot-time read-only union views of owner-provided GPU addon content over sealed system directories, mounted after the Data mount and
+- * before launchd starts: the Adreno Metal plugin bundle over /System/Library/Extensions (the original Metal discovery loads
++ * before launchd starts: the Mali Metal plugin bundle over /System/Library/Extensions (the original Metal discovery loads
+  * /System/Library/Extensions/<MetalPluginName>.bundle) and an owner launchd job over /System/Library/LaunchDaemons (a process outside
+  * every sandbox profile). Only with boot-arg sheng-gpu-addon=1. Never panics: a missing source directory or a refused mount only
+  * records its status. The backing directories are owner Data (not an authenticated immutable volume); code in them still has to
+@@ -7396,13 +7396,8 @@
+ 	return 0;
+ }
+ static void
+-native_gpu_addon_install(proc_t p, user_addr_t scratch)
+-{
+-	const uint8_t *addon = NULL;
+-	uint64_t bytes = 0;
+-	if (!native_ram_block_gpu_addon || !native_ram_block_gpu_addon(&addon, &bytes)) {
+-		return;
+-	}
++native_gpu_addon_unpack(proc_t p, user_addr_t scratch, const uint8_t *addon, uint64_t bytes)
++{
+ 	uint32_t count = 0;
+ 	uint64_t total = 0;
+ 	if (bytes < 24 || memcmp(addon, "NGPUADD2", 8)) {
+@@ -7485,6 +7480,42 @@
+ 		at += (packed + 7) & ~7ULL;
+ 	}
+ }
++extern int native_ufs_read_gpu_addon(uint64_t, uint32_t, void *);
++static void
++native_gpu_addon_install(proc_t p, user_addr_t scratch)
++{
++	uint64_t relative = 0, bytes = 0;
++	if (!PE_parse_boot_argn("gpu-addon-lba", &relative, sizeof(relative))) {
++		const uint8_t *ram = NULL;
++		if (native_ram_block_gpu_addon && native_ram_block_gpu_addon(&ram, &bytes)) {
++			native_gpu_addon_unpack(p, scratch, ram, bytes);
++		}
++		return;
++	}
++	static uint8_t header[4096];
++	if (!native_ufs_read_gpu_addon(relative, 1, header)) {
++		native_gpu_addon_error = EIO;
++		return;
++	}
++	memcpy(&bytes, header + 16, sizeof(bytes));
++	if (memcmp(header, "NGPUADD2", 8) || bytes < 4096 || bytes > (32ULL << 20)) {
++		native_gpu_addon_error = EINVAL;
++		return;
++	}
++	uint32_t blocks = (uint32_t)((bytes + 4095) / 4096);
++	vm_size_t size = blocks * 4096ULL;
++	uint8_t *buffer = kalloc_data(size, Z_WAITOK);
++	if (!buffer) {
++		native_gpu_addon_error = ENOMEM;
++		return;
++	}
++	if (native_ufs_read_gpu_addon(relative, blocks, buffer)) {
++		native_gpu_addon_unpack(p, scratch, buffer, bytes);
++	} else {
++		native_gpu_addon_error = EIO;
++	}
++	kfree_data(buffer, size);
++}
+ /* The OS cryptex where iPadOS looks for it. The root volume's entries for cryptex content are links into /System/Cryptexes/OS, which
+  * leads to /private/preboot/Cryptexes/OS; WebKit's processes are ExtensionKit extensions reached that way
+  * (/System/Library/ExtensionKit/Extensions/WebContentExtension.appex and its Networking and GPU siblings), so with the path missing
+@@ -7648,15 +7679,17 @@
+ 		return;
+ 	}
+ 	native_gpu_addon_install(p, scratch);
++	kprintf("tb365fc addon files=%d failed=%d error=%d\n", native_gpu_addon_files, native_gpu_addon_failed, native_gpu_addon_error);
++	if (native_gpu_addon_error || native_gpu_addon_files <= 0) return;
+ 	static const char extensions_source[] = "/private/var/ngpu/addons", extensions_point[] = "/System/Library/Extensions";
+ 	static const char daemons_source[] = "/private/var/ngpu/daemons", daemons_point[] = "/System/Library/LaunchDaemons";
+ 	native_gpu_addon_mount(p, scratch, 0x400, extensions_source, sizeof(extensions_source), extensions_point,
+ 	    sizeof(extensions_point), "/System/Library/Extensions/AGXMetalA10.bundle",
+-	    "/System/Library/Extensions/NativeAdrenoMetal.bundle/Info.plist", &native_gpu_addon_stage,
++	    "/System/Library/Extensions/NativeMaliMetal.bundle/Info.plist", &native_gpu_addon_stage,
+ 	    &native_gpu_addon_status);
+ 	native_gpu_addon_mount(p, scratch, 0x600, daemons_source, sizeof(daemons_source), daemons_point, sizeof(daemons_point),
+ 	    "/System/Library/LaunchDaemons/com.apple.backboardd.plist",
+-	    "/System/Library/LaunchDaemons/org.blu-sharky.adrenoprobed.plist", &native_gpu_addon2_stage, &native_gpu_addon2_status);
++	    "/System/Library/LaunchDaemons/com.unixnu.mali-vk-probe.plist", &native_gpu_addon2_stage, &native_gpu_addon2_status);
+ 	/* The default iPadOS 17 wallpaper's layered animation with PNG images in place of its HEIC ones (no hardware HEVC decoder here).
+ 	 * The overlay carries the animation's documents and the PNG images; the sealed assets directory stays visible below it. */
+ 	static const char wallpaper_source[] = "/private/var/ngpu/wallpaper",
+@@ -8218,6 +8251,16 @@
+ #endif
+ 
+ #if DEBUG || DEVELOPMENT
++#if defined(XNU_OWNER_DATA_MOUNT) && XNU_OWNER_DATA_MOUNT
++	int ngpu_exec = 0;
++	if (PE_parse_boot_argn("ngpu-exec", &ngpu_exec, sizeof(ngpu_exec)) && ngpu_exec == 1 &&
++	    native_gpu_addon_files > 0 && !native_gpu_addon_error && native_gpu_addon_stage == 5) {
++		error = load_init_program_at_path(p, (user_addr_t)scratch_addr,
++		    "/private/var/ngpu/bin/ngpu-init", init_envp);
++		if (!error) return;
++		kprintf("tb365fc ngpu-init failed: %d\n", error);
++	}
++#endif
+ 	/* Check for boot-arg suffix first */
+ 	char launchd_suffix[64];
+ 	if (PE_parse_boot_argn("launchdsuffix", launchd_suffix, sizeof(launchd_suffix))) {
