@@ -1,6 +1,6 @@
 # UniXNU-tb365fc
 
-[中文](README.md) · [Porting record](porting.toml) · [Maintainer guide](AGENTS.md)
+[中文](README.md) · [Porting record](porting.toml) · [Maintainer guide](AGENTS.md) · [Workspace map (Chinese)](docs/workspace.md)
 
 Experimental UniXNU device repository for the Lenovo Xiaoxin Pad 12.1 (2025), TB365FC. Board `cava_prc_consumer_wifi`, MediaTek MT6835, Mali-G57 MC2, BOE HX83122B 1600 × 2560. Target: iPadOS 17.7.11 (21H461).
 

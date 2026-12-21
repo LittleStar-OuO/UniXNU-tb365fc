@@ -1,6 +1,6 @@
 # UniXNU-tb365fc
 
-[English](README.en.md) · [设备适配记录](porting.toml) · [维护指南](AGENTS.md)
+[English](README.en.md) · [设备适配记录](porting.toml) · [维护指南](AGENTS.md) · [项目总览](docs/workspace.md)
 
 联想小新 Pad 12.1（2025）TB365FC 的实验性 UniXNU 设备仓库。板型 `cava_prc_consumer_wifi`，MediaTek MT6835，Mali-G57 MC2，BOE HX83122B 1600 × 2560。目标为 iPadOS 17.7.11（21H461）。
 
