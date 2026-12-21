@@ -1,0 +1,79 @@
+#!/usr/bin/env python3
+"""Build the JM ICD in a fresh directory with Mesa's host tools on PATH."""
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import subprocess
+import tarfile
+
+HERE = Path(__file__).resolve().parent
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    for name in ('mesa', 'sdk', 'drm-include', 'out'):
+        parser.add_argument('--' + name, type=Path, required=True)
+    args = parser.parse_args()
+    out = args.out.resolve()
+    sdk = args.sdk.resolve(strict=True)
+    drm = args.drm_include.resolve(strict=True)
+    if any(c in str(sdk) + str(drm) for c in "'\r\n"):
+        parser.error('unsupported Meson path')
+    for name, digest in json.loads((HERE / 'drm-headers.json').read_text()).items():
+        if hashlib.sha256((drm / name).read_bytes()).hexdigest() != digest:
+            parser.error(f'DRM header mismatch: {name}')
+    out.mkdir()
+    src, build = out / 'src', out / 'build'
+    src.mkdir()
+    rev = json.loads((HERE / 'inputs.json').read_text())['heads']['mesa-git']
+    env = dict(os.environ, GIT_NO_LAZY_FETCH='1', GIT_ALLOW_PROTOCOL='')
+    with subprocess.Popen(['git', '-C', args.mesa, 'archive', rev, '--', 'VERSION', 'bin', 'build-support',
+                           'include', 'meson.build', 'meson.options', 'src', 'subprojects'],
+                          env=env, stdout=subprocess.PIPE) as git:
+        with tarfile.open(fileobj=git.stdout, mode='r|') as archive:
+            archive.extractall(src, filter='data')
+        if git.wait():
+            raise SystemExit('Incomplete pinned Mesa checkout')
+    subprocess.run(['git', 'apply', '--no-index', HERE / 'panvk.patch'], cwd=src, check=True)
+    for path, digest in json.loads((HERE / 'panvk.json').read_text()).items():
+        if hashlib.sha256((src / path).read_bytes()).hexdigest() != digest:
+            raise SystemExit(f'Source mismatch: {path}')
+    if (src / 'src/panfrost/vulkan/NativeMaliABI.h').read_bytes() != (HERE.parents[1] / 'package/NativeMaliABI.h').read_bytes():
+        raise SystemExit('Driver ABI differs from Mesa')
+    cross = out / 'ios.ini'
+    cross.write_text(f"""[constants]
+flags = ['--target=arm64-apple-ios17.0', '-fuse-ld=lld-19', '-isysroot', '{sdk}', '-Wl,-platform_version,ios,17.0,17.0']
+defines = ['-DHAVE_STRUCT_TIMESPEC', '-UHAVE_DLADDR', '-UHAVE_LIBUNWIND', '-DHAVE_FUNC_ATTRIBUTE_PACKED', '-DHAVE_LIBDRM', '-I{drm}']
+[binaries]
+c = ['clang-19'] + flags
+cpp = ['clang++-19'] + flags
+objc = ['clang-19'] + flags
+objcpp = ['clang++-19'] + flags
+ar = 'llvm-ar-19'
+strip = 'llvm-strip-19'
+pkg-config = 'pkg-config'
+[host_machine]
+system = 'darwin'
+cpu_family = 'aarch64'
+cpu = 'arm64'
+endian = 'little'
+[properties]
+needs_exe_wrapper = true
+[built-in options]
+c_args = defines
+cpp_args = defines
+""")
+    opts = ['buildtype=release', 'vulkan-drivers=panfrost', 'mesa-clc=system', 'precomp-compiler=system',
+            'opengl=false', 'build-tests=false', 'b_ndebug=true']
+    opts.extend(x + '=' for x in ('gallium-drivers', 'platforms', 'tools', 'video-codecs', 'vulkan-layers'))
+    opts.extend(x + '=disabled' for x in ('llvm', 'zstd', 'libunwind', 'spirv-tools', 'glx', 'egl', 'gbm',
+                                          'gles1', 'gles2', 'shared-glapi', 'xmlconfig', 'shader-cache', 'zlib'))
+    subprocess.run(['meson', 'setup', build, src, '--cross-file', cross, '--wrap-mode=nodownload',
+                    *['-D' + opt for opt in opts]], check=True)
+    subprocess.run(['ninja', '-C', build, '-j', '6', 'src/panfrost/vulkan/libvulkan_panfrost.dylib'], check=True)
+
+
+if __name__ == '__main__':
+    main()

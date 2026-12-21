@@ -1,0 +1,8 @@
+{
+  "src/panfrost/vulkan/jm/panvk_vX_cmd_draw.c": "d6c2055aea57b4ea025465c20bee2bc8d8296fef0926edf89b49692688cece46",
+  "src/panfrost/vulkan/panvk_image.c": "9f59b67aeb2e914f9458ee0c0004deb52a99d81728575b9fe2f140d8b14aa0fc",
+  "src/panfrost/vulkan/panvk_vX_cmd_meta.c": "d680a3d741116596f61ff933b3e7ffa5dbc6582937a882c919a272087b03c0b3",
+  "src/panfrost/vulkan/native_drm_darwin.c": "4cdc675907c8a7bd61862ef068bede54b87d404b5c459878c10b8ee892375121",
+  "src/panfrost/vulkan/jm/panvk_vX_gpu_queue.c": "38b5c887eab60216c9c5466da2353876416ce8daf38927431b970db74efd6869",
+  "src/vulkan/runtime/vk_queue.c": "d35ba1ceec3c5d0a7b595c9ce335cf03e78f12f0cb76ad4390b7a49f37221c50"
+}

@@ -1,0 +1,396 @@
+--- a/src/panfrost/vulkan/jm/panvk_vX_cmd_draw.c
++++ b/src/panfrost/vulkan/jm/panvk_vX_cmd_draw.c
+@@ -2138,6 +2138,56 @@
+                                       &cmdbuf->state.gfx.vs.desc, base_instance);
+ }
+
++static void
++v9_emit_varying_descs(const struct panvk_cmd_buffer *cmdbuf,
++                   struct mali_attribute_packed *descs)
++{
++   const struct panvk_shader_variant *vs =
++      panvk_shader_hw_variant(cmdbuf->state.gfx.vs.shader);
++   const struct panvk_shader_variant *fs =
++      panvk_shader_only_variant(get_fs(cmdbuf));
++
++   const struct pan_varying_layout *vs_layout = &vs->info.varyings.formats;
++   const struct pan_varying_layout *fs_format = &fs->info.varyings.formats;
++   pan_varying_layout_require_layout(vs_layout);
++   pan_varying_layout_require_format(fs_format);
++
++   for (uint32_t i = 0; i < fs_format->count; i++) {
++      const struct pan_varying_slot *fs_slot =
++         pan_varying_layout_slot_at(fs_format, i);
++
++      /* Skip empty slots and special varyings. */
++      if (!fs_slot || fs_slot->section != PAN_VARYING_SECTION_GENERIC)
++         continue;
++
++      unsigned offset = 0;
++      enum pipe_format format = PIPE_FORMAT_NONE;
++
++      const struct pan_varying_slot *vs_slot =
++         pan_varying_layout_find_slot(vs_layout, fs_slot->location);
++      if (vs_slot) {
++         nir_alu_type base_type = nir_alu_type_get_base_type(fs_slot->alu_type);
++         nir_alu_type bit_size = nir_alu_type_get_type_size(vs_slot->alu_type);
++
++         offset = vs_slot->offset;
++         format = pan_varying_format(base_type | bit_size, vs_slot->ncomps);
++      }
++
++      pan_pack(&descs[i], ATTRIBUTE, cfg) {
++         cfg.attribute_type = MALI_ATTRIBUTE_TYPE_VERTEX_PACKET;
++         cfg.offset_enable = false;
++         cfg.format = GENX(pan_format_from_pipe_format)(format)->hw;
++         cfg.table = 61;
++         cfg.frequency = MALI_ATTRIBUTE_FREQUENCY_VERTEX;
++         cfg.offset = 1024 + offset;
++         /* On v12+, the hardware-controlled buffer is at index 1 for varyings */
++         cfg.buffer_index = PAN_ARCH >= 12 ? 1 : 0;
++         cfg.attribute_stride = vs_layout->generic_size_B;
++         cfg.packet_stride = vs_layout->generic_size_B + 16;
++      }
++   }
++}
++
+ static VkResult
+ v9_prepare_fs_driver_set(struct panvk_cmd_buffer *cmdbuf)
+ {
+@@ -2146,18 +2196,22 @@
+
+    const struct panvk_shader_desc_info *info = &cmdbuf->state.gfx.fs.shader->desc_info;
+    struct panvk_shader_desc_state *st = &cmdbuf->state.gfx.fs.desc;
+-   uint32_t desc_count = info->dyn_bufs.count + 1;
++   const uint32_t sampler_idx = info->fs_varying_attr_desc_count;
++   const uint32_t desc_count = sampler_idx + info->dyn_bufs.count + 1;
+    struct pan_ptr driver_set = panvk_cmd_alloc_dev_mem(
+       cmdbuf, desc, desc_count * PANVK_DESCRIPTOR_SIZE, PANVK_DESCRIPTOR_SIZE);
+    if (desc_count && !driver_set.gpu)
+       return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+
+    struct panvk_opaque_desc *descs = driver_set.cpu;
+-   pan_cast_and_pack(&descs[0], SAMPLER, cfg) {
++   if (sampler_idx)
++      v9_emit_varying_descs(cmdbuf, (struct mali_attribute_packed *)descs);
++
++   pan_cast_and_pack(&descs[sampler_idx], SAMPLER, cfg) {
+       cfg.clamp_integer_array_indices = false;
+    }
+    panvk_per_arch(cmd_fill_dyn_bufs)(&cmdbuf->state.gfx.desc_state, info,
+-      (struct mali_buffer_packed *)(&descs[1]));
++      (struct mali_buffer_packed *)(&descs[sampler_idx + 1]));
+    st->driver_set.dev_addr = driver_set.gpu;
+    st->driver_set.size = desc_count * PANVK_DESCRIPTOR_SIZE;
+    return VK_SUCCESS;
+@@ -2312,16 +2366,47 @@
+    panvk_depth_range(&cmdbuf->state.gfx, &dyns->vp, &z_min, &z_max);
+
+    const bool secondary_shader = vs->info.vs.secondary_enable && fs != NULL;
+-   /* Use the real varying count from the linked vs/fs pair instead of a
+-    * vkcube-only hardcoded guess. Position is IDVS-side and not counted here,
+-    * so vs varying count (fs consumes a subset/same set) drives the stride. */
+-   const unsigned vary_slots = MAX2(vs->info.varyings.formats.count, 1);
+-   /* The compiler places varyings by layout offset, not densely by count:
+-    * use the layout's real byte size (as CSF does) so a vertex's varyings
+-    * never spill into the next vertex packet. Never smaller than before. */
+-   const unsigned vary_bytes =
+-      MAX2(vary_slots * 16, ALIGN_POT(vs->info.varyings.formats.generic_size_B, 16));
+-   const unsigned vary_stride = secondary_shader ? vary_bytes : 0;
++   const unsigned vary_slots = vs->info.varyings.formats.count;
++   const unsigned vary_stride =
++      secondary_shader ? vs->info.varyings.formats.generic_size_B : 0;
++   if (fs && info->vertex.count == 6 && info->index.index_size &&
++       cmdbuf->state.gfx.render.fb.layout.rt_count == 2) {
++      extern void native_mali_log(const char *fmt, ...);
++      static unsigned count;
++      unsigned id = __atomic_fetch_add(&count, 1, __ATOMIC_RELAXED);
++      if (id < 6) {
++         native_mali_log("v9need n=%u ld=%u desc=%u dyn=%u", id,
++                         (unsigned)fs->info.bifrost.uses_ld_var,
++                         (unsigned)cmdbuf->state.gfx.fs.shader->desc_info.fs_varying_attr_desc_count,
++                         (unsigned)cmdbuf->state.gfx.fs.shader->desc_info.dyn_bufs.count);
++         for (unsigned stage = 0; stage < 2; ++stage) {
++            const struct pan_varying_layout *layout =
++               stage ? &fs->info.varyings.formats : &vs->info.varyings.formats;
++            if (!(layout->known & PAN_VARYING_FORMAT_KNOWN))
++               continue;
++            for (unsigned i = 0; i < MIN2(layout->count, 8); ++i) {
++               const struct pan_varying_slot *s = &layout->slots[i];
++               if (!pan_varying_slot_is_empty(s))
++                  native_mali_log("v9io n=%u fs=%u i=%u loc=%u type=%u comps=%u off=%d",
++                                  id, stage, i, (unsigned)s->location,
++                                  (unsigned)s->alu_type, (unsigned)s->ncomps,
++                                  (layout->known & PAN_VARYING_LAYOUT_KNOWN) ?
++                                     (int)s->offset : -1);
++            }
++         }
++      }
++      if (id < 48)
++         native_mali_log("v9link n=%u job=%llx sec=%d var=%llx vs=%u/%u fs=%u/%u attr=%u pkt=%u regs=%u/%u",
++                         id, (unsigned long long)job.gpu, (int)secondary_shader,
++                         panvk_priv_mem_check_alloc(vs->spds.var) ?
++                            (unsigned long long)panvk_priv_mem_dev_addr(vs->spds.var) : 0ull,
++                         (unsigned)vs->info.varyings.formats.count,
++                         (unsigned)vs->info.varyings.formats.generic_size_B,
++                         (unsigned)fs->info.varyings.formats.count,
++                         (unsigned)fs->info.varyings.formats.generic_size_B,
++                         vary_stride, vary_stride + 16,
++                         (unsigned)vs->info.vs.secondary_work_reg_count, (unsigned)fs->info.work_reg_count);
++   }
+    {
+       /* diag677: the vertex stage's own numbers. A zero/odd no_psiz_offset or a varying layout the strides
+          below do not match is how "the tiler receives nothing" happens with every job field otherwise sane. */
+@@ -2435,15 +2520,27 @@
+          cfg.flags_0.shader_modifies_coverage = !v61a_no_smc() &&
+             (fs->info.fs.can_discard || fs->info.fs.writes_coverage ||
+              dyns->ms.alpha_to_coverage_enable);
+-         /* FPK would discard what lies underneath; only allowed when blending
+-          * doesn't read the destination (and no alpha-to-coverage). */
+-         cfg.flags_0.allow_forward_pixel_to_kill =
+-            fs->info.fs.can_fpk &&
+-            !cmdbuf->state.gfx.cb.info.any_dest_read &&
+-            !dyns->ms.alpha_to_coverage_enable;
++         const uint8_t bound = cmdbuf->state.gfx.render.bound_attachments &
++                               MESA_VK_RP_ATTACHMENT_ANY_COLOR_BITS;
++         const uint8_t written = color_attachment_written_mask(fs, &dyns->cal);
++         const uint8_t read = color_attachment_read_mask(fs, &dyns->ial, bound);
++         const bool ordered = dyns->rasterization_order_access & VK_IMAGE_ASPECT_COLOR_BIT;
++         const bool eligible = fs->info.fs.can_fpk &&
++                               !cmdbuf->state.gfx.cb.info.any_dest_read &&
++                               !dyns->ms.alpha_to_coverage_enable;
++         const bool allow = eligible && !(bound & ~written) &&
++                            !(read & written) && !ordered;
++         cfg.flags_0.allow_forward_pixel_to_kill = allow;
+          cfg.flags_0.allow_forward_pixel_to_be_killed = !fs->info.writes_global;
+-         cfg.flags_1.render_target_mask =
+-            color_attachment_written_mask(fs, &cmdbuf->vk.dynamic_graphics_state.cal);
++         cfg.flags_1.render_target_mask = written;
++         if (read || ordered || eligible != allow) {
++            extern void native_mali_log(const char *fmt, ...);
++            static unsigned counts[2];
++            unsigned kind = (read || ordered) ? 1 : 0;
++            if (__atomic_fetch_add(&counts[kind], 1, __ATOMIC_RELAXED) < 16)
++               native_mali_log("v9fpk bound=%x written=%x read=%x order=%d old=%d new=%d",
++                               bound, written, read, ordered, eligible, allow);
++         }
+          {
+             /* diag675: the v9 job's own render-target mask beside the shader's written outputs and the attachment
+                map. A mask of 0 masks every fragment: the load clear still lands, the draws write nothing. */
+--- a/src/panfrost/vulkan/panvk_image.c
++++ b/src/panfrost/vulkan/panvk_image.c
+@@ -219,6 +219,22 @@
+       if (PANVK_DEBUG(NO_AFBC))
+          return false;
+
++      if (arch == 9 && image->vk.tiling == VK_IMAGE_TILING_OPTIMAL &&
++          image->vk.format == VK_FORMAT_R8G8B8A8_UNORM &&
++          (image->vk.usage & VK_IMAGE_USAGE_TRANSFER_DST_BIT)) {
++         extern unsigned rgba_probe[4];
++         __atomic_fetch_add(&rgba_probe[0], 1, __ATOMIC_RELAXED);
++         if (image->vk.extent.width == 120 && image->vk.extent.height == 120)
++            __atomic_fetch_add(&rgba_probe[1], 1, __ATOMIC_RELAXED);
++         return false;
++      }
++      /* AFBC forces graphics uploads, which truncate R8 masks on v9 JM. */
++      if (arch == 9 && image->vk.tiling == VK_IMAGE_TILING_OPTIMAL &&
++          (image->vk.format == VK_FORMAT_R8_UNORM ||
++           image->vk.format == VK_FORMAT_B8G8R8A8_UNORM) &&
++          (image->vk.usage & VK_IMAGE_USAGE_TRANSFER_DST_BIT))
++         return false;
++
+       /* Can't do AFBC if store/host copy is requested. */
+       if ((image->vk.usage | image->vk.stencil_usage) &
+           (VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_HOST_TRANSFER_BIT))
+@@ -490,6 +506,15 @@
+
+       struct pan_image *pan_img = PAN_IMAGE_FROM(arch, image, plane);
+       const uint8_t pan_plane = PAN_IMAGE_PLANE_INDEX_FROM(arch, image, plane);
++
++      /* Reject unsupported host pitches before the runtime aliases the image. */
++      if (explicit_info && image->vk.drm_format_mod == DRM_FORMAT_MOD_LINEAR &&
++          (image->vk.external_handle_types & VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT)) {
++         const unsigned alignment = pan_linear_or_tiled_row_align_req(
++            arch, pan_img->props.format, pan_plane);
++         if (explicit_info->pPlaneLayouts[plane].rowPitch % alignment)
++            return VK_ERROR_INVALID_DRM_FORMAT_MODIFIER_PLANE_LAYOUT_EXT;
++      }
+
+       pan_img->planes[pan_plane] = &image->planes[plane].plane;
+       if (!pan_image_layout_init(arch, pan_img, pan_plane, &plane_layout)) {
+--- a/src/panfrost/vulkan/panvk_vX_cmd_meta.c
++++ b/src/panfrost/vulkan/panvk_vX_cmd_meta.c
+@@ -424,6 +424,12 @@
+       return;
+
+    const bool use_gfx_pipeline = copy_to_image_use_gfx_pipeline(img);
++   if (img->vk.format == VK_FORMAT_R8G8B8A8_UNORM && pCopyBufferToImageInfo->regionCount) {
++      extern unsigned rgba_probe[4];
++      const VkExtent3D extent = pCopyBufferToImageInfo->pRegions[0].imageExtent;
++      if (extent.width == 120 && extent.height == 120)
++         __atomic_fetch_add(&rgba_probe[use_gfx_pipeline ? 3 : 2], 1, __ATOMIC_RELAXED);
++   }
+    struct vk_meta_copy_image_properties img_props =
+       panvk_meta_copy_get_image_properties(img, use_gfx_pipeline, true);
+
+--- a/src/panfrost/vulkan/native_drm_darwin.c
++++ b/src/panfrost/vulkan/native_drm_darwin.c
+@@ -25,6 +25,7 @@
+ #include <sys/mman.h>
+ #include <sys/stat.h>
+ #include <unistd.h>
++#include <time.h>
+
+ #include <IOKit/IOKitLib.h>
+
+@@ -392,8 +393,13 @@
+         .bytes = bytes,
+     };
+     MaliAbiHandle reply = {};
++    uint64_t started = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+     kern_return_t kr = mali_call(c, kMaliAbiMethodBoImport, &req, sizeof(req),
+                                  &reply, sizeof(reply));
++    uint64_t elapsed = (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - started) / 1000;
++    static unsigned imports[2];
++    if (bytes >= 16000000 && __atomic_fetch_add(&imports[elapsed >= 50000], 1, __ATOMIC_RELAXED) < 32)
++        native_mali_log("md-import pid=%d t=%llu us=%llu bytes=%llu kr=%x",getpid(),(unsigned long long)(started/1000),(unsigned long long)elapsed,(unsigned long long)bytes,(unsigned)kr);
+     if (kr != KERN_SUCCESS || !reply.handle) {
+         native_mali_log("md ih fail addr=%llx sz=%llu kr=%x",
+                         (unsigned long long)(uintptr_t)addr,
+@@ -748,14 +754,20 @@
+     }
+ }
+
++unsigned rgba_probe[4];
+ static int mali_ioctl_submit(struct mali_conn *c, struct drm_panfrost_submit *a)
+ {
++    uint64_t start = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+     const uint32_t *in_syncs = (const uint32_t *)(uintptr_t)a->in_syncs;
+     for (uint32_t i = 0; i < a->in_sync_count; i++) {
+         struct mali_syncobj *s = syncobj_of(in_syncs[i]);
+         if (s && !s->signaled) {
+-            if (syncobj_wait_one(s, 0, 1000000000LL) != 0)
++            if (syncobj_wait_one(s, 0, 1000000000LL) != 0) {
++                static unsigned timeouts;
++                if (__atomic_fetch_add(&timeouts, 1, __ATOMIC_RELAXED)<16)
++                    native_mali_log("md-timeout pid=%d us=%llu",getpid(),(unsigned long long)((clock_gettime_nsec_np(CLOCK_UPTIME_RAW)-start)/1000));
+                 return -ETIMEDOUT;
++            }
+         }
+     }
+     MaliAbiSubmitRequest req = {};
+@@ -767,8 +779,21 @@
+         req.buffers[req.buffer_count++] = bo ? bo->va : 0;
+     }
+     MaliAbiSubmitReply reply = {};
++    const uint64_t before = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+     kern_return_t kr = mali_call(c, kMaliAbiMethodSubmit, &req, sizeof(req),
+                                  &reply, sizeof(reply));
++    const uint64_t end = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
++    static unsigned last_window;
++    unsigned window = (unsigned)(end / 10000000000ULL);
++    if (window >= 38 && __atomic_exchange_n(&last_window,window,__ATOMIC_RELAXED) != window) {
++        unsigned n[4];
++        for (int i=0;i<4;i++) n[i]=__atomic_load_n(&rgba_probe[i],__ATOMIC_RELAXED);
++        native_mali_log("rgba-count pid=%d sec=%u layout=%u icon=%u compute=%u gfx=%u",getpid(),(unsigned)(end/1000000000ULL),n[0],n[1],n[2],n[3]);
++    }
++    static unsigned counts[2];
++    unsigned bucket = start >= 290000000000ULL;
++    if ((bucket || end-start >= 50000000) && __atomic_fetch_add(&counts[bucket],1,__ATOMIC_RELAXED)<(bucket ? 128u : 32u))
++        native_mali_log("md-window pid=%d t=%llu pre=%llu call=%llu sync=%u req=%x nbo=%u kr=%x",getpid(),(unsigned long long)(start/1000),(unsigned long long)((before-start)/1000),(unsigned long long)((end-before)/1000),a->in_sync_count,a->requirements,a->bo_handle_count,(unsigned)kr);
+     {
+         static unsigned mdSubLogged;
+         if (kr != KERN_SUCCESS && mdSubLogged < 10) {
+@@ -788,13 +813,17 @@
+             mdSubLogged++;
+         }
+     }
++    if (kr != KERN_SUCCESS) {
++        native_mali_log("md submit rejected pid=%d req=%x kr=%x", getpid(), a->requirements, (unsigned)kr);
++        return -EIO;
++    }
+     struct mali_syncobj *out = syncobj_of(a->out_sync);
+     if (out) {
+         out->signaled = true;
+         out->point = reply.fence ? reply.fence : 1;
+         out->payload = (uint32_t)reply.fence;
+     }
+-    return kr == KERN_SUCCESS ? 0 : -EIO;
++    return 0;
+ }
+
+ static int mali_ioctl_get_param(struct mali_conn *c,
+--- a/src/panfrost/vulkan/jm/panvk_vX_gpu_queue.c
++++ b/src/panfrost/vulkan/jm/panvk_vX_gpu_queue.c
+@@ -31,7 +31,7 @@
+
+ #include "pan_encoder.h"
+
+-static void
++static VkResult
+ panvk_queue_submit_batch(struct panvk_gpu_queue *queue,
+                          struct panvk_cmd_buffer *cmdbuf,
+                          struct panvk_batch *batch, uint32_t *bos,
+@@ -107,7 +107,13 @@
+       };
+
+       ret = pan_kmod_ioctl(dev->drm_fd, DRM_IOCTL_PANFROST_SUBMIT, &submit);
+-      assert(!ret);
++      if (ret) {
++         extern void native_mali_log(const char *fmt, ...);
++         static unsigned failLogs;
++         if (__atomic_fetch_add(&failLogs, 1, __ATOMIC_RELAXED) < 8)
++            native_mali_log("md submit fail vtc req=%x ret=%d", submit.requirements, ret);
++         return VK_ERROR_UNKNOWN;
++      }
+
+       {
+          /* diag676/682/683: did the MALLOC_VERTEX bin anything? The kernel's submit is synchronous, so the
+@@ -259,7 +265,13 @@
+       }
+
+       ret = pan_kmod_ioctl(dev->drm_fd, DRM_IOCTL_PANFROST_SUBMIT, &submit);
+-      assert(!ret);
++      if (ret) {
++         extern void native_mali_log(const char *fmt, ...);
++         static unsigned failLogs;
++         if (__atomic_fetch_add(&failLogs, 1, __ATOMIC_RELAXED) < 8)
++            native_mali_log("md submit fail frag req=%x ret=%d", submit.requirements, ret);
++         return VK_ERROR_UNKNOWN;
++      }
+       if (PANVK_DEBUG(TRACE) || PANVK_DEBUG(SYNC)) {
+          ret = drmSyncobjWait(dev->drm_fd, &submit.out_sync, 1, INT64_MAX, 0,
+                               NULL);
+@@ -287,6 +299,7 @@
+       pandecode_next_frame(dev->debug.decode_ctx);
+
+    batch->issued = true;
++   return VK_SUCCESS;
+ }
+
+ static void
+@@ -468,8 +481,10 @@
+
+          panvk_add_wait_event_syncobjs(batch, in_fences, &nr_in_fences);
+
+-         panvk_queue_submit_batch(queue, cmdbuf, batch, bos, nr_bos, in_fences,
+-                                  nr_in_fences);
++         VkResult result = panvk_queue_submit_batch(queue, cmdbuf, batch, bos,
++                                                    nr_bos, in_fences, nr_in_fences);
++         if (result != VK_SUCCESS)
++            return result;
+
+          panvk_signal_event_syncobjs(queue, batch);
+       }
+--- a/src/vulkan/runtime/vk_queue.c
++++ b/src/vulkan/runtime/vk_queue.c
+@@ -706,6 +706,8 @@
+
+       result = vk_queue_submit_final(queue, submit);
+       if (unlikely(result != VK_SUCCESS)) {
+-         result = vk_queue_set_lost(queue, "queue::driver_submit failed");
++         /* diag1018: fail this submission only; keep the queue and device usable. */
++         list_del(&submit->link);
++         vk_queue_submit_destroy(queue, submit);
+          goto done;
+       }

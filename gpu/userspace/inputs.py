@@ -9,19 +9,9 @@ Hashes are SHA-256 of LF-normalized bytes. Git checks tracked changes against
 HEAD plus nonignored additions; modes, generated SPV, local notes and Mesa's
 CI documentation link are outside scope. Review changes before updating locks.
 
-Build gaps (not verified by this check): diag896/rust.sh needs Rust >=1.98,
-aarch64-apple-ios, locked offline Cargo cache, LLVM 19 and three assembled AIR
-inputs (NMB_FIXTURE_AIR, NMB_FC_AIR, NMB_SCANOUT_AIR), NMB_RUNTIME_ID=mali-jm-test.
-build-bridge-mali.sh alone uses different paths and no lock. Plugin: iOS 17.5
-SDK, deployment 17.0, clang++/lld 19, Mali UAPI, Mesa headers, static bridge.
-Mesa patches alone do not reproduce the ICD: diag917/compile.py reuses Ninja
-commands, generated files and diag870/v9.a; build-shim.sh uses clang 24 and
-an ICD hash suffix. diag986/plugin.sh checks 54a90cf2, diag1168 carries
-9f262eb1; diag1168/build.sh references diag1147 trust, not a plugin rebuild.
-No proven link between this source selection and shipped binaries.
-Board packers require gpu/out/{mali-vk-probe,libvulkan_panfrost.dylib,ngpu-init};
-include NativeMaliMetal.bundle explicitly for Metal. Trust needs original v2
-bundle + signed trio + plugin executable and ALL bundle dylibs separately.
+This script audits the legacy workspace only. For independent builds use
+build-metal.py, build-panvk.py and stage-runtime.py with the pinned repositories.
+The resulting objects are diagnostic candidates, not hardware-qualified binaries.
 """
 import argparse
 import hashlib
