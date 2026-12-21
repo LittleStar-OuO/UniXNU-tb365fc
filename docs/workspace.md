@@ -86,3 +86,15 @@ python3 -I scripts/build-gpu-runtime.py --runtime "$WORK/runtime" --original-tru
 在设备仓执行 `python3 -I scripts/build-vendor-boot.py --help`。必须提供 `--uefi`、62 MiB FAT `--payload`、原厂 vendor_boot 的 `--dtb`、对应的 `--kernel`、`--trust` 和不存在的 `--output`。vendor DTB 的 SHA-256 为 `41809e82b497f13aae1111e3293892f0334f8e9873a879874b537e1337e51674`，不要用 UEFI 内嵌 DTB 或 XNU ADT 替代。
 
 工具读取 FAT 内的三项复位参数、内核、信任包及 ADT，再核对生成镜像的头部、上限和各数据段。历史封装测试不代表已从源码生成可启动的内核，也不是刷机授权。
+
+### 21H461 离线封装验证（不可部署）
+
+从框架目录执行。`D` 是板仓，`WORK` 是上文已验证的 GPU 构建目录，`UEFI` 是固件仓，`VENDOR_DTB` 是提取的 vendor DTB。示例身份为合成值，未加入 Data 种子，GPU 插件独立保存。`--trust-cache` 用于原厂白名单输入；自建包需使用框架的 owner 参数。
+
+```sh
+B=out/tb365fc/ipados-17.7.11-21H461/tb365fc
+TRUST="$WORK/bundles/native-mali-trust.bundle"
+(cd "$WORK/bundles" && sha256sum -c SHA256SUMS)
+./unixnu build payload -D "$D" --unique-chip-id 0x0123456789abcdef --owner-trust-cache "$TRUST"
+python3 -I "$D/scripts/build-vendor-boot.py" --uefi "$UEFI" --dtb "$VENDOR_DTB" --payload "$B/payload/payload.img" --kernel "$B/kernel/kernel.macho" --trust "$TRUST" --output out/offline-test-seed-only.img
+```
