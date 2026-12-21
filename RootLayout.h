@@ -4,7 +4,7 @@
 // ---- userdata-LUN GPT and the root-image manifest ------------------------------------------
 struct RootWindow {
   char name[32];
-  uint64_t offset;   // bytes from the start of the userdata partition
+  uint64_t offset;   // bytes from the start of the unixnu partition
   uint64_t size;     // bytes
   uint8_t sha256[32];
 };
@@ -54,9 +54,7 @@ static bool rootEntryUsed (const uint8_t *entry)
   return used != 0;
 }
 
-// Find the root partition ("unixnu", falling back to "userdata") in the userdata LUN's primary GPT
-// (4096-byte sectors), then read the manifest at its first block. Read-only. Returns false only if
-// the GPT itself is unusable.
+// Android userdata is never a substitute for a missing unixnu partition.
 static bool findRootLayout (RootLayout *layout, const char **why)
 {
   gRootDiagnostic.stage = "GPT header";
@@ -125,9 +123,8 @@ static bool findRootLayout (RootLayout *layout, const char **why)
     return false;
   }
   static const char wantedUnixnu[] = "unixnu";
-  static const char wantedUserdata[] = "userdata";
-  bool foundUnixnu = false, foundUserdata = false;
-  uint64_t unixnuFirst = 0, unixnuLast = 0, userdataFirst = 0, userdataLast = 0;
+  bool foundUnixnu = false;
+  uint64_t unixnuFirst = 0, unixnuLast = 0;
   for (uint32_t index = 0; index < count; index++) {
     const uint8_t *entry = gScratch + index * 128;
     if (!rootEntryUsed (entry)) continue;
@@ -153,13 +150,6 @@ static bool findRootLayout (RootLayout *layout, const char **why)
         break;
       }
     }
-    bool matchUserdata = true;
-    for (unsigned c = 0; c < sizeof (wantedUserdata); c++) {
-      if (entry[56 + 2 * c] != static_cast<uint8_t> (wantedUserdata[c]) || entry[57 + 2 * c] != 0) {
-        matchUserdata = false;
-        break;
-      }
-    }
     if (matchUnixnu) {
       if (foundUnixnu) {
         *why = "duplicate unixnu partition";
@@ -173,37 +163,19 @@ static bool findRootLayout (RootLayout *layout, const char **why)
       unixnuLast = le64 (entry + 40);
       foundUnixnu = true;
     }
-    if (matchUserdata) {
-      if (foundUserdata) {
-        *why = "duplicate userdata partition";
-        return false;
-      }
-      if (entryFirst < first || entryLast > last) {
-        *why = "userdata partition bounds";
-        return false;
-      }
-      userdataFirst = le64 (entry + 32);
-      userdataLast = le64 (entry + 40);
-      foundUserdata = true;
-    }
   }
-  if (foundUnixnu) {
-    layout->userdataFirst = unixnuFirst;
-    layout->userdataLast = unixnuLast;
-  } else if (foundUserdata) {
-    layout->userdataFirst = userdataFirst;
-    layout->userdataLast = userdataLast;
-  }
-  if ((!foundUnixnu && !foundUserdata) || layout->userdataLast < layout->userdataFirst) {
-    *why = "no unixnu/userdata partition";
+  if (!foundUnixnu || unixnuLast - unixnuFirst + 1 != 2621440ULL) {
+    *why = "missing or wrong-sized unixnu partition";
     return false;
   }
+  layout->userdataFirst = unixnuFirst;
+  layout->userdataLast = unixnuLast;
   gRootDiagnostic.first = layout->userdataFirst;
   gRootDiagnostic.last = layout->userdataLast;
   gRootDiagnostic.stage = "root manifest";
   // First block of the partition: manifest if the root image was flashed, ext4 otherwise.
   if (hostRead4k (kUserdataLun, layout->userdataFirst, 1, gScratch) != kIOReturnSuccess) {
-    *why = "userdata first block read";
+    *why = "unixnu first block read";
     return false;
   }
   if (gRootDiagnosticEnabled) {

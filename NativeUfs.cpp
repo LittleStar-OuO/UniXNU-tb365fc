@@ -630,13 +630,13 @@ struct StoreGeometry {
 };
 StoreGeometry gStoreGeometry;
 uint64_t gStoreRegionFirst, gStoreRegionBlocks;
-// The diagnostic log (sheng-log=1): always the last 32 MiB of userdata, so the Data store's place does not depend on logging.
+// The diagnostic log (sheng-log=1): always the last 32 MiB of unixnu, so the Data store's place does not depend on logging.
 constexpr uint64_t kLogReserveBlocks = 8192;
 // The log's export region: the 256 MiB just below the log window (the render server's pipeline caches, kits/sheng BootLog.c). It is
 // part of the log's write window, so the store ends below both.
 constexpr uint64_t kExportBlocks = 65536;
 uint64_t gLogRegionFirst, gLogRegionBlocks;
-// The reserve at the end of userdata that the Data store stays clear of: the log and its export region sit inside it (sheng-log=1), the rest
+// The reserve at the end of unixnu that the Data store stays clear of: the log and its export region sit inside it (sheng-log=1), the rest
 // is unused. sheng-log-reserve=<MiB>, default 1024; 0 gives all the room to Data and is only accepted with the log off. The store's place
 // depends on it, so an image keeps one value for its whole life (a different value moves the store: the old one is read as blank).
 constexpr uint32_t kDefaultReserveMiB = 1024;
@@ -864,8 +864,6 @@ static void dumpPreviousLog (uint64_t userdataLast)
   }
 }
 
-// Raw block read at an absolute userdata LBA (boot-arg gpu-addon-lba): the GPU addon blob lives in the
-// log/export window, which the data store never uses, so it survives payload rebuilds and reboots.
 extern "C" uint64_t native_ufs_partition_first (void) { return gStoreGeometry.valid ? gStoreGeometry.first : 0; }
 
 extern "C" int native_ufs_read_blocks (uint64_t absoluteLba, uint32_t blocks, void *dst)
@@ -879,6 +877,16 @@ extern "C" int native_ufs_read_blocks (uint64_t absoluteLba, uint32_t blocks, vo
     blocks -= chunk;
   }
   return 1;
+}
+
+extern "C" int native_ufs_read_gpu_addon (uint64_t relative, uint32_t blocks, void *dst)
+{
+  constexpr uint64_t addonBlocks = 8192;
+  if (!gStoreGeometry.valid || !blocks || blocks > addonBlocks || relative != 2605056 ||
+      reserveBlocks () < addonBlocks + kLogReserveBlocks ||
+      gStoreGeometry.last - gStoreGeometry.first + 1 != relative + addonBlocks + kLogReserveBlocks ||
+      gStoreGeometry.imageBytes > relative * 4096ULL) return 0;
+  return native_ufs_read_blocks (gStoreGeometry.first + relative, blocks, dst);
 }
 
 // The export region below the log window: its size in blocks once the log is open, else 0; writes at a block offset inside it.
