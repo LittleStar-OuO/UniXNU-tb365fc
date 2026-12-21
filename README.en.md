@@ -29,9 +29,10 @@ python3 scripts/porting-record.py check --device "$D"
 ./unixnu tree -D "$D"
 ./unixnu build package -D "$D"
 ./unixnu build firmware --uefi ../uefi-tb365fc -D "$D"
-./unixnu build kernel -D "$D"
+python3 -I "$D/scripts/stage-abi-reference.py" --tree out/tb365fc/ipados-17.7.11-21H461/tb365fc/tree --input "$ABI_INPUTS"
+./unixnu build kernel -D "$D" --kernelcache "$KERNELCACHE"
 ```
 
-The [board](board.toml) uses the 21H461 profile layout from sheng. Use framework `aab2060`, firmware `c399733`, the sibling `TB365FC-ShengUfs` Git repository and the [source lock](unixnu.lock). The storage fork is local; upstream SM8550 code is not a substitute. Firmware needs the [measured MT6835 DTB](proprietary-files.txt). See [workspace notes](docs/workspace.md) for offline checks and outstanding ABI inputs. Build steps are not deployment instructions.
+The [board](board.toml) uses the 21H461 profile layout from sheng. Use framework `ea7ae06`, firmware `c399733`, the sibling `TB365FC-ShengUfs` Git repository and the [source lock](unixnu.lock). The storage fork is local; upstream SM8550 code is not a substitute. Firmware needs the [measured MT6835 DTB](proprietary-files.txt). See [workspace notes](docs/workspace.md) for offline checks and outstanding ABI inputs. Build steps are not deployment instructions.
 
 [Porting](https://unixnu.com/porting/) · [Device repository](https://unixnu.com/porting/device-repository) · [Record format](https://unixnu.com/porting/records) · [GPU guide](https://unixnu.com/porting/gpu)

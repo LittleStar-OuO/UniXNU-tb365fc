@@ -29,9 +29,10 @@ python3 scripts/porting-record.py check --device "$D"
 ./unixnu tree -D "$D"
 ./unixnu build package -D "$D"
 ./unixnu build firmware --uefi ../uefi-tb365fc -D "$D"
-./unixnu build kernel -D "$D"
+python3 -I "$D/scripts/stage-abi-reference.py" --tree out/tb365fc/ipados-17.7.11-21H461/tb365fc/tree --input "$ABI_INPUTS"
+./unixnu build kernel -D "$D" --kernelcache "$KERNELCACHE"
 ```
 
-[配置](board.toml)按官方 sheng 的 21H461 配方分层。使用本地框架 `aab2060`、UEFI `c399733`、同级 `TB365FC-ShengUfs` Git 仓和 [锁文件](unixnu.lock)。板级存储子模块尚未发布；不要替换成 SM8550 驱动。固件需提供 [MT6835 DTB](proprietary-files.txt)。独立构建、保护检查和未闭合的 ABI 输入见[工程总览](docs/workspace.md)。以上为构建步骤，不是刷机指南。
+[配置](board.toml)按官方 sheng 的 21H461 配方分层。使用本地框架 `ea7ae06`、UEFI `c399733`、同级 `TB365FC-ShengUfs` Git 仓和 [锁文件](unixnu.lock)。板级存储子模块尚未发布；不要替换成 SM8550 驱动。固件需提供 [MT6835 DTB](proprietary-files.txt)。独立构建、保护检查和未闭合的 ABI 输入见[工程总览](docs/workspace.md)。以上为构建步骤，不是刷机指南。
 
 [移植流程](https://unixnu.com/zh/porting/) · [设备仓库规范](https://unixnu.com/zh/porting/device-repository) · [适配记录格式](https://unixnu.com/zh/porting/records) · [GPU 参考](https://unixnu.com/porting/gpu)

@@ -1,0 +1,51 @@
+#!/usr/bin/env python3
+"""Build the isolated diag1178 kernel after defconfig and offline source staging."""
+import argparse
+from pathlib import Path
+import subprocess
+import sys
+
+BOARD = Path(__file__).resolve().parents[1]
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    for name in ('framework', 'out', 'kernelcache', 'abi'):
+        parser.add_argument('--' + name, type=Path, required=True)
+    parser.add_argument('-j', type=int, required=True)
+    args = parser.parse_args()
+    framework = args.framework.resolve(strict=True)
+    out = args.out.resolve(strict=True)
+    if out == (framework / 'out').resolve() or args.j < 1:
+        parser.error('use a dedicated diagnostic output and positive job count')
+    sys.path.insert(0, str(framework / 'scripts'))
+    from unixnu import cli, kernel
+    options = cli.parser().parse_args(['build', 'kernel', '-D', str(BOARD), '--out', str(out),
+                                       '--kernelcache', str(args.kernelcache.resolve(strict=True)), '-j', str(args.j)])
+    ctx = cli.Context(options)
+    ctx.refuse_example()
+    ctx.need_config()
+    tree = ctx.tree
+    if tree.resolve() != tree or not tree.is_relative_to(out) or (ctx.work / 'kernel').exists():
+        parser.error('expected a fresh isolated output tree')
+    if tree.exists() and any(p.name != '.cache' for p in tree.iterdir()):
+        parser.error('only source caches may be staged before the diagnostic build')
+    modules = cli.prepare(ctx, ['kernel'])
+    overlay = ctx.work / 'diag1178'
+    subprocess.run([sys.executable, '-I', BOARD / 'scripts/prepare-diagnostic.py',
+                    '--tree', tree, '--output', overlay], check=True)
+    subprocess.run([sys.executable, '-I', BOARD / 'scripts/stage-abi-reference.py',
+                    '--tree', tree, '--input', args.abi], check=True)
+    for name in ('drivers/ArmCpu', 'drivers/GopFramebuffer', 'kits/tb365fc'):
+        link = tree / name
+        if not link.is_symlink():
+            parser.error(f'expected a module link: {link}')
+        link.unlink()
+        (overlay / name).rename(link)
+    (overlay / 'scripts/build-arm-driver.py').replace(tree / 'scripts/build-arm-driver.py')
+    kernel.build(ctx, modules)
+    kernel.prelink(ctx)
+
+
+if __name__ == '__main__':
+    main()

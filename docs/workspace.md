@@ -12,7 +12,7 @@
 
 按 [sheng 358df514](https://github.com/UniXNU/UniXNU-sheng/tree/358df514adf25918951b6391954964776d215315) 的 `os_overrides.ipados-17.7.11-21H461` 组织，保留 MT6835 平台的 ABI 和板级脚本。下列路径相对新工作区，`tmp/` 名称仅描述旧实验来源。
 
-- `UniXNU`：`aab2060`，原框架上移植官方 `733ec93c` 的 OS 覆盖语义。DarwinBoot `90acb0c` 和 GopFramebuffer `cefb351` 仍需本地仓库对象，公开 URL 不保证提供这些提交。
+- `UniXNU`：`ea7ae06`，原框架上移植官方 `733ec93c` 的 OS 覆盖语义。DarwinBoot `90acb0c` 和 GopFramebuffer `cefb351` 仍需本地仓库对象，公开 URL 不保证提供这些提交。
 - `UniXNU-mt6835-common`：`feeds.toml` 固定 `694324c`，不使用机器私有的 `local.toml`。`unixnu.lock` 由 `fetch` 生成，子模块以 gitlink 为准。
 - `TB365FC-ShengUfs`：保留板仓原文件历史的同级 Git 源，提交 `b71c873`。从受信任的本地源克隆板仓时须同时准备该仓并初始化 `drivers/ShengUfs`。不要全局开启任意本地协议。
 - `uefi-tb365fc`：`c399733`。事先核对忽略目录下的 `Resources/DTBs/tb365fc.dtb`，不要用骨架 DTS 冒充。`board.toml` 临时应用 `Resources/MuPatches/TB365FC.patch` 到锁定的 edk2，而非手改 Mu 子模块。
@@ -46,7 +46,7 @@
 ```sh
 D=../UniXNU-tb365fc
 T=out/tb365fc/ipados-17.7.11-21H461/tb365fc/tree
-python3 -I scripts/unixnu/test_profiles.py
+python3 -I -m unittest discover -s scripts/unixnu -p 'test_*.py'
 python3 -I "$D/scripts/stage-abi-reference.py" --tree "$T" --input "$ABI_INPUTS"
 python3 -I "$D/patches/diag1178/test_guard.py"
 python3 -I "$D/scripts/prepare-diagnostic.py" --tree "$T" --output out/diag-export
@@ -98,3 +98,14 @@ TRUST="$WORK/bundles/native-mali-trust.bundle"
 ./unixnu build payload -D "$D" --unique-chip-id 0x0123456789abcdef --owner-trust-cache "$TRUST"
 python3 -I "$D/scripts/build-vendor-boot.py" --uefi "$UEFI" --dtb "$VENDOR_DTB" --payload "$B/payload/payload.img" --kernel "$B/kernel/kernel.macho" --trust "$TRUST" --output out/offline-test-seed-only.img
 ```
+
+### 1178 诊断内核（独立、一次性）
+
+从框架目录运行，`DIAG` 为全新独立目录，不可使用常规 `out`。先准备固定子模块和独立的离线 `feeds`；`KERNELCACHE` 为 21H461 解压后的原始输入。Linux 离线时仅在 `$DIAG/tb365fc/ipados-17.7.11-21H461/tb365fc/tree/.cache` 预置 `sources`、`linux/Libc`、`linux/llvm-project` 源缓存，不复制 build、fakeroot 或旧库。不要提前执行 `tree`。
+
+```sh
+./unixnu defconfig tb365fc_defconfig -D "$D" --out "$DIAG"
+python3 -I "$D/scripts/build-diagnostic.py" --framework . --out "$DIAG" --kernelcache "$KERNELCACHE" --abi "$ABI_INPUTS" -j 4
+```
+
+入口在 `cli.prepare` 后校验源覆盖与 ABI，物化 ArmCpu、GopFramebuffer 和板级包，再调用标准 build 和 prelink。输出为 `$DIAG/tb365fc/ipados-17.7.11-21H461/tb365fc/kernel/kernel.macho`。不要在此目录重新组树。仅做离线封装时另建输出目录，用 `--kernel` 指向该文件，逐行传 `--kernel-arg=...`，逐字核对 `payload.json` 的参数与 `patches/diag1178/kernel-args.txt` 的空格连接结果。该实验含 SPI 600，不是默认配置。
