@@ -114,20 +114,8 @@ for i in range(168, 358):
         header += f' virtual __attribute__((deprecated("Unclassified ABI: never call from source"))) void opaque{i}();\n'
 header += '};\nstatic_assert(sizeof(IOMobileFramebufferLegacy)==0x18a0,"Actual original instance extent");\n'
 (OUT / 'OriginalLegacyFramebufferABI.h').write_text(header)
-# The console overlay hook lives in the display copy path. A parent-side sync resets the
-# GopFramebuffer submodule to its pinned upstream commit, so inject the two lines here,
-# idempotently, right before the component builds.
 display_source = ROOT / 'drivers/GopFramebuffer/NativeLegacyDisplay.cpp'
-text = display_source.read_text()
-if 'native_console_overlay_refresh' not in text:
-    decl = 'extern "C" void native_legacy_swap_stage(unsigned);\n'
-    require(text.count(decl) == 1, 'display swap-stage declaration anchor')
-    text = text.replace(decl, decl + 'extern "C" void native_console_overlay_refresh(void);\n')
-    done = '        {uint64_t copyEnd;__asm__ volatile("isb\\n\\tmrs %0, cntpct_el0":"=r"(copyEnd));native_legacy_copy_timing_observed(copyEnd-copyStart,stored);}\n'
-    require(text.count(done) == 1, 'display copy completion anchor')
-    text = text.replace(done, '        native_console_overlay_refresh();\n' + done)
-    display_source.write_text(text)
-    print('injected the console overlay refresh into the display copy path')
+require('native_console_overlay_refresh();' in display_source.read_text(), 'Missing pinned GOP overlay hook')
 print(run(['python3', ROOT / 'scripts/build-arm-driver.py', 'NativeLegacyDisplay'], text=True), end='')
 obj = OUT / 'NativeLegacyDisplay.o'
 raw = obj.read_bytes()
@@ -439,8 +427,16 @@ require(code((gop / 'NativeGOPPresenter.o').read_bytes(), macho((gop / 'NativeGO
 # Official sheng input/key components: the HID device class and the key store
 # state service come from their component scripts, staged late (their static
 # initializers run from the probe after IOHIDFamily/AppleKeyStore are present).
+# The shared recipe expects the sheng source layout, but the input provider is MTK, not QcomGeniSpi.
+hid = ROOT / 'drivers/ShengHidInput'
+hid_source = ROOT / 'kits/tb365fc/NativeHidInput.cpp'
+require(not hid.is_symlink(), 'Unexpected external HID source')
+hid.mkdir(exist_ok=True)
+link = hid / hid_source.name
+if not link.is_symlink():
+    link.symlink_to(hid_source)
+require(link.resolve(strict=True) == hid_source.resolve(strict=True), 'Unexpected HID source')
 print(run(['python3', ROOT / 'scripts/build-sheng-hid-input.py'], text=True), end='')
-print(run(['python3', ROOT / 'scripts/build-arm-driver.py', 'AppleKeyStoreState'], text=True), end='')
 hid_dir = ROOT / 'build/sheng-hid-input'
 run([clang, '-target', 'arm64-apple-ios17.0', '-O2', '-ffreestanding', '-I', str(ROOT / 'kits/tb365fc'),
      '-c', str(ROOT / 'kits/tb365fc/nt36532/NvtProtocol.c'), '-o', str(OUT / 'NvtProtocol.o')])
@@ -459,12 +455,20 @@ run([llvm_ar, 'rcs', archive, late, OUT / 'original-bindings.o', OUT / 'LegacyDi
      OUT / 'TouchResProbe.o', OUT / 'MtTouchSpi.o', OUT / 'NvtProtocol.o',
      OUT / 'TouchState.o', OUT / 'MtButtons.o', OUT / 'TouchSelfTest.o',
      hid_dir / 'NativeHidInput.late.o', hid_dir / 'hid-original-bindings.o', keyevents_late])
+# A fresh archive must contain the primary reset provider exactly once, not
+# just the two diagnostic clients. Never carry members over from a prior build.
+members = run([llvm_ar, 't', archive], text=True).splitlines()
+for member in ('MtTouchSpi.o', 'LegacyDisplayProbe.o', 'HidInputProbe.o', 'NativeMali.late.o'):
+    require(members.count(member) == 1, 'Expected one archive member: ' + member)
+    require(run([llvm_ar, 'p', archive, member]) == (OUT / member).read_bytes(),
+            'Archived object differs from this build: ' + member)
 report_sources = ['drivers/GopFramebuffer/NativeLegacyDisplay.cpp',
                   'drivers/GopFramebuffer/NativeGOPPresenter.cpp',
                   'kits/tb365fc/LegacyDisplayProbe.cpp',
                   'kits/tb365fc/BootLog.cpp',
                   'kits/tb365fc/NativeMali.cpp',
                   'kits/tb365fc/HidInputProbe.cpp',
+                  'kits/tb365fc/NativeHidInput.cpp',
                   'kits/tb365fc/KeyStoreProbe.cpp',
                   'kits/tb365fc/TouchResProbe.cpp',
                   'kits/tb365fc/MtTouchSpi.cpp',
@@ -474,6 +478,10 @@ report_sources = ['drivers/GopFramebuffer/NativeLegacyDisplay.cpp',
                   'kits/tb365fc/nt36532/NvtProtocol.c',
                   'kits/tb365fc/nt36532/NvtProtocol.h',
                   'kits/tb365fc/TB365FCProbeLaunch.c']
+if (ROOT / 'drivers/ArmCpu/ResetGuard.hpp').is_file():
+    # The kernel link gate verifies these hashes alongside the display inputs.
+    report_sources += ['drivers/ArmCpu/ArmCpu.cpp', 'drivers/ArmCpu/ResetGuard.hpp',
+                       'build/armcpu/libArmCpu.a']
 (OUT / 'build-report.json').write_text(json.dumps(dict(
     source_sha256={name: sha(ROOT / name) for name in report_sources},
     generated_abi_sha256=sha(OUT / 'OriginalLegacyFramebufferABI.h'),

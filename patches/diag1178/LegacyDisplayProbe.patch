@@ -1,0 +1,142 @@
+--- a/LegacyDisplayProbe.cpp
++++ b/LegacyDisplayProbe.cpp
+@@ -244,10 +244,97 @@
+ static uint32_t native_legacy_console_stride,native_legacy_console_w,native_legacy_console_h;
+ extern "C" kern_return_t kernel_thread_start(void (*)(void *, wait_result_t), void *, thread_t *);
+ extern "C" vm_offset_t ml_io_map(vm_offset_t phys, vm_size_t size);
++using WidgetVisit = int (*)(proc_t,void *);
++extern "C" void proc_iterate(unsigned int,WidgetVisit,void *,WidgetVisit,void *);
++struct WidgetSeen { unsigned pid,first,last,hits; char name[24]; };
++static WidgetSeen widgetSeen[32];
++static unsigned widgetCount,widgetSamples,widgetSecond;
++struct WidgetSample {
++    unsigned spring,widget,poster,chronoPid,widgetPid,pkd,kit;
++    char widgetName[32];
++};
++static int widgetVisit(proc_t proc,void *context) {
++    auto &sample=*static_cast<WidgetSample *>(context);
++    char name[32]={};
++    proc_name(proc_pid(proc),name,sizeof name);
++    if(!strcmp(name,"SpringBoard"))++sample.spring;
++    if(!strcmp(name,"chronod"))sample.chronoPid=proc_pid(proc);
++    if(!strncmp(name,"extensionkitserv",16))sample.kit=proc_pid(proc);
++    if(!strcmp(name,"pkd"))sample.pkd=proc_pid(proc);
++    bool widget=false,poster=false;
++    for(unsigned j=0;j+6<=sizeof name && name[j];++j) {
++        widget |= !strncmp(name+j,"Widget",6) || !strncmp(name+j,"widget",6);
++        poster |= !strncmp(name+j,"Poster",6);
++    }
++    const unsigned pid=(unsigned)proc_pid(proc);
++    if(widgetSecond && pid && (widget || pid==sample.kit || pid==sample.pkd || pid==sample.chronoPid ||
++       !strcmp(name,"Preferences") || !strncmp(name,"iconservicesag",14) || !strcmp(name,"SpringBoard") ||
++       !strncmp(name,"Weather",7) || !strncmp(name,"Calendar",8) || !strncmp(name,"Clock",5) ||
++       !strncmp(name,"MobileCal",9) || !strncmp(name,"PhotoMemories",13) || !strncmp(name,"SmartStack",10))) {
++        unsigned j=0;
++        while(j<widgetCount && widgetSeen[j].pid!=pid)++j;
++        if(j<32) {
++            auto &entry=widgetSeen[j];
++            if(j==widgetCount) {
++                ++widgetCount;entry.pid=pid;entry.first=widgetSecond;
++                strlcpy(entry.name,name,sizeof entry.name);
++            }
++            entry.last=widgetSecond;++entry.hits;
++        }
++    }
++    if(widget && !sample.widget){
++        sample.widgetPid=proc_pid(proc);
++        strlcpy(sample.widgetName,name,sizeof sample.widgetName);
++    }
++    sample.widget+=widget;
++    sample.poster+=poster;
++    return 0;
++}
++extern "C" void reportWidgetGpu(unsigned);
+ static void scanoutSampleThread(void *, wait_result_t) {
+     static uint64_t consoleVa;
++    unsigned mode=0,delay=0,touch=0;
++    const bool guard=PE_parse_boot_argn("auto-mode",&mode,sizeof mode) && mode==3 &&
++        PE_parse_boot_argn("auto-bcb-delay",&delay,sizeof delay) && delay==600 &&
++        PE_parse_boot_argn("touch",&touch,sizeof touch) && touch==4;
++    // Same TOPRGU sequence as MtTouchSpi.cpp:2512, only after the normal reset deadline.
++    const vm_offset_t wd=guard?ml_io_map(0x1C007000ULL,0x1000):0;
+     for(unsigned i=0;i<240;i++) {
+-        IOSleep(30*1000);
++        const uint64_t start=probeNowUs()/1000000;
++        if(start>=165 && start<540) {
++            for(unsigned j=0;j<15;++j) {
++                IOSleep(2000);
++                WidgetSample quick={};
++                widgetSecond=(unsigned)(probeNowUs()/1000000);
++                proc_iterate(1u,widgetVisit,&quick,nullptr,nullptr);
++                widgetSecond=0;++widgetSamples;
++            }
++        } else IOSleep(30*1000);
++        const uint64_t sec=probeNowUs()/1000000;
++        if(wd && sec>=700) {
++            volatile uint32_t *regs=reinterpret_cast<volatile uint32_t *>(wd);
++            regs[0x24/4]=(regs[0x24/4]&~0xfu)|3u;
++            __asm__ volatile("dsb sy" ::: "memory");
++            regs[0x14/4]=0x1209;
++            __asm__ volatile("dsb sy" ::: "memory");
++        }
++        if(sec>=500)kprintf("d2guard sec=%u armed=%u mapped=%u mode=%u delay=%u\n",(unsigned)sec,(unsigned)guard,(unsigned)(wd!=0),mode,delay);
++        if(sec>=510 && sec<590) {
++            kprintf("d2wseen samples=%u entries=%u\n",widgetSamples,widgetCount);
++            for(unsigned j=0;j<widgetCount;++j) {
++                const auto &e=widgetSeen[j];
++                kprintf("d2wseen pid=%u name=%.23s first=%u last=%u hits=%u\n",e.pid,e.name,e.first,e.last,e.hits);
++            }
++        }
++        if(sec>=300 && sec<590) {
++            reportWidgetGpu((unsigned)sec);
++            WidgetSample sample={};
++            // PROC_ALLPROCLIST; the callback returns PROC_RETURNED (sys/proc_internal.h).
++            proc_iterate(1u,widgetVisit,&sample,nullptr,nullptr);
++            kprintf("d2wsvc sec=%u spring=%u chronoPid=%u widget=%u first=%.31s pid=%u pkd=%u kit=%u poster=%u\n",
++                (unsigned)sec,sample.spring,sample.chronoPid,sample.widget,sample.widgetName,
++                sample.widgetPid,sample.pkd,sample.kit,sample.poster);
++        }
+         uint64_t v=native_legacy_gop_virtual,bytes=native_legacy_gop_bytes;
+         uint32_t w=native_legacy_gop_width,h=native_legacy_gop_height;
+         if(!v || bytes<64) {
+@@ -270,6 +357,40 @@
+             const uint32_t lum=((x>>16&0xff)*77+(x>>8&0xff)*150+(x&0xff)*29)>>8;
+             if(lum<40)dark++; else if(lum>180)bright++;
+         }
++        static unsigned captured;
++        if(captured<3 && v==native_legacy_gop_virtual && w==1600 && h==2560 && words==4096000 && sec>=(captured==2?565u:captured?535u:450u)) {
++            ++captured;
++            static const char palette[]="ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
++            char line[101];
++            line[100]=0;
++            const unsigned boxes[][4]={{256,112,432,288},{552,112,736,288},{864,192,1312,608},{256,496,720,656},{256,928,720,1360}};
++            for(unsigned i=0;i<5;++i) {
++                const auto &q=boxes[i];
++                const uint32_t first=p[q[1]*1600+q[0]]&0xffffff;
++                unsigned count=0,same=0,white=0,lo=255,hi=0;
++                for(unsigned y=q[1];y<q[3];++y)for(unsigned x=q[0];x<q[2];++x) {
++                    const uint32_t rgb=p[y*1600+x]&0xffffff;
++                    const unsigned lum=((rgb>>16)*77+((rgb>>8)&255)*150+(rgb&255)*29)>>8;
++                    ++count;same+=(rgb==first);white+=(rgb==0xffffff);
++                    if(lum<lo)lo=lum;
++                    if(lum>hi)hi=lum;
++                }
++                kprintf("d2box i=%u n=%u rgb=%06x same=%u white=%u lo=%u hi=%u\n",i,count,first,same,white,lo,hi);
++            }
++            for(unsigned y=0;y<180;++y)for(unsigned part=0;part<2;++part) {
++                for(unsigned x=0;x<100;++x) {
++                    unsigned sum=0;
++                    for(unsigned j=1;j<8;j+=2)for(unsigned k=1;k<8;k+=2) {
++                        const uint32_t pixel=p[(8*y+j)*1600+800*part+8*x+k];
++                        sum+=((pixel>>16)&255)*77+((pixel>>8)&255)*150+(pixel&255)*29;
++                    }
++                    line[x]=palette[sum>>14];
++                }
++                if(captured==1)kprintf("d2gray %u %s\n",2*y+part,line);
++                else if(captured==2)kprintf("d2back %u %s\n",2*y+part,line);
++                else kprintf("d2again %u %s\n",2*y+part,line);
++            }
++        }
+         if(words)firstPx=p[0];
+         if(words>words/2)midPx=p[words/2];
+         kprintf("dscan v=%llx %ux%u nz=%u/%u h=%llx dark=%u bright=%u px0=%08x pxmid=%08x\n",(unsigned long long)v,

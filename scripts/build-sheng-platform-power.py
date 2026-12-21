@@ -7,10 +7,8 @@ from pathlib import Path
 import struct
 import subprocess
 
-DEFAULT_TREE = '/mnt/e/workspace/Repository/UniXNU/out/tb365fc/ipados-17.7.11-21H461/tb365fc/tree'
-
 parser = argparse.ArgumentParser(description=__doc__)
-parser.add_argument('--tree', type=Path, default=Path(DEFAULT_TREE), help='assembled UniXNU build tree')
+parser.add_argument('--tree', type=Path, default=Path(__file__).resolve().parents[1], help='assembled UniXNU build tree')
 args = parser.parse_args()
 
 ROOT = args.tree.resolve()

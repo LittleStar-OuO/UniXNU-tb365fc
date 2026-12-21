@@ -1,0 +1,1237 @@
+--- a/metal-plugin/frontend/NativeBridgeMetalFrontend.mm
++++ b/metal-plugin/frontend/NativeBridgeMetalFrontend.mm
+@@ -971,4 +971,7 @@
+ @property(nonatomic) void *wrapped;
+ @property(nonatomic) BOOL lazyCopy;   // a refused no-copy import: its bytes are the caller's, refreshed at each commit
++@property(nonatomic) uintptr_t snapshotBase;
++@property(nonatomic) NSUInteger snapshotBytes;
++@property(nonatomic,strong) NSData *snapshotInitial;
+ @property(nonatomic) uint64_t refreshSeq;   // the commit index the last refresh was made at
+ @property(nonatomic) const void *importSurface;   // the IOSurfaceRef object a surface import's release callback holds a retain of (identity only, not retained here)
+@@ -1001,6 +1004,15 @@
+ }
+ static void releaseSurface(void *context,void *,uint64_t) {gSurfaceImportsReleased++;CFRelease((IOSurfaceRef)context);}
++struct ImportSample {NmbBuffer *handle;uintptr_t base;uint64_t length,created;uintptr_t caller;unsigned options;bool callback;};
++static std::atomic<unsigned> snapTextures{0},snapIndirect{0};
++static ImportSample tracked[256];
++static std::mutex sampleLock;
++static unsigned missed;
+ @implementation NBBuffer
+ - (void)dealloc {
++ if(_wrapped && !_lazyCopy && !_importSurface && isRenderServer()) {
++  std::lock_guard<std::mutex> guard(sampleLock);
++  for(auto &r:tracked)if(r.handle==_handle){r={};break;}
++ }
+  nmb_buffer_release(_handle);
+ }
+@@ -1046,4 +1058,37 @@
+ // Under gSurfaceImportLock. Never destroyed: a completion thread may still trim it while the process exits.
+ static auto &gHeldImports=*new std::map<std::tuple<uint64_t,uint64_t,uint64_t>,HeldImport>;
++extern "C" void sampleImportOverlap(uint64_t address,uint64_t size) {
++ if(!size || size>UINT64_MAX-address)return;
++ auto overlaps=[&](uint64_t base,uint64_t bytes){return base<address+size && (base>=address || address-base<bytes);};
++ int surfaces=-1,buffers=-1;unsigned sh=0,bh=0,lost=0;
++ if(gSurfaceImportLock.try_lock()) {
++  surfaces=(int)gHeldImports.size();
++  for(const auto &item:gHeldImports)if(item.second.buffer.wrapped && overlaps(std::get<1>(item.first),std::get<2>(item.first)))++sh;
++  gSurfaceImportLock.unlock();
++ }
++ ImportSample matches[4]={};
++ if(sampleLock.try_lock()) {
++  buffers=0;lost=missed;
++  for(const auto &r:tracked)if(r.handle){
++   ++buffers;
++   if(overlaps(r.base,r.length)){if(bh<4)matches[bh]=r;++bh;}
++  }
++  sampleLock.unlock();
++ }
++ for(unsigned i=0;i<bh && i<4;++i) {
++  const auto &r=matches[i];
++  Dl_info di={};
++  const bool found=dladdr((const void *)r.caller,&di) && di.dli_fname && di.dli_fbase;
++  const char *image=found?di.dli_fname:"?";
++  const char *slash=strrchr(image,'/');
++  char detail[180];
++  snprintf(detail,sizeof detail,"vm-source len=%llu sameBase=%d sameSize=%d cb=%d opts=%x created=%llu from=%.36s+%llx",
++   (unsigned long long)r.length,r.base==address,r.length==size,r.callback,r.options,(unsigned long long)r.created,
++   slash?slash+1:image,(unsigned long long)(found?r.caller-(uintptr_t)di.dli_fbase:0));
++  native_bridge_metal_klog_raw(detail);
++ }
++ char line[160];snprintf(line,sizeof line,"vm-overlap bytes=%llu surfaces=%d hit=%u buffers=%d hit=%u missed=%u",(unsigned long long)size,surfaces,sh,buffers,bh,lost);
++ native_bridge_metal_klog_raw(line);
++}
+ static NSUInteger gSurfaceImportsPruned=64;     // the table size at which dead associations are next pruned
+ // The entries' own retains of surfaces that left the table, released when the vector goes out of scope: declare it before taking the lock.
+@@ -1569,4 +1614,5 @@
+  if(!handle){NBLOG(@"native-metal: linear texture refused: %@",lastError());return nil;}
+  NBTexture *texture=[NBTexture new];texture.handle=handle;nmb_texture_describe(handle,&descriptor);texture.descriptor=descriptor;
++ if(self.snapshotBase)++snapTextures;
+  texture.buffer=self;texture.offset=offset;texture.rowBytes=row;return (id<MTLTexture>)texture;
+ }
+@@ -1821,4 +1867,6 @@
+ @interface NBRenderPipeline : NBObject
+ @property(nonatomic) NmbRenderPipeline *handle;
++@property(nonatomic) BOOL deskQuad;
++@property(nonatomic,copy) NSString *deskFragment;
+ @property(nonatomic,copy) NSString *dumpInfo;   // NATIVE_METAL_DUMP_CB: its functions, formats and vertex layout
+ @property(nonatomic) BOOL skipDraws;            // NATIVE_METAL_SKIP_PIPELINE: its label matches, the draws made with it is left out
+@@ -2061,4 +2109,6 @@
+  id _vertexBuffer1;               // the buffer bound at vertex index 1 (CoreAnimation's vertices) and its offset
+  NSUInteger _vertexOffset1;
++ unsigned _deskW[16],_deskH[16],_deskChanged;
++ NBRenderPipeline *_deskPipeline;
+  bool _traceLayerUV;
+  int _layerSamplerMode;
+@@ -2546,5 +2596,10 @@
+  }
+  if(stage==2 && index==3)_traceLayerUV=false;
+- if(stage==2 && index<16)_fragmentFormats[index]=texture?(uint32_t)[(NBTexture *)texture descriptor].format:0;
++ if(stage==2 && index<16){
++  _fragmentFormats[index]=texture?(uint32_t)[(NBTexture *)texture descriptor].format:0;
++  _deskW[index]=texture?(unsigned)[(NBTexture *)texture descriptor].width:0;
++  _deskH[index]=texture?(unsigned)[(NBTexture *)texture descriptor].height:0;
++  _deskChanged|=1u<<index;
++ }
+  if(stage==2 && index<16)_fragmentWallpaper[index]=wallpaperFit() && texture && _fragmentFormats[index]==500 && wallpaperTexture((NBTexture *)texture);
+  if(texture)[_commandBuffer.resourceOwners addObject:texture];
+@@ -2799,6 +2854,22 @@
+ @property(nonatomic,strong) NBTexture *targetTexture;                  // and the texture itself (diag648 reads it at the end of the pass)
+ @end
++static char deskLines[150][180];
++static std::atomic<bool> deskReady[150]{};
++static std::atomic<unsigned> deskLogs{0},deskPasses{0};
+ @implementation NBRenderEncoder
+ - (void)endEncoding {
++ if(_targetSurface) {
++  const auto tick=nowUs();
++  if(tick>=385000000 && tick<430000000)++deskPasses;
++  static std::atomic<bool> armed{false};
++  if(tick<550000000 && !armed.exchange(true)) {
++   dispatch_after(dispatch_time(DISPATCH_TIME_NOW,(int64_t)((550000000-tick)*1000)),dispatch_get_global_queue(QOS_CLASS_UTILITY,0),^{
++    char summary[128];
++    snprintf(summary,sizeof summary,"desk-summary pid=%d passes=%u indexed=%u",getpid(),deskPasses.load(),deskLogs.load());
++    native_bridge_metal_klog_raw(summary);
++    for(unsigned j=0;j<150;++j)if(deskReady[j].load(std::memory_order_acquire))native_bridge_metal_klog_raw(deskLines[j]);
++   });
++  }
++ }
+  [super endEncoding];
+  if(_targetSurface) {   // what this pass was given to draw, and what it was given to draw over
+@@ -2847,4 +2918,5 @@
+  }
+  if(dumpRange().first)self.dumpPipeline=state;
++ _deskPipeline=(NBRenderPipeline *)state;
+  _skipPipeline=((NBRenderPipeline *)state).skipDraws;
+  if(gDrawStats)[self noteState:kDSPipeline key:0 object:(__bridge const void *)state value:0];
+@@ -2993,4 +3065,36 @@
+  if([self skipDraw])return;
+  gDraws++;self.commandBuffer->encodedWork.draws++;self.targetDraws++;if(gDrawStats)[self noteDraw];
++ const unsigned changed=_deskChanged;_deskChanged=0;
++ const uint64_t deskTime=nowUs();
++ if(_targetSurface && deskTime>=385000000 && deskTime<430000000) {
++  const unsigned slot=deskLogs.fetch_add(1);
++  if(slot<150) {
++   char box[64]="?",slots[90]={};size_t used=0;
++   uint16_t attr[4]={};bool uniform=true,seen=false;
++   const size_t size=k==MTLIndexTypeUInt16?2:4;
++   NBBuffer *vb=_vertexBuffer1;
++   if(_deskPipeline.deskQuad && n>0 && n<=96 && i==1 && v==0 && vb.contents && b.contents && o<=b.length && n<=(b.length-o)/size && _vertexOffset1<=vb.length) {
++    const uint8_t *idx=(const uint8_t *)b.contents+o;
++    float x0=1e6f,y0=1e6f,x1=-1e6f,y1=-1e6f;
++    bool valid=true;
++    for(NSUInteger j=0;j<n;++j) {
++     uint32_t at=0;memcpy(&at,idx+j*size,size);
++     if(at>=(vb.length-_vertexOffset1)/48){valid=false;break;}
++     const uint8_t *vertex=(const uint8_t *)vb.contents+_vertexOffset1+48ull*at;
++     float xy[2];memcpy(xy,vertex,sizeof xy);
++     if(!seen){memcpy(attr,vertex+32,sizeof attr);seen=true;}
++     else if(memcmp(attr,vertex+32,sizeof attr))uniform=false;
++     if(!(fabsf(xy[0])<100000 && fabsf(xy[1])<100000)){valid=false;break;}
++     x0=std::min(x0,xy[0]);y0=std::min(y0,xy[1]);x1=std::max(x1,xy[0]);y1=std::max(y1,xy[1]);
++    }
++    if(valid)snprintf(box,sizeof box,"%.0f,%.0f-%.0f,%.0f",x0,y0,x1,y1);
++   }
++   for(unsigned j=0;j<16 && used+22<sizeof slots;++j)if((changed&(1u<<j)) && _deskW[j])
++    used+=snprintf(slots+used,sizeof slots-used," %u:%ux%u/%u",j,_deskW[j],_deskH[j],_fragmentFormats[j]);
++   char line[180];snprintf(line,sizeof line,"desk-in t=%llu id=%u d=%u box=%s a=%04x%04x%04x%04x u=%d %.48s s3=%ux%u/%u%s",(unsigned long long)(deskTime/1000),_targetSurface,_targetDraws,box,attr[0],attr[1],attr[2],attr[3],seen&&uniform,_deskPipeline.deskFragment.UTF8String?:"-",_deskW[3],_deskH[3],_fragmentFormats[3],slots);
++   strlcpy(deskLines[slot],line,sizeof deskLines[slot]);
++   deskReady[slot].store(true,std::memory_order_release);
++  }
++ }
+  NBBuffer *restoreBuffer=nil;
+  const NSUInteger savedOffset=_vertexOffset1;
+@@ -3762,4 +3866,7 @@
+    // empty for whole sessions although passes cleared and drew into it (636, 638). Read the texture back always.
+    const bool aliased=false;
++   const auto wbStart=nowUs();
++   uint64_t readUs=0,copyUs=0;
++   bool tried=false,copied=false;
+    if(dst&&length&&w&&h) {
+     vm_address_t region=(vm_address_t)dst;vm_size_t size=0;
+@@ -3767,6 +3874,28 @@
+     const bool writable=vm_region_64(mach_task_self(),&region,&size,VM_REGION_BASIC_INFO_64,(vm_region_info_t)&info,&count,&object)==KERN_SUCCESS
+                         &&(info.protection&VM_PROT_WRITE);
+-    if(writable&&nmb_texture_get_bytes(t.handle,dst,row,span,length,(const uint64_t[]){0,0,0,w,h,1},0,0)) {
+-     sys_dcache_flush(dst,(size_t)length);
++    tried=writable;
++    const auto readStart=nowUs();
++    // diag1147: read the surface back in bands of rows, flushing each band's
++    // lines as soon as it is written. A single 16 MiB read followed by one
++    // flush leaves the lines written before a thread migration on the old
++    // core (diag1143: the finish thread moved during the 22 ms read, and the
++    // six mismatched points were the rows written on the other core). The
++    // band is small enough that a migration inside it costs at most one
++    // band's lines, and the GPU copy is 16 ms later anyway.
++    bool ok=writable;
++    if(ok) {
++     const uint64_t bandRows=256;
++     for(uint64_t y0=0;y0<h;y0+=bandRows) {
++      const uint64_t rows=y0+bandRows<h?bandRows:h-y0;
++      uint8_t *d=dst+y0*row;
++      const uint64_t spanBand=row*rows;
++      const uint64_t lenBand=spanBand<length-y0*row?spanBand:length-y0*row;
++      const uint64_t rgn[6]={0,(uint64_t)y0,0,(uint64_t)w,(uint64_t)rows,1};
++      if(!nmb_texture_get_bytes(t.handle,d,row,spanBand,lenBand,rgn,0,0)){ok=false;break;}
++      sys_dcache_flush(d,(size_t)lenBand);
++     }
++    }
++    readUs=nowUs()-readStart;
++    if(ok) {
+      drawn=true;
+     }
+@@ -3788,6 +3917,20 @@
+     const bool writable=dst&&vm_region_64(mach_task_self(),&region,&size,VM_REGION_BASIC_INFO_64,(vm_region_info_t)&info,&count,&object)==KERN_SUCCESS
+                         &&(info.protection&VM_PROT_WRITE);
+-    if(src&&dst&&nlen&&writable)memcpy(dst,src,(size_t)(alloc&&nlen>alloc?alloc:nlen));
++    if(src&&dst&&nlen&&writable) {
++     const auto copyStart=nowUs();
++     const size_t total=(size_t)(alloc&&nlen>alloc?alloc:nlen);
++     // diag1147: same banded copy and per-band flush as the read path above.
++     const size_t bandRows=(size_t)(row*256);
++     const uint8_t *sbytes=(const uint8_t *)src;
++     for(size_t at=0;at<total;at+=bandRows) {
++      const size_t n=total-at<bandRows?total-at:bandRows;
++      memcpy(dst+at,sbytes+at,n);
++      sys_dcache_flush(dst+at,n);
++     }
++     copyUs=nowUs()-copyStart;
++     copied=true;
++    }
+    }
++   const auto probeStart=nowUs();
+    // What the surface now holds, as the display will read it: whole-surface nonzero statistics a few times.
+    {
+@@ -3795,5 +3938,5 @@
+     const uint64_t sw=IOSurfaceGetWidth(t.surface),sh=IOSurfaceGetHeight(t.surface);
+     const uint32_t fmt=IOSurfaceGetPixelFormat(t.surface);
+-    if(sw&&sh&&sampled.fetch_add(1)<4000&&dst&&length>=4) {
++    if(sw&&sh&&sampled.fetch_add(1)<4&&dst&&length>=4) {
+      const unsigned n=sampled.load();
+      const size_t bpp=(fmt==0x26424741||fmt==0x42475241)?4:8;
+@@ -3854,4 +3997,13 @@
+     }
+    }
++   const auto probeEnd=nowUs();
++   static std::atomic<unsigned> wbLogs{0};
++   if(wbLogs.fetch_add(1)<64) {
++    char line[192];
++    snprintf(line,sizeof line,"wb-stage pid=%d id=%u fmt=%08x tried=%d ok=%d copied=%d read=%llu copy=%llu other=%llu probe=%llu",getpid(),
++     (unsigned)IOSurfaceGetID(t.surface),(unsigned)IOSurfaceGetPixelFormat(t.surface),tried,drawn,copied,
++     (unsigned long long)readUs,(unsigned long long)copyUs,(unsigned long long)(probeStart-wbStart-readUs-copyUs),(unsigned long long)(probeEnd-probeStart));
++    native_bridge_metal_klog_raw(line);
++   }
+    return;
+   }
+@@ -4005,4 +4157,5 @@
+ // After completion (or a refusal): invalidate the CPU's view of imported surfaces, then completed handlers, once.
+ - (void)finish {
++ const uint64_t finishStart=nowUs();
+  // A surface imported as a copy and used as a render target holds the drawn picture in its copy buffer, not in the
+  // surface's own pages (the import reads the surface into the buffer and never writes it back on its own). CoreAnimation
+@@ -4021,5 +4174,18 @@
+   if(texture.surface){surfaceWriteBackTexture(texture);fillFramebufferTest(texture);}
+  }
++ const uint64_t wbEnd=nowUs();
+  flushSurfaces(_surfaces,"done");
++ const uint64_t flushEnd=nowUs();
++ static std::atomic<unsigned> finishLogs{0};
++ if(_surfaces.count && self.committedUs && finishLogs.fetch_add(1)<48) {
++  const auto commit=self.committedUs;
++  const auto submit=submitBeginUs>=commit && submitBeginUs<=finishStart?submitBeginUs:commit;
++  char line[224];
++  snprintf(line,sizeof line,"finish-stage pid=%d t=%llu rp=%u draws=%u surfaces=%lu age=%llu replay=%llu pending=%llu wb=%llu flush=%llu",getpid(),
++   (unsigned long long)commit,(unsigned)encodedWork.passes,(unsigned)encodedWork.draws,(unsigned long)_surfaces.count,
++   (unsigned long long)(commit-createdUs),(unsigned long long)(submit-commit),(unsigned long long)(finishStart-submit),
++   (unsigned long long)(wbEnd-finishStart),(unsigned long long)(flushEnd-wbEnd));
++  native_bridge_metal_klog_raw(line);
++ }
+  if(self.schedulingDeferred) {
+   NSArray *scheduledHandlers;
+@@ -4073,8 +4239,61 @@
+ // buffer's own until it dies, and a client may well fill them after making the buffer (CoreAnimation decodes into
+ // the image it then wraps), so the copy taken at creation is stale. Read the caller's memory again at every commit.
++static std::atomic<unsigned> snapChecks{0},snapDiff{0},snapUnavailable{0},snapFirst{0};
++static std::atomic<unsigned> snapOrigin[4]{},snapInitialDiff{0},snapPageDiff{0},snapMissing{0};
++static std::atomic<unsigned> snapArea[3]{},snapFirstArea{0},snapFormats[256]{},snapZones[256][3]{};
+ static void refreshLazyCopies(NSSet *owners,uint64_t seq) {
+  static std::atomic<uint64_t> told{0};
+- for(NBBuffer *buffer in owners) {
+-  if(![buffer isKindOfClass:[NBBuffer class]]||!buffer.lazyCopy||!buffer.wrapped||!buffer.handle)continue;
++ for(id owner in owners) {
++  const bool indirect=[owner isKindOfClass:[NBTexture class]];
++  NBBuffer *buffer=indirect?((NBTexture *)owner).buffer:owner;
++  if(![buffer isKindOfClass:[NBBuffer class]])continue;
++  if(buffer.snapshotBase && buffer.handle && buffer.refreshSeq!=seq && snapChecks.load()<1024) {
++   if(indirect)++snapIndirect;
++   const size_t length=buffer.snapshotBytes;
++   const void *copy=nmb_buffer_contents(buffer.handle);
++   std::vector<uint8_t> source(length);
++   vm_size_t got=0;
++   const bool first=!buffer.refreshSeq;
++   buffer.refreshSeq=seq;
++   ++snapChecks;if(first)++snapFirst;
++   if(!copy || nmb_buffer_length(buffer.handle)<length || vm_read_overwrite(mach_task_self(),buffer.snapshotBase,length,(vm_address_t)source.data(),&got)!=KERN_SUCCESS || got!=length)++snapUnavailable;
++   else if(memcmp(copy,source.data(),length)) {
++    if(first)++snapInitialDiff;
++    if(length==4096)++snapPageDiff;
++    unsigned origin=4;
++    NSData *initial=buffer.snapshotInitial;
++    if(initial.length==length) {
++     origin=(memcmp(initial.bytes,source.data(),length)?1u:0u)|(memcmp(initial.bytes,copy,length)?2u:0u);
++     ++snapOrigin[origin];
++    } else ++snapMissing;
++    unsigned area=0;
++    if(indirect)for(id candidate in owners) {
++     if(![candidate isKindOfClass:[NBTexture class]])continue;
++     NBTexture *t=(NBTexture *)candidate;
++     if(t.buffer!=buffer)continue;
++     const unsigned fmt=(unsigned)t.descriptor.format;
++     if(fmt<256)++snapFormats[fmt];
++     const size_t unit=(fmt==1 || fmt==10)?1:(fmt==70 || fmt==71 || fmt==80 || fmt==81)?4:fmt==115?8:0;
++     const size_t w=t.descriptor.width,h=t.descriptor.height,off=t.offset,row=t.rowBytes;
++     if(!unit || !w || !h || !row || w>row/unit || off>=length || w*unit>length-off || h-1>(length-off-w*unit)/row)continue;
++     if(!area)area=1;
++     unsigned zones=0;
++     for(size_t pos=0;pos<length;++pos) {
++      if(((const uint8_t *)copy)[pos]==source[pos])continue;
++      if(pos<off || (pos-off)/row>=h)zones|=1;
++      else if((pos-off)%row>=w*unit)zones|=2;
++      else zones|=4;
++     }
++     if(zones&4)area=2;
++     for(unsigned z=0;z<3;++z)if(zones&(1u<<z))++snapZones[fmt][z];
++    }
++    ++snapArea[area];if(first && area==2)++snapFirstArea;
++    if(snapDiff.fetch_add(1)<8) {
++     char msg[128];snprintf(msg,sizeof msg,"vm-diff seq=%llu first=%d len=%zu origin=%u",(unsigned long long)seq,first,length,origin);
++     native_bridge_metal_klog_raw(msg);
++    }
++   }
++  }
++  if(indirect||!buffer.lazyCopy||!buffer.wrapped||!buffer.handle)continue;
+   if(buffer.refreshSeq==seq)continue;
+   buffer.refreshSeq=seq;
+@@ -5134,4 +5353,44 @@
+ }
+ - (id<MTLBuffer>)newBufferWithBytesNoCopy:(void *)pointer length:(NSUInteger)length options:(MTLResourceOptions)options deallocator:(void (^)(void *,NSUInteger))deallocator {
++ if(isRenderServer() && !deallocator && options==0 && pointer && length && length<=65536) {
++  Dl_info origin={};
++  if(dladdr(__builtin_return_address(0),&origin) && origin.dli_fname) {
++   const char *base=strrchr(origin.dli_fname,'/');
++   if(!strcmp(base?base+1:origin.dli_fname,"QuartzCore")) {
++    NmbBuffer *copy=nmb_buffer_new(gDevice,length,options,pointer);
++    if(copy) {
++     static std::atomic<unsigned> snapshots{0};
++     const unsigned seq=++snapshots;
++     static std::atomic<unsigned> small20{0},small24{0};
++     if(length==20480)++small20;
++     if(length==24576)++small24;
++     if(seq==1) {
++      const uint64_t tick=nowUs();
++      dispatch_after(dispatch_time(DISPATCH_TIME_NOW,tick<555000000?(555000000-tick)*1000:0),dispatch_get_global_queue(QOS_CLASS_UTILITY,0),^{
++       char row[164];snprintf(row,sizeof row,"vm-snapshot total=%u n20=%u n24=%u checks=%u first=%u diff=%u unavailable=%u tex=%u indirect=%u",snapshots.load(),small20.load(),small24.load(),snapChecks.load(),snapFirst.load(),snapDiff.load(),snapUnavailable.load(),snapTextures.load(),snapIndirect.load());
++       native_bridge_metal_klog_raw(row);
++       snprintf(row,sizeof row,"vm-area unknown=%u outsideKnown=%u pixels=%u firstPixels=%u",snapArea[0].load(),snapArea[1].load(),snapArea[2].load(),snapFirstArea.load());
++       native_bridge_metal_klog_raw(row);
++       for(unsigned j=0;j<256;++j)if(snapFormats[j].load()) {
++        snprintf(row,sizeof row,"vm-area fmt=%u views=%u outsideRows=%u rowTail=%u pixels=%u",j,snapFormats[j].load(),snapZones[j][0].load(),snapZones[j][1].load(),snapZones[j][2].load());
++        native_bridge_metal_klog_raw(row);
++       }
++       snprintf(row,sizeof row,"vm-origin source=%u copy=%u both=%u neither=%u missing=%u firstDiff=%u pageDiff=%u",snapOrigin[1].load(),snapOrigin[2].load(),snapOrigin[3].load(),snapOrigin[0].load(),snapMissing.load(),snapInitialDiff.load(),snapPageDiff.load());
++       native_bridge_metal_klog_raw(row);
++      });
++     }
++     if(seq<=12 || (seq<=256 && (seq%16)==0)) {
++      char line[120];snprintf(line,sizeof line,"vm-snapshot seq=%u t=%llu len=%lu",seq,(unsigned long long)nowUs(),(unsigned long)length);
++      native_bridge_metal_klog_raw(line);
++     }
++     NBBuffer *made=[NBBuffer new];made.handle=copy;made.options=options;
++     made.snapshotBase=(uintptr_t)pointer;made.snapshotBytes=length;
++     const void *initial=nmb_buffer_contents(copy);
++     if(initial && nmb_buffer_length(copy)>=length)made.snapshotInitial=[NSData dataWithBytes:initial length:length];
++     return (id<MTLBuffer>)made;
++    }
++   }
++  }
++ }
+  void *context=deallocator?(__bridge_retained void *)[deallocator copy]:nullptr;
+  NmbBuffer *handle=nmb_buffer_new_no_copy_releasing(gDevice,pointer,length,options,context?releaseBlock:nullptr,context);
+@@ -5159,4 +5418,10 @@
+   NBBuffer *made=[NBBuffer new];made.handle=copied;made.options=options;made.wrapped=pointer;made.lazyCopy=YES;
+   return (id<MTLBuffer>)made;
++ }
++ if(isRenderServer()) {
++  std::lock_guard<std::mutex> guard(sampleLock);
++  bool saved=false;
++  for(auto &r:tracked)if(!r.handle){r={handle,(uintptr_t)pointer,length,nowUs(),(uintptr_t)__builtin_return_address(0),(unsigned)options,context!=nullptr};saved=true;break;}
++  if(!saved)++missed;
+  }
+  gNoCopyAll++;if(context)gNoCopyMade++;
+@@ -5454,4 +5719,16 @@
+  NBRenderPipeline *state=[NBRenderPipeline new];state.handle=handle;state.label=d.label;gPipelines++;if(error)*error=nil;
+  state.c0Format=c0;state.c1Format=c1;
++ MTLVertexDescriptor *deskVD=d.vertexDescriptor;
++ state.deskQuad=deskVD && deskVD.layouts[1].stride==48 && deskVD.layouts[1].stepFunction==MTLVertexStepFunctionPerVertex && deskVD.attributes[0].bufferIndex==1 && deskVD.attributes[0].offset==0 && deskVD.attributes[0].format==MTLVertexFormatFloat4 && deskVD.attributes[1].bufferIndex==1 && deskVD.attributes[1].offset==16 && deskVD.attributes[1].format==MTLVertexFormatFloat2;
++ NBFunction *deskFn=[(id)d.fragmentFunction isKindOfClass:[NBFunction class]]?(NBFunction *)d.fragmentFunction:nil;
++ const std::string deskText=deskFn?deskFn.constantsText:"";
++ auto deskValue=[&](const char *key)->std::string {
++  auto p=deskText.find(key);
++  if(p==std::string::npos)return "-";
++  p=deskText.find(':',p+strlen(key));
++  if(p==std::string::npos)return "-";
++  return deskText.substr(p+1,deskText.find(' ',p+1)-p-1);
++ };
++ state.deskFragment=[NSString stringWithFormat:@"im=%s tf=%s f0=%s bf=%s fb=%s",deskValue("fc_image_count:").c_str(),deskValue("fc_texture_function:").c_str(),deskValue("fc_image_function0:").c_str(),deskValue("fc_blend_function:").c_str(),deskValue("fc_framebuffer_fetch:").c_str()];
+  state.skipDraws=skipPipelineLabel(d.label);
+  if(dumpRange().first)state.dumpInfo=renderDumpInfo(d);
+--- a/metal-plugin/NativeMaliMetalPlugin.mm
++++ b/metal-plugin/NativeMaliMetalPlugin.mm
+@@ -11,4 +11,5 @@
+ #include <dlfcn.h>
+ #include <objc/message.h>
++#include <dispatch/dispatch.h>
+ #include <objc/runtime.h>
+ #import <CoreFoundation/CoreFoundation.h>
+@@ -1941,5 +1942,156 @@
+ }
+
++extern "C" void sampleImportOverlap(uint64_t,uint64_t);
++static std::atomic<pthread_t> settingsMain{nullptr};
++static void sampleSettingsMain(thread_t thread=MACH_PORT_NULL,const char *tag="settings") {
++    pthread_t main=settingsMain.load();
++    if(!thread && !main){mlog("settings-wait no main sample");return;}
++    const bool display=thread!=MACH_PORT_NULL;
++    if(!thread)thread=pthread_mach_thread_np(main);
++    thread_basic_info_data_t info={};
++    mach_msg_type_number_t count=THREAD_BASIC_INFO_COUNT;
++    kern_return_t rc=thread_info(thread,THREAD_BASIC_INFO,reinterpret_cast<thread_info_t>(&info),&count);
++    arm_thread_state64_t state={};
++    count=ARM_THREAD_STATE64_COUNT;
++    kern_return_t got=thread_get_state(thread,ARM_THREAD_STATE64,reinterpret_cast<thread_state_t>(&state),&count);
++    mlog("%s-wait info=%d state=%d sleep=%d suspend=%d get=%d",tag,rc,info.run_state,info.sleep_time,info.suspend_count,got);
++    if(got!=KERN_SUCCESS)return;
++    const uintptr_t mask=0x7fffffffffull;
++    const uintptr_t top=display?(state.__sp&mask)+65536:reinterpret_cast<uintptr_t>(pthread_get_stackaddr_np(main));
++    const uintptr_t bottom=display?(state.__sp&mask):top-pthread_get_stacksize_np(main);
++    uintptr_t fp=state.__fp&mask;
++    uintptr_t chain[18]={state.__pc&mask,state.__lr&mask};
++    Dl_info symbol={};
++    if(display && dladdr((void *)chain[0],&symbol) && symbol.dli_sname && strstr(symbol.dli_sname,"mach_vm_deallocate_trap"))
++        sampleImportOverlap(state.__x[1],state.__x[2]);
++    unsigned n=2;
++    while(n<18 && fp>=bottom && fp<=top-16 && !(fp&7)) {
++        uint64_t pair[2];vm_size_t copied=0;
++        if(vm_read_overwrite(mach_task_self(),fp,sizeof pair,reinterpret_cast<vm_address_t>(pair),&copied)!=KERN_SUCCESS || copied!=sizeof pair)break;
++        chain[n++]=pair[1]&mask;
++        if((pair[0]&mask)<=fp)break;
++        fp=pair[0]&mask;
++    }
++    for(unsigned i=0;i<n;++i) {
++        char text[124];describeAddress(text,sizeof text,chain[i]);
++        mlog("%s-frame %u %s",tag,i,text);
++    }
++}
++
++static void sampleDisplay(unsigned sec) {
++    thread_act_array_t threads=nullptr;
++    mach_msg_type_number_t count=0;
++    if(task_threads(mach_task_self(),&threads,&count)!=KERN_SUCCESS){mlog("display-check sec=%u unavailable",sec);return;}
++    unsigned hits=0;
++    for(unsigned i=0;i<count;++i) {
++        char name[64]={};
++        pthread_t p=pthread_from_mach_thread_np(threads[i]);
++        if(p && hits<3 && !pthread_getname_np(p,name,sizeof name) && !strncmp(name,"com.apple.coreanimation.",24)) {
++            char tag[32];snprintf(tag,sizeof tag,"display%u-%u",sec,hits++);
++            mlog("display-check %s %.63s",tag,name);
++            sampleSettingsMain(threads[i],tag);
++        }
++        mach_port_deallocate(mach_task_self(),threads[i]);
++    }
++    vm_deallocate(mach_task_self(),reinterpret_cast<vm_address_t>(threads),count*sizeof(thread_t));
++    mlog("display-check sec=%u hits=%u",sec,hits);
++}
++
++static void scheduleRenderChecks() {
++    static std::atomic<unsigned long long> response[7]{};
++    const uint64_t now=clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
++    if(now>=400000000000ull)return;
++    for(unsigned j=0;j<7;++j) {
++        const uint64_t due=(400ull+20*j)*1000000000ull;
++        dispatch_after(dispatch_time(DISPATCH_TIME_NOW,due-now),dispatch_get_global_queue(QOS_CLASS_UTILITY,0),^{
++            const uint64_t queued=clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
++            dispatch_async(dispatch_get_main_queue(),^{
++                settingsMain.store(pthread_self());
++                response[j]=1+(clock_gettime_nsec_np(CLOCK_UPTIME_RAW)-queued)/1000;
++            });
++            char stats[128]={};
++            native_bridge_metal_status(stats,sizeof stats);
++            mlog("render-progress sec=%llu %.92s",(unsigned long long)(queued/1000000000),stats);
++            if(j==4 || j==6)sampleDisplay((unsigned)(queued/1000000000));
++        });
++    }
++    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,540000000000ull-now),dispatch_get_global_queue(QOS_CLASS_UTILITY,0),^{
++        for(unsigned j=0;j<7;++j)mlog("render-main sec=%u responsePlusOne=%llu",400+20*j,response[j].load());
++        if(!response[6].load())sampleSettingsMain();
++    });
++}
++
+ void *memoryThread(void *) {
++    static std::atomic<int> launch{-1};
++    const bool spring=!strcmp(getprogname(),"SpringBoard");
++    const uint64_t now=clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
++    static std::atomic<int> second{-1},reopen{-1};
++    static std::atomic<unsigned long long> queued[10]{},answered[10]{},start[3]{},call[3]{},finish[3]{};
++    if(spring && now<400000000000ull) for(unsigned j=0;j<10;++j) {
++        const uint64_t due=(400ull+10*j)*1000000000ull;
++        dispatch_after(dispatch_time(DISPATCH_TIME_NOW,due-now),dispatch_get_global_queue(QOS_CLASS_UTILITY,0),^{
++            queued[j]=clock_gettime_nsec_np(CLOCK_UPTIME_RAW)/1000;
++            dispatch_async(dispatch_get_main_queue(),^{settingsMain.store(pthread_self());answered[j]=clock_gettime_nsec_np(CLOCK_UPTIME_RAW)/1000;});
++        });
++    }
++    if(spring && now<405000000000ull) for(unsigned attempt=0;attempt<3;++attempt) {
++        if(attempt==1)continue;
++        const uint64_t when=attempt==2?548000000000ull:405000000000ull;
++        dispatch_after(dispatch_time(DISPATCH_TIME_NOW,when-now),dispatch_get_global_queue(QOS_CLASS_UTILITY,0),^{
++            if(attempt && launch.load()!=1)return;
++            start[attempt]=clock_gettime_nsec_np(CLOCK_UPTIME_RAW)/1000;
++            if(attempt==2 && !answered[9].load()){mlog("settings-reopen skipped");return;}
++            auto &result=attempt==2?reopen:attempt?second:launch;
++            @autoreleasepool {
++                @try {
++                    Class cls=NSClassFromString(@"LSApplicationWorkspace");
++                    SEL shared=NSSelectorFromString(@"defaultWorkspace");
++                    SEL open=NSSelectorFromString(@"openApplicationWithBundleID:");
++                    id ws=[cls respondsToSelector:shared]?((id(*)(id,SEL))objc_msgSend)(cls,shared):nil;
++                    NSMethodSignature *sig=[ws methodSignatureForSelector:open];
++                    if([ws respondsToSelector:open] && sig.numberOfArguments==3 && !strcmp([sig getArgumentTypeAtIndex:2],"@") && !strcmp(sig.methodReturnType,@encode(BOOL))) {
++                        if(attempt==2) {
++                            Class proxyClass=NSClassFromString(@"LSApplicationProxy");
++                            SEL lookup=NSSelectorFromString(@"applicationProxyForIdentifier:");
++                            NSMethodSignature *lookupSig=[proxyClass methodSignatureForSelector:lookup];
++                            const bool canQuery=[proxyClass respondsToSelector:lookup] && lookupSig.numberOfArguments==3 && !strcmp([lookupSig getArgumentTypeAtIndex:2],"@") && !strcmp(lookupSig.methodReturnType,"@");
++                            NSFileManager *fm=[NSFileManager defaultManager];
++                            for(NSString *app in @[@"Preferences",@"MobileTimer",@"AppStore",@"MobileSafari",@"Calculator",@"Compass",@"Measure",@"Weather",@"Files",@"Tips"]) {
++                                NSString *path=[NSString stringWithFormat:@"/Applications/%@.app",app];
++                                NSBundle *bundle=[NSBundle bundleWithPath:path];
++                                NSString *bid=bundle.bundleIdentifier;
++                                NSString *exe=bundle.executablePath;
++                                id proxy=canQuery && bid?((id(*)(id,SEL,id))objc_msgSend)(proxyClass,lookup,bid):nil;
++                                auto flag=[&](NSString *key)->int {
++                                    SEL sel=NSSelectorFromString(key);
++                                    NSMethodSignature *f=[proxy methodSignatureForSelector:sel];
++                                    if(![proxy respondsToSelector:sel] || f.numberOfArguments!=2 || strcmp(f.methodReturnType,@encode(BOOL)))return -1;
++                                    return ((BOOL(*)(id,SEL))objc_msgSend)(proxy,sel)?1:0;
++                                };
++                                mlog("app-check name=%s id=%s dir=%d exe=%d query=%d proxy=%d installed=%d placeholder=%d",app.UTF8String,bid?bid.UTF8String:"-",[fm fileExistsAtPath:path],exe && [fm isExecutableFileAtPath:exe],canQuery,proxy!=nil,flag(@"isInstalled"),flag(@"isPlaceholder"));
++                            }
++                        }
++                        result=-2;
++                        call[attempt]=clock_gettime_nsec_np(CLOCK_UPTIME_RAW)/1000;
++                        result=((BOOL(*)(id,SEL,id))objc_msgSend)(ws,open,@"com.apple.Preferences")?1:0;
++                        finish[attempt]=clock_gettime_nsec_np(CLOCK_UPTIME_RAW)/1000;
++                    } else result=-3;
++                } @catch(NSException *e) {result=-4;}
++                mlog("settings-request attempt=%u result=%d sec=%llu target=%s",attempt+1,result.load(),clock_gettime_nsec_np(CLOCK_UPTIME_RAW)/1000000000ull,"settings");
++            }
++        });
++    }
++    if(spring || !strcmp(getprogname(),"Preferences")) {
++        dispatch_after(dispatch_time(DISPATCH_TIME_NOW,now<545000000000ull?545000000000ull-now:0),dispatch_get_global_queue(QOS_CLASS_UTILITY,0),^{
++            if(spring) {
++                if(queued[9].load() && !answered[9].load())sampleSettingsMain();
++                for(unsigned j=0;j<2;++j)mlog("settings-time attempt=%u start=%llu call=%llu finish=%llu",j+1,start[j].load(),call[j].load(),finish[j].load());
++                for(unsigned j=0;j<10;++j)mlog("settings-main sec=%u queued=%llu answered=%llu",400+10*j,queued[j].load(),answered[j].load());
++            }
++            char stats[160]={};
++            native_bridge_metal_status(stats,sizeof stats);
++            mlog("settings-status pid=%d spring=%d request=%d second=%d %.94s",getpid(),spring,launch.load(),second.load(),stats);
++        });
++    }
+     for (unsigned i = 0; i < 40; ++i) {
+         logMemory("t");
+@@ -1951,4 +2103,218 @@
+         sleep(1);
+     }
++    return nullptr;
++}
++
++// diag1031: per-thread CPU accounting of iconservicesagent in the Settings launch window (405-437 s uptime).
++// Read-only thread_info on own threads; memory aggregates, output once at 437 s and again at 560 s.
++struct ThreadCpuEntry {
++    uint64_t tid;
++    uint64_t user_us, system_us;
++    char name[32];
++};
++struct ThreadCpuSnapshot {
++    ThreadCpuEntry e[128];
++    unsigned n;
++};
++static ThreadCpuSnapshot gTcpBase, gTcpEnd;
++static bool gTcpHaveBase, gTcpHaveEnd;
++static void threadCpuSnapshot(ThreadCpuSnapshot *out) {
++    out->n = 0;
++    thread_act_array_t threads = nullptr;
++    mach_msg_type_number_t count = 0;
++    if (task_threads(mach_task_self(), &threads, &count) != KERN_SUCCESS) return;
++    for (mach_msg_type_number_t i = 0; i < count && out->n < 128; ++i) {
++        thread_basic_info_data_t info = {};
++        mach_msg_type_number_t ic = THREAD_BASIC_INFO_COUNT;
++        if (thread_info(threads[i], THREAD_BASIC_INFO, (thread_info_t)&info, &ic) != KERN_SUCCESS) continue;
++        ThreadCpuEntry &e = out->e[out->n++];
++        uint64_t tid = 0;
++        pthread_t p = pthread_from_mach_thread_np(threads[i]);
++        if (p) pthread_threadid_np(p, &tid);
++        e.tid = tid;
++        e.user_us = (uint64_t)info.user_time.seconds * 1000000 + info.user_time.microseconds;
++        e.system_us = (uint64_t)info.system_time.seconds * 1000000 + info.system_time.microseconds;
++        e.name[0] = 0;
++        if (p) pthread_getname_np(p, e.name, sizeof e.name);
++    }
++    vm_deallocate(mach_task_self(), (vm_address_t)threads, count * sizeof(thread_t));
++}
++// diag1032: dump the current stack (pc/lr/frame chain, resolved) of one thread by tid.
++static void iconThreadStack(const char *tag, uint64_t tid) {
++    thread_act_array_t threads = nullptr;
++    mach_msg_type_number_t count = 0;
++    if (task_threads(mach_task_self(), &threads, &count) != KERN_SUCCESS) return;
++    for (mach_msg_type_number_t i = 0; i < count; ++i) {
++        pthread_t p = pthread_from_mach_thread_np(threads[i]);
++        uint64_t t = 0;
++        if (p) pthread_threadid_np(p, &t);
++        if (t != tid) continue;
++        arm_thread_state64_t st = {};
++        mach_msg_type_number_t sc = ARM_THREAD_STATE64_COUNT;
++        if (thread_get_state(threads[i], ARM_THREAD_STATE64, (thread_state_t)&st, &sc) != KERN_SUCCESS) break;
++        const uint64_t mask = 0x7fffffffffull;
++        uint64_t frames[12];
++        unsigned nf = 0;
++        frames[nf++] = st.__pc & mask;
++        frames[nf++] = st.__lr & mask;
++        uint64_t fp = st.__fp & mask;
++        for (int k = 0; k < 8 && fp && nf < 12; ++k) {
++            uint64_t pair[2] = {0, 0};
++            vm_size_t got = 0;
++            if (vm_read_overwrite(mach_task_self(), (vm_address_t)fp, sizeof pair,
++                                  (vm_address_t)pair, &got) != KERN_SUCCESS ||
++                got != sizeof pair || pair[0] <= fp) break;
++            if (pair[1]) frames[nf++] = pair[1] & mask;
++            fp = pair[0] & mask;
++        }
++        for (unsigned k = 0; k < nf; ++k) {
++            char text[140];
++            describeAddress(text, sizeof text, frames[k]);
++            mlog("icon-stack %s tid=%llu f=%u %s", tag, (unsigned long long)tid, k, text);
++        }
++        break;
++    }
++    vm_deallocate(mach_task_self(), (vm_address_t)threads, count * sizeof(thread_t));
++}
++static void threadCpuReport(const char *tag) {
++    if (!gTcpHaveBase || !gTcpHaveEnd) { mlog("icon-cpu %s no snapshot", tag); return; }
++    struct Row { uint64_t tid, du, ds; const char *name; };
++    Row rows[128];
++    unsigned nr = 0;
++    for (unsigned i = 0; i < gTcpEnd.n; ++i) {
++        const ThreadCpuEntry &e = gTcpEnd.e[i];
++        uint64_t bu = 0, bs = 0;
++        for (unsigned j = 0; j < gTcpBase.n; ++j)
++            if (gTcpBase.e[j].tid == e.tid) { bu = gTcpBase.e[j].user_us; bs = gTcpBase.e[j].system_us; break; }
++        if (e.user_us + e.system_us <= bu + bs) continue;
++        rows[nr++] = {e.tid, e.user_us - bu, e.system_us - bs, e.name};
++    }
++    for (unsigned i = 0; i < nr; ++i)
++        for (unsigned j = i + 1; j < nr; ++j)
++            if (rows[j].du + rows[j].ds > rows[i].du + rows[i].ds) { Row t = rows[i]; rows[i] = rows[j]; rows[j] = t; }
++    uint64_t tu = 0, ts = 0;
++    for (unsigned i = 0; i < nr; ++i) { tu += rows[i].du; ts += rows[i].ds; }
++    mlog("icon-cpu %s threads=%u user_us=%llu sys_us=%llu total_us=%llu", tag, nr,
++         (unsigned long long)tu, (unsigned long long)ts, (unsigned long long)(tu + ts));
++    for (unsigned i = 0; i < nr && i < 16; ++i)
++        mlog("icon-cpu %s tid=%llu user_us=%llu sys_us=%llu name=%s", tag,
++             (unsigned long long)rows[i].tid, (unsigned long long)rows[i].du,
++             (unsigned long long)rows[i].ds, rows[i].name[0] ? rows[i].name : "-");
++    for (unsigned i = 0; i < nr && i < 4; ++i)
++        iconThreadStack(tag, rows[i].tid);
++}
++// diag1036: periodic PC + frame-pointer stack sampling of RUNNING threads during 405-425 s,
++// aggregated by PC and by (leaf, caller1, caller2) stack and reported at 425 s.
++struct PcSlot { uint64_t pc; unsigned n; };
++static PcSlot gPcSlots[2048];
++static unsigned gPcUsed, gPcOverflow;
++static unsigned gPcSamples, gPcRunning;
++static uint64_t gSelfTid;
++static void pcRecord(uint64_t addr) {
++    if (!addr) return;
++    addr &= 0x7fffffffffull;
++    for (unsigned i = 0; i < gPcUsed; ++i) {
++        if (gPcSlots[i].pc == addr) { ++gPcSlots[i].n; return; }
++    }
++    if (gPcUsed >= 2048) { ++gPcOverflow; return; }
++    gPcSlots[gPcUsed++] = {addr, 1};
++}
++struct StackSlot { uint64_t leaf, c1, c2; unsigned n; };
++static StackSlot gStackSlots[256];
++static unsigned gStackUsed, gStackOverflow;
++static void stackRecord(uint64_t leaf, uint64_t c1, uint64_t c2) {
++    leaf &= 0x7fffffffffull; c1 &= 0x7fffffffffull; c2 &= 0x7fffffffffull;
++    for (unsigned i = 0; i < gStackUsed; ++i) {
++        if (gStackSlots[i].leaf == leaf && gStackSlots[i].c1 == c1 && gStackSlots[i].c2 == c2) {
++            ++gStackSlots[i].n; return;
++        }
++    }
++    if (gStackUsed >= 256) { ++gStackOverflow; return; }
++    gStackSlots[gStackUsed++] = {leaf, c1, c2, 1};
++}
++static void pcSampleAll(void) {
++    thread_act_array_t threads = nullptr;
++    mach_msg_type_number_t count = 0;
++    if (task_threads(mach_task_self(), &threads, &count) != KERN_SUCCESS) return;
++    for (mach_msg_type_number_t i = 0; i < count; ++i) {
++        pthread_t p = pthread_from_mach_thread_np(threads[i]);
++        uint64_t tid = 0;
++        if (p) pthread_threadid_np(p, &tid);
++        if (tid == gSelfTid) continue;
++        thread_basic_info_data_t info = {};
++        mach_msg_type_number_t ic = THREAD_BASIC_INFO_COUNT;
++        if (thread_info(threads[i], THREAD_BASIC_INFO, (thread_info_t)&info, &ic) != KERN_SUCCESS) continue;
++        ++gPcSamples;
++        if (info.run_state != TH_STATE_RUNNING) continue;
++        arm_thread_state64_t st = {};
++        mach_msg_type_number_t sc = ARM_THREAD_STATE64_COUNT;
++        if (thread_get_state(threads[i], ARM_THREAD_STATE64, (thread_state_t)&st, &sc) == KERN_SUCCESS) {
++            pcRecord(st.__pc);
++            ++gPcRunning;
++            uint64_t fp = st.__fp & 0x7fffffffffull;
++            uint64_t c1 = st.__lr & 0x7fffffffffull, c2 = 0;
++            for (int k = 0; k < 6 && fp && !(fp & 7); ++k) {
++                uint64_t pair[2] = {0, 0};
++                vm_size_t got = 0;
++                if (vm_read_overwrite(mach_task_self(), (vm_address_t)fp, sizeof pair,
++                                      (vm_address_t)pair, &got) != KERN_SUCCESS ||
++                    got != sizeof pair || pair[0] <= fp) break;
++                if (!c1) c1 = pair[1] & 0x7fffffffffull;
++                else if (!c2) c2 = pair[1] & 0x7fffffffffull;
++                fp = pair[0] & 0x7fffffffffull;
++            }
++            stackRecord(st.__pc, c1, c2);
++        }
++    }
++    vm_deallocate(mach_task_self(), (vm_address_t)threads, count * sizeof(thread_t));
++}
++static void pcReport(const char *tag) {
++    struct Out { uint64_t pc; unsigned n; };
++    Out out[2048];
++    unsigned no = 0;
++    for (unsigned i = 0; i < gPcUsed; ++i) out[no++] = {gPcSlots[i].pc, gPcSlots[i].n};
++    for (unsigned i = 0; i < no; ++i)
++        for (unsigned j = i + 1; j < no; ++j)
++            if (out[j].n > out[i].n) { Out t = out[i]; out[i] = out[j]; out[j] = t; }
++    mlog("icon-pc %s samples=%u running=%u distinct=%u overflow=%u stackDistinct=%u stackOverflow=%u",
++         tag, gPcSamples, gPcRunning, no, gPcOverflow, gStackUsed, gStackOverflow);
++    for (unsigned i = 0; i < no && i < 24; ++i) {
++        char text[140];
++        describeAddress(text, sizeof text, out[i].pc);
++        mlog("icon-pc %s n=%u %s", tag, out[i].n, text);
++    }
++    struct StOut { uint64_t leaf, c1, c2; unsigned n; };
++    StOut st[256];
++    for (unsigned i = 0; i < gStackUsed; ++i) st[i] = {gStackSlots[i].leaf, gStackSlots[i].c1, gStackSlots[i].c2, gStackSlots[i].n};
++    for (unsigned i = 0; i < gStackUsed; ++i)
++        for (unsigned j = i + 1; j < gStackUsed; ++j)
++            if (st[j].n > st[i].n) { StOut t = st[i]; st[i] = st[j]; st[j] = t; }
++    for (unsigned i = 0; i < gStackUsed && i < 20; ++i) {
++        char a[100], b[100], c[100];
++        describeAddress(a, sizeof a, st[i].leaf);
++        describeAddress(b, sizeof b, st[i].c1);
++        describeAddress(c, sizeof c, st[i].c2);
++        mlog("icon-st %s n=%u %s <- %s <- %s", tag, st[i].n, a, b, c);
++    }
++}
++void *iconCpuThread(void *) {
++    pthread_threadid_np(nullptr, &gSelfTid);
++    for (;;) {
++        const uint64_t t = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
++        if (t >= 405000000000ull) break;
++        const uint64_t left = 405000000000ull - t;
++        if (left > 1000000000ull) sleep(1); else usleep(100000);
++    }
++    threadCpuSnapshot(&gTcpBase); gTcpHaveBase = true;
++    // diag1036: sample RUNNING threads every 10 ms until 425 s, then report PC and stack hotspots.
++    for (;;) {
++        const uint64_t t = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
++        if (t >= 425000000000ull) break;
++        pcSampleAll();
++        usleep(10000);
++    }
++    threadCpuSnapshot(&gTcpEnd); gTcpHaveEnd = true;
++    threadCpuReport("425");
++    pcReport("425");
+     return nullptr;
+ }
+@@ -1980,4 +2346,5 @@
+ constexpr int kIOReturnTimeoutCode = (int)0xe00002d6;   // kIOReturnTimeout: nothing was offered in the time given (an idle display)
+
++extern "C" void sys_dcache_flush(void *start, size_t length);
+ void *presenterThread(void *argument) {
+     id<MTLDevice> device = (id<MTLDevice>)CFBridgingRelease(argument);
+@@ -2029,4 +2396,109 @@
+     uint64_t frames = 0, failures = 0, importNs = 0, copyNs = 0, completeNs = 0, maxTotal = 0, sumTotal = 0, windowFrames = 0, last = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+     uint64_t encodeNs = 0, commitNs = 0, waitNs = 0, releaseNs = 0, maxWait = 0;
++    uint64_t previousStart = 0;
++    struct GridTotals {
++        std::atomic<unsigned> checked{0}, changed{0}, mismatch{0}, points{0}, stable{0}, old{0}, black{0}, partial{0}, skipped{0};
++    };
++    static GridTotals totals[4];
++    // diag1044: the ring overwrites the early frame's gop-time/gop-grid (diag1043: a
++    // pre-405 s frame had 316 stable mismatch points). Keep the first mismatch frame
++    // (sequence, time, bands, counters, and up to 64 differing points with their
++    // before/source/destination values) in plugin BSS and reprint it at 580/620 s.
++    // diag1072: for each differing point also keep the scanout value before the
++    // copy (dstb) and the source/destination re-read 20 ms after the mismatch
++    // frame (src2/dst2): dst==dstb means the copy never wrote the point;
++    // dst2!=dst or dst2==src means a late or stale-cache read.
++    // diag1073: after the 20 ms re-read, invalidate the source line (DC CIVAC)
++    // and read src3/dst3: src3!=src means the CPU held a stale line and the
++    // GPU read the true (bright) source, so the mismatch is a sampling artifact.
++    // diag1085: also keep the previous frame's source sample at the point (prev)
++    // and a per-frame count of points whose destination equals prev
++    // (dstEqPrev): if dst==prev while src!=prev, the GPU copied the previous
++    // frame's content (its own L2 held the old line) instead of the current one.
++    // diag1092: dst4 is the destination re-read after DC CIVAC on the scanout line:
++    // if dst4 == src the CPU had a stale cache line over the write-combined scanout
++    // mapping; if dst4 == dst == prev the stale content is in DRAM itself.
++    // diag1112: on the first mismatch frame, also copy the same source frame
++    // through a fresh blit into a scratch buffer (scratch = what the GPU reads
++    // from the source now) and re-read the scanout after 100 ms (dst5 = whether
++    // the first copy's write lands late).
++    // diag1123: after dst5, two more probes on the mismatch frame:
++    //   dstgpu = the scanout value as the GPU reads it (blit scanout -> small
++    //            buffer, read back after DC CIVAC): if dstgpu == src while the
++    //            CPU dst4/dst5 stay old, the first copy's write is stuck in the
++    //            GPU's own cache/L2 and never reached memory;
++    //   dst6   = the scanout after a second identical copy (frame -> scanout on
++    //            a fresh command buffer): if dst6 == src the first copy's
++    //            content was stale at submit time; if dst6 stays old, the
++    //            second copy hits the same condition.
++    struct MismatchPoint { unsigned char i; unsigned char kind; uint32_t before, src, dst, dstb, src2, dst2, src3, dst3, prev, dst4, scratch, dst5, dstgpu, dst6; };
++    struct MismatchFrame {
++        uint64_t time; uint64_t sequence;
++        unsigned diff, bands, srcBlack, dstBlack, changed, stableMiss, oldMatch, changedBands, npoints, dstEqPrev;
++        MismatchPoint points[64];
++    };
++    static MismatchFrame gMismatch;
++    static std::atomic<unsigned> gMismatchSeen{0};
++    // diag1101: diag1100 saw the first all-black scanout frame in phase 0
++    // (gop-sum due=620 phase=0 black=1 partial=15, no fault line, every
++    // gop-sample status=0). Keep that frame's context in plugin BSS and
++    // reprint it at 580/620 s: sequence, time, srcBlack/dstBlack, how many
++    // samples were black in both buffers, and up to 64 points with the
++    // source, destination and previous-frame values.
++    struct BlackPoint { unsigned char i; uint32_t src, dst, prev, dstb; };
++    struct BlackFrame {
++        uint64_t time; uint64_t sequence;
++        unsigned srcBlack, dstBlack, blackPoints, sameBlack, changed, diff, npoints;
++        BlackPoint points[64];
++    };
++    static BlackFrame gBlack;
++    static std::atomic<unsigned> gBlackSeen{0};
++    // diag1087: aggregate the pre-copy source line flush (diag1086 logged only the
++    // first 8 frames and the ring overwrote them): frames, frames with changed
++    // samples, max/sum changed, and the first frame with changed>0. Printed at
++    // 580/620 s next to gop-mismatch.
++    static std::atomic<unsigned> srcFlushFrames{0}, srcFlushChanged{0}, srcFlushMax{0}, srcFlushFirstSeq{0};
++    static std::atomic<unsigned long long> srcFlushSum{0}, srcFlushFirstT{0};
++    auto gopMismatchPrint = [](const char *when) {
++        if (!gMismatchSeen.load(std::memory_order_acquire)) return;
++        mlog("gop-mismatch %s t=%llu seq=%llu diff=%u bands=%08x srcBlack=%08x dstBlack=%08x changed=%u changedBands=%08x stable=%u old=%u npoints=%u dstEqPrev=%u",
++             when, (unsigned long long)gMismatch.time, (unsigned long long)gMismatch.sequence,
++             gMismatch.diff, gMismatch.bands, gMismatch.srcBlack, gMismatch.dstBlack,
++             gMismatch.changed, gMismatch.changedBands, gMismatch.stableMiss, gMismatch.oldMatch, gMismatch.npoints, gMismatch.dstEqPrev);
++        for (unsigned k = 0; k < gMismatch.npoints && k < 64; ++k) {
++            const auto &p = gMismatch.points[k];
++            mlog("gop-mp %s n=%u i=%u kind=%u before=%06x src=%06x dst=%06x dstb=%06x src2=%06x dst2=%06x src3=%06x dst3=%06x prev=%06x dst4=%06x",
++                 when, k, (unsigned)p.i, (unsigned)p.kind, p.before, p.src, p.dst, p.dstb, p.src2, p.dst2, p.src3, p.dst3, p.prev, p.dst4);
++            mlog("gop-mq %s n=%u i=%u scratch=%06x dst5=%06x dstgpu=%06x dst6=%06x",
++                 when, k, (unsigned)p.i, p.scratch, p.dst5, p.dstgpu, p.dst6);
++        }
++    };
++    auto gopBlackPrint = [](const char *when) {
++        if (!gBlackSeen.load(std::memory_order_acquire)) return;
++        mlog("gop-black %s t=%llu seq=%llu srcBlack=%08x dstBlack=%08x blackPoints=%u sameBlack=%u changed=%u diff=%u npoints=%u",
++             when, (unsigned long long)gBlack.time, (unsigned long long)gBlack.sequence,
++             gBlack.srcBlack, gBlack.dstBlack, gBlack.blackPoints, gBlack.sameBlack,
++             gBlack.changed, gBlack.diff, gBlack.npoints);
++        for (unsigned k = 0; k < gBlack.npoints && k < 64; ++k) {
++            const auto &p = gBlack.points[k];
++            mlog("gop-bp %s n=%u i=%u src=%06x dst=%06x dstb=%06x prev=%06x", when, k, (unsigned)p.i, p.src, p.dst, p.dstb, p.prev);
++        }
++    };
++    for(unsigned due=580;due<=620;due+=40) {
++        const uint64_t when=due*1000000000ull;
++        if(when<=last)continue;
++        dispatch_after(dispatch_time(DISPATCH_TIME_NOW,when-last),dispatch_get_global_queue(QOS_CLASS_UTILITY,0),^{
++            for(unsigned phase=0;phase<4;++phase) {
++                auto &t=totals[phase];
++                mlog("gop-sum pid=%d due=%u phase=%u n=%u changed=%u mismatch=%u points=%u stable=%u old=%u black=%u partial=%u skipped=%u",getpid(),due,phase,t.checked.load(),t.changed.load(),t.mismatch.load(),t.points.load(),t.stable.load(),t.old.load(),t.black.load(),t.partial.load(),t.skipped.load());
++            }
++            mlog("gop-srcflush-sum due=%u frames=%u changedFrames=%u max=%u sum=%llu firstSeq=%u firstT=%llu",
++                 due, srcFlushFrames.load(), srcFlushChanged.load(), srcFlushMax.load(),
++                 srcFlushSum.load(), srcFlushFirstSeq.load(), srcFlushFirstT.load());
++            char when[8]; snprintf(when, sizeof when, "due%u", due);
++            gopMismatchPrint(when);
++            gopBlackPrint(when);
++        });
++    }
+     typedef size_t (*TimingFn)(char *, size_t);
+     TimingFn timing = gIcdHandle ? reinterpret_cast<TimingFn>(dlsym(gIcdHandle, "drm_darwin_timing")) : nullptr;
+@@ -2065,5 +2537,9 @@
+         }
+         const uint64_t began = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
++        const uint64_t imp0=importNs,enc0=encodeNs,commit0=commitNs,wait0=waitNs,release0=releaseNs;
+         uint32_t status = 1;
++        const auto sec=began/1000000000ull;
++        auto &summary=totals[sec<405?0:sec<500?1:sec<548?2:3];
++        bool sampled=false;
+         @autoreleasepool {
+             const uint64_t rowBytes = (uint64_t)swap.width * 4;
+@@ -2083,4 +2559,47 @@
+                 }
+                 [blit endEncoding];
++                const bool grid=swap.address && swap.width==1600 && swap.height==2560 &&
++                    swap.stride>=6400 && swap.stride<=swap.bytes/2560 && mode.stride>=6400 &&
++                    mode.stride<=mode.bytes/2560 && mode.stride<=scanSize/2560;
++                uint32_t before[1024];
++                uint32_t dstBefore[1024];
++                static uint32_t prevSrc[1024];
++                static bool prevValid;
++                auto sample=[](uint64_t base,uint64_t stride,unsigned i) {
++                    const unsigned y=20+40*(i/16),x=50+100*(i%16);
++                    return *(const volatile uint32_t *)(uintptr_t)(base+y*stride+4*x)&0xffffffu;
++                };
++                if(grid)for(unsigned i=0;i<1024;++i)before[i]=sample(swap.address,swap.stride,i);
++                if(grid)for(unsigned i=0;i<1024;++i)dstBefore[i]=sample(scanAddress,mode.stride,i);
++                // diag1086: diag1085 showed dst == prev (the previous frame's source) while
++                // the CPU sees the new source. If the CPU's write-back of the new frame
++                // left dirty lines that had not reached memory, the GPU reads the old
++                // memory content. Clean+invalidate the whole source range before the
++                // copy, then re-sample the points to count how many changed.
++                uint32_t beforeFlush[1024];
++                unsigned flushChanged = 0;
++                if (grid) {
++                    memcpy(beforeFlush, before, sizeof before);
++                    // Only the 1024 sampled lines (64 B each): bounded, and the mismatch
++                    // points are a subset of them.
++                    for (unsigned i = 0; i < 1024; ++i) {
++                        const unsigned y = 20 + 40 * (i / 16), x = 50 + 100 * (i % 16);
++                        sys_dcache_flush((void *)(uintptr_t)(swap.address + (uint64_t)y * swap.stride + 4 * x), 64);
++                    }
++                    for (unsigned i = 0; i < 1024; ++i) {
++                        const unsigned s = sample(swap.address, swap.stride, i);
++                        if (s != beforeFlush[i]) ++flushChanged;
++                    }
++                    srcFlushFrames.fetch_add(1, std::memory_order_relaxed);
++                    srcFlushSum.fetch_add(flushChanged, std::memory_order_relaxed);
++                    if (flushChanged) {
++                        srcFlushChanged.fetch_add(1, std::memory_order_relaxed);
++                        unsigned cur = srcFlushMax.load(std::memory_order_relaxed);
++                        while (flushChanged > cur && !srcFlushMax.compare_exchange_weak(cur, flushChanged, std::memory_order_relaxed)) {}
++                        unsigned expect = 0;
++                        if (srcFlushFirstSeq.compare_exchange_strong(expect, (unsigned)swap.sequence, std::memory_order_relaxed))
++                            srcFlushFirstT.store(began, std::memory_order_relaxed);
++                    }
++                }
+                 const uint64_t e1 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+                 [commands commit];
+@@ -2089,4 +2608,231 @@
+                 const uint64_t e3 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+                 status = commands.status == MTLCommandBufferStatusCompleted ? 0 : 2;
++                if (!status && grid) {
++                    unsigned diff=0, bands=0, srcBlack=0, dstBlack=0;
++                    unsigned changed=0, stableMiss=0, oldMatch=0, changedBands=0, dstEqPrev=0;
++                    unsigned blackPoints=0, sameBlack=0;
++                    for(unsigned band=0;band<32;++band) {
++                        unsigned a=0,b=0;
++                        for(unsigned i=band*32;i<(band+1)*32;++i) {
++                            const unsigned s=sample(swap.address,swap.stride,i);
++                            const unsigned d=sample(scanAddress,mode.stride,i);
++                            if(!d)++blackPoints;
++                            if(!s && !d)++sameBlack;
++                            a|=s;b|=d;
++                            if(before[i]!=s){++changed;changedBands|=1u<<band;}
++                            if(s!=d){
++                                ++diff;bands|=1u<<band;
++                                stableMiss+=before[i]==s;
++                                oldMatch+=before[i]==d;
++                                if(prevValid && d==prevSrc[i])++dstEqPrev;
++                            }
++                        }
++                        if(!a)srcBlack|=1u<<band;
++                        if(!b)dstBlack|=1u<<band;
++                    }
++                    sampled=true;
++                    summary.changed+=changed!=0;
++                    summary.mismatch+=diff!=0;
++                    summary.points+=diff;
++                    summary.stable+=stableMiss;
++                    summary.old+=oldMatch;
++                    summary.black+=dstBlack==0xffffffffu;
++                    summary.partial+=dstBlack!=0 && dstBlack!=0xffffffffu;
++                    ++summary.checked;
++                    if(dstBlack==0xffffffffu && !gBlackSeen.exchange(1, std::memory_order_acq_rel)) {
++                        gBlack.time = began; gBlack.sequence = swap.sequence;
++                        gBlack.srcBlack = srcBlack; gBlack.dstBlack = dstBlack;
++                        gBlack.blackPoints = blackPoints; gBlack.sameBlack = sameBlack;
++                        gBlack.changed = changed; gBlack.diff = diff; gBlack.npoints = 0;
++                        for (unsigned i = 0; i < 1024 && gBlack.npoints < 64; ++i) {
++                            const unsigned s = sample(swap.address, swap.stride, i);
++                            const unsigned d = sample(scanAddress, mode.stride, i);
++                            if (!d) {
++                                auto &pt = gBlack.points[gBlack.npoints++];
++                                pt.i = (unsigned char)i;
++                                pt.src = s; pt.dst = d; pt.dstb = dstBefore[i];
++                                pt.prev = prevValid ? prevSrc[i] : 0;
++                            }
++                        }
++                        mlog("gop-black first t=%llu seq=%llu srcBlack=%08x dstBlack=%08x blackPoints=%u sameBlack=%u changed=%u diff=%u",
++                             (unsigned long long)began, (unsigned long long)swap.sequence, srcBlack, dstBlack,
++                             blackPoints, sameBlack, changed, diff);
++                    }
++                    if(diff && !gMismatchSeen.exchange(1, std::memory_order_acq_rel)) {
++                        gMismatch.time = began; gMismatch.sequence = swap.sequence;
++                        gMismatch.diff = diff; gMismatch.bands = bands; gMismatch.srcBlack = srcBlack; gMismatch.dstBlack = dstBlack;
++                        gMismatch.changed = changed; gMismatch.stableMiss = stableMiss; gMismatch.oldMatch = oldMatch; gMismatch.changedBands = changedBands;
++                        gMismatch.npoints = 0; gMismatch.dstEqPrev = dstEqPrev;
++                        for (unsigned band = 0; band < 32 && gMismatch.npoints < 64; ++band)
++                            for (unsigned i = band * 32; i < (band + 1) * 32 && gMismatch.npoints < 64; ++i) {
++                                const unsigned s = sample(swap.address, swap.stride, i);
++                                const unsigned d = sample(scanAddress, mode.stride, i);
++                                if (s != d) {
++                                    auto &pt = gMismatch.points[gMismatch.npoints++];
++                                    pt.i = (unsigned char)i;
++                                    pt.kind = before[i] == s ? 0 : (before[i] == d ? 1 : 2);
++                                    pt.before = before[i]; pt.src = s; pt.dst = d;
++                                    pt.dstb = dstBefore[i]; pt.src2 = 0; pt.dst2 = 0;
++                                    pt.src3 = 0; pt.dst3 = 0;
++                                    pt.prev = prevValid ? prevSrc[i] : 0; pt.dst4 = 0;
++                                    pt.scratch = 0; pt.dst5 = 0; pt.dstgpu = 0; pt.dst6 = 0;
++                                }
++                            }
++                        mlog("gop-mismatch first t=%llu seq=%llu diff=%u bands=%08x stable=%u old=%u",
++                             (unsigned long long)began, (unsigned long long)swap.sequence, diff, bands, stableMiss, oldMatch);
++                        usleep(20000);
++                        for (unsigned k = 0; k < gMismatch.npoints && k < 64; ++k) {
++                            auto &pt = gMismatch.points[k];
++                            const unsigned i = pt.i;
++                            pt.src2 = sample(swap.address, swap.stride, i);
++                            pt.dst2 = sample(scanAddress, mode.stride, i);
++                            pt.src3 = 0; pt.dst3 = 0;
++                        }
++                        // diag1073: clean+invalidate the source lines and re-read.
++                        {
++                            for (unsigned k = 0; k < gMismatch.npoints && k < 64; ++k) {
++                                const unsigned i = gMismatch.points[k].i;
++                                const unsigned y = 20 + 40 * (i / 16), x = 50 + 100 * (i % 16);
++                                sys_dcache_flush((void *)(uintptr_t)(swap.address + (uint64_t)y * swap.stride + 4 * x), 64);
++                            }
++                            for (unsigned k = 0; k < gMismatch.npoints && k < 64; ++k) {
++                                auto &pt = gMismatch.points[k];
++                                const unsigned i = pt.i;
++                                pt.src3 = sample(swap.address, swap.stride, i);
++                                pt.dst3 = sample(scanAddress, mode.stride, i);
++                            }
++                        }
++                        // diag1092: clean+invalidate the scanout (destination) lines and re-read.
++                        {
++                            for (unsigned k = 0; k < gMismatch.npoints && k < 64; ++k) {
++                                const unsigned i = gMismatch.points[k].i;
++                                const unsigned y = 20 + 40 * (i / 16), x = 50 + 100 * (i % 16);
++                                sys_dcache_flush((void *)(uintptr_t)(scanAddress + (uint64_t)y * mode.stride + 4 * x), 64);
++                            }
++                            for (unsigned k = 0; k < gMismatch.npoints && k < 64; ++k) {
++                                auto &pt = gMismatch.points[k];
++                                const unsigned i = pt.i;
++                                pt.dst4 = sample(scanAddress, mode.stride, i);
++                            }
++                        }
++                        // diag1112: copy the same source frame through a fresh blit into a
++                        // scratch buffer and read it back (scratch = what the GPU reads from
++                        // the source now), then wait 100 ms and re-read the scanout (dst5):
++                        // a late write of the first copy would change it.
++                        {
++                            id<MTLBuffer> scratchBuf = [device newBufferWithLength:srcBytes options:MTLResourceStorageModeShared];
++                            if (scratchBuf) {
++                                const uint64_t s0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
++                                id<MTLCommandBuffer> sc = [queue commandBuffer];
++                                id<MTLBlitCommandEncoder> sb = [sc blitCommandEncoder];
++                                if (swap.stride == mode.stride && swap.stride * swap.height <= swap.bytes) {
++                                    [sb copyFromBuffer:frame sourceOffset:0 toBuffer:scratchBuf destinationOffset:0 size:swap.stride * swap.height];
++                                } else {
++                                    for (uint32_t y = 0; y < swap.height; ++y)
++                                        [sb copyFromBuffer:frame sourceOffset:y * swap.stride toBuffer:scratchBuf destinationOffset:y * mode.stride size:rowBytes];
++                                }
++                                [sb endEncoding];
++                                [sc commit];
++                                [sc waitUntilCompleted];
++                                const unsigned scStatus = sc.status == MTLCommandBufferStatusCompleted ? 0 : 2;
++                                const uint64_t s1 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
++                                const uint8_t *sbase = (const uint8_t *)scratchBuf.contents;
++                                for (unsigned k = 0; k < gMismatch.npoints && k < 64; ++k) {
++                                    const unsigned i = gMismatch.points[k].i;
++                                    const unsigned y = 20 + 40 * (i / 16), x = 50 + 100 * (i % 16);
++                                    sys_dcache_flush((void *)(uintptr_t)(sbase + (uint64_t)y * mode.stride + 4 * x), 64);
++                                }
++                                for (unsigned k = 0; k < gMismatch.npoints && k < 64; ++k) {
++                                    auto &pt = gMismatch.points[k];
++                                    const unsigned i = pt.i;
++                                    const unsigned y = 20 + 40 * (i / 16), x = 50 + 100 * (i % 16);
++                                    const uint64_t off = (uint64_t)y * mode.stride + 4 * x;
++                                    pt.scratch = off + 4 <= (uint64_t)scratchBuf.length
++                                        ? (*(const volatile uint32_t *)(sbase + off) & 0xffffffu) : 0;
++                                }
++                                mlog("gop-scratch seq=%llu status=%u us=%llu",
++                                     (unsigned long long)swap.sequence, scStatus,
++                                     (unsigned long long)((s1 - s0) / 1000));
++                                usleep(100000);
++                                for (unsigned k = 0; k < gMismatch.npoints && k < 64; ++k) {
++                                    const unsigned i = gMismatch.points[k].i;
++                                    const unsigned y = 20 + 40 * (i / 16), x = 50 + 100 * (i % 16);
++                                    sys_dcache_flush((void *)(uintptr_t)(scanAddress + (uint64_t)y * mode.stride + 4 * x), 64);
++                                }
++                                for (unsigned k = 0; k < gMismatch.npoints && k < 64; ++k) {
++                                    auto &pt = gMismatch.points[k];
++                                    pt.dst5 = sample(scanAddress, mode.stride, pt.i);
++                                }
++                                // diag1123 probe A: read the scanout through the GPU
++                                // (blit scanout -> 64 KiB scratch, read the point rows
++                                // back). The point rows span y=20..1300; a full-frame
++                                // scratch is 16 MiB, so read only the rows' 64 B lines
++                                // with one blit per point group into a small buffer:
++                                // instead copy the whole scanout into scratch2 and
++                                // sample, bounded once on the first mismatch frame.
++                                {
++                                    id<MTLBuffer> back = [device newBufferWithLength:scanBytes options:MTLResourceStorageModeShared];
++                                    if (back) {
++                                        id<MTLCommandBuffer> bc = [queue commandBuffer];
++                                        id<MTLBlitCommandEncoder> bb = [bc blitCommandEncoder];
++                                        [bb copyFromBuffer:scanout sourceOffset:0 toBuffer:back destinationOffset:0 size:scanBytes];
++                                        [bb endEncoding];
++                                        [bc commit];
++                                        [bc waitUntilCompleted];
++                                        const unsigned bStatus = bc.status == MTLCommandBufferStatusCompleted ? 0 : 2;
++                                        const uint8_t *bbase = (const uint8_t *)back.contents;
++                                        for (unsigned k = 0; k < gMismatch.npoints && k < 64; ++k) {
++                                            const unsigned i = gMismatch.points[k].i;
++                                            const unsigned y = 20 + 40 * (i / 16), x = 50 + 100 * (i % 16);
++                                            sys_dcache_flush((void *)(uintptr_t)(bbase + (uint64_t)y * mode.stride + 4 * x), 64);
++                                        }
++                                        for (unsigned k = 0; k < gMismatch.npoints && k < 64; ++k) {
++                                            auto &pt = gMismatch.points[k];
++                                            const unsigned i = pt.i;
++                                            const unsigned y = 20 + 40 * (i / 16), x = 50 + 100 * (i % 16);
++                                            const uint64_t off = (uint64_t)y * mode.stride + 4 * x;
++                                            pt.dstgpu = off + 4 <= (uint64_t)back.length
++                                                ? (*(const volatile uint32_t *)(bbase + off) & 0xffffffu) : 0;
++                                        }
++                                        mlog("gop-dstgpu seq=%llu status=%u",
++                                             (unsigned long long)swap.sequence, bStatus);
++                                        back = nil;
++                                    }
++                                }
++                                // diag1123 probe B: a second identical copy into the
++                                // scanout, then sample it again (dst6).
++                                {
++                                    id<MTLCommandBuffer> c2 = [queue commandBuffer];
++                                    id<MTLBlitCommandEncoder> b2 = [c2 blitCommandEncoder];
++                                    if (swap.stride == mode.stride && swap.stride * swap.height <= swap.bytes) {
++                                        [b2 copyFromBuffer:frame sourceOffset:0 toBuffer:scanout destinationOffset:0 size:swap.stride * swap.height];
++                                    } else {
++                                        for (uint32_t y = 0; y < swap.height; ++y)
++                                            [b2 copyFromBuffer:frame sourceOffset:y * swap.stride toBuffer:scanout destinationOffset:y * mode.stride size:rowBytes];
++                                    }
++                                    [b2 endEncoding];
++                                    [c2 commit];
++                                    [c2 waitUntilCompleted];
++                                    const unsigned c2Status = c2.status == MTLCommandBufferStatusCompleted ? 0 : 2;
++                                    for (unsigned k = 0; k < gMismatch.npoints && k < 64; ++k) {
++                                        const unsigned i = gMismatch.points[k].i;
++                                        const unsigned y = 20 + 40 * (i / 16), x = 50 + 100 * (i % 16);
++                                        sys_dcache_flush((void *)(uintptr_t)(scanAddress + (uint64_t)y * mode.stride + 4 * x), 64);
++                                    }
++                                    for (unsigned k = 0; k < gMismatch.npoints && k < 64; ++k) {
++                                        auto &pt = gMismatch.points[k];
++                                        pt.dst6 = sample(scanAddress, mode.stride, pt.i);
++                                    }
++                                    mlog("gop-dst6 seq=%llu status=%u",
++                                         (unsigned long long)swap.sequence, c2Status);
++                                }
++                            }
++                        }
++                    }
++                    for (unsigned i = 0; i < 1024; ++i) prevSrc[i] = before[i];
++                    prevValid = true;
++                    if(frames<96 && (changed || diff))mlog("gop-time seq=%llu changed=%u mask=%08x stableMiss=%u oldMatch=%u",(unsigned long long)swap.sequence,changed,changedBands,stableMiss,oldMatch);
++                    if(frames<96)mlog("gop-grid seq=%llu diff=%u bands=%08x srcBlack=%08x dstBlack=%08x",(unsigned long long)swap.sequence,diff,bands,srcBlack,dstBlack);
++                }
+                 encodeNs += e1 - e0;
+                 commitNs += e2 - e1;
+@@ -2101,4 +2847,5 @@
+         const uint64_t copied = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+         copyNs += copied - began;
++        if(!sampled)++summary.skipped;
+         in = {MALI_GOP_COMPLETE, status, swap.sequence};
+         outSize = 0;
+@@ -2106,4 +2853,11 @@
+         const uint64_t done = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+         completeNs += done - copied;
++        if (frames < 64) {
++            auto us=[](uint64_t ns){ return (unsigned long long)(ns/1000); };
++            mlog("gop-sample seq=%llu gap_ms=%llu status=%u imp=%llu enc=%llu commit=%llu wait=%llu release=%llu complete=%llu total=%llu",
++                 (unsigned long long)swap.sequence, previousStart ? (unsigned long long)((began-previousStart)/1000000) : 0ull,
++                 status,us(importNs-imp0),us(encodeNs-enc0),us(commitNs-commit0),us(waitNs-wait0),us(releaseNs-release0),us(done-copied),us(done-began));
++        }
++        previousStart=began;
+         ++frames;
+         ++windowFrames;
+@@ -3859,7 +4613,5 @@
+             // mali-sched-wait=1: the command buffers of a client that work on IOSurfaces are scheduled when the GPU is done with them, not when
+             // submitted (see schedWaitOn in the frontend); =2: the render server's too.
+-            char wait[8];
+-            if (bootArgValue("mali-sched-wait", wait, sizeof wait) && (!server || wait[0] == '2'))
+-                setenv("NATIVE_METAL_SCHED_WAIT", wait, 1);
++            if (server) setenv("NATIVE_METAL_SCHED_WAIT", "2", 1);
+         }
+         {
+@@ -3974,4 +4726,7 @@
+             if (pthread_create(&thread, nullptr, memoryThread, nullptr) == 0)
+                 pthread_detach(thread);
++            if (!strcmp(getprogname(), "iconservicesagent") &&
++                pthread_create(&thread, nullptr, iconCpuThread, nullptr) == 0)
++                pthread_detach(thread);
+         }
+         mlog("metal: %s (%llu ms)", device ? "device ready, handing it to the discovery" : "no device", (unsigned long long)(clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1000000 - began));
+@@ -3980,4 +4735,5 @@
+         // watchdog keeps it: the render server's crash is caught by whichever handler is current.
+         if (device && server) {
++            scheduleRenderChecks();
+             native_metal_reclaim_probe();
+             pthread_t thread;

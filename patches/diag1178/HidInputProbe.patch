@@ -1,0 +1,46 @@
+--- a/HidInputProbe.cpp
++++ b/HidInputProbe.cpp
+@@ -12,6 +12,7 @@
+ #include <pexpert/pexpert.h>
+ #include <mach/kmod.h>
+ #include <mach/mach_time.h>
++#include <kern/clock.h>
+ extern kmod_info_t g_kernel_kmod_info;
+ extern "C" void native_hid_static_init(void) __asm__("__GLOBAL__sub_I_NativeHidInput.cpp");
+ extern "C" IOService *native_hid_input_allocate(void);
+@@ -36,8 +37,25 @@
+ static unsigned autoConfigured,autoFirst,autoCount,autoInterval,autoSent;
+ static uint64_t autoNext,autoFrequency;
+ static uint64_t counterNow(void){uint64_t v;__asm__ volatile("isb\n\tmrs %0, cntpct_el0":"=r"(v));return v;}
++static unsigned homeProbe;
+ bool native_hid_input_requested(void) {
+     if(native_legacy_transfer_calls<2)return false;
++    if(!__atomic_load_n(&homeProbe,__ATOMIC_RELAXED)) {
++        uint64_t ns;
++        absolutetime_to_nanoseconds(mach_absolute_time(),&ns);
++        if(ns>=380000000000ULL && ns<410000000000ULL && !__atomic_exchange_n(&homeProbe,1,__ATOMIC_RELAXED)) {
++            kprintf("d2home request t=%llu frames=%u\n",(unsigned long long)(ns/1000),native_legacy_transfer_calls);
++            return true;
++        }
++    }
++    if(__atomic_load_n(&homeProbe,__ATOMIC_RELAXED)==1) {
++        uint64_t ns;
++        absolutetime_to_nanoseconds(mach_absolute_time(),&ns);
++        if(ns>=500000000000ULL && ns<520000000000ULL && __atomic_exchange_n(&homeProbe,2,__ATOMIC_RELAXED)==1) {
++            kprintf("d2home return t=%llu frames=%u\n",(unsigned long long)(ns/1000),native_legacy_transfer_calls);
++            return true;
++        }
++    }
+     if(!autoConfigured) {
+         autoConfigured=1;autoFirst=0;autoCount=1;autoInterval=20;
+         PE_parse_boot_argn("offline-hid-auto-home",&autoFirst,sizeof(autoFirst));
+@@ -175,6 +193,9 @@
+ volatile uint64_t *native_touch_report_ring;
+ volatile uint32_t native_touch_report_count;
+ void native_hid_input_observed(unsigned event,int result) {
++    static unsigned logged;
++    if(__atomic_load_n(&homeProbe,__ATOMIC_RELAXED) && (event==4 || event==5 || __atomic_fetch_add(&logged,1,__ATOMIC_RELAXED)<12))
++        kprintf("d2home observed event=%u result=%x\n",event,(unsigned)result);
+     if(event<8){native_hid_input_events[event]=native_hid_input_events[event]+1;native_hid_input_results[event]=result;}
+     if(event==6 && native_touch_report_ring) {
+         const uint32_t n=native_touch_report_count;

@@ -14,3 +14,4 @@ firmware/dtbo.img | dtbo_a of ZUXOS 1.1.10.122 | 38e289c1799e5e345034f40d7a71bc4
 firmware/lk.img | lk_a of ZUXOS 1.1.10.122 | 02f5dbc1065cd92ddfdc5f26f8d7734e1ab88c2f33a335df6bcde4bbaa08f64c | firmware
 firmware/preloader_cava_prc_consumer_wifi.bin | preloader_cava_prc_consumer_wifi of ZUXOS 1.1.10.122 | f766d9046e140e88b978a95f45c94e4638d94bd7c14916d40900748efb7f7fb2 | firmware
 firmware/connsys_bt.img | connsys_bt_a of ZUXOS 1.1.10.122 | 2ad17736ed890d0d71034c72a2f2f1a4b162cab3cecdbe8ea6891d9b12e2f2b1 | network
+Resources/DTBs/tb365fc.dtb | TB365FC development UEFI input, MT6835; original extraction provenance to confirm | f74df2f988a0945c08e5e7bc04bdd75ae0f268db459a588ffa8c7d41e69e9b7b | firmware only, not the board ADT

@@ -1,0 +1,11 @@
+--- a/build-arm-driver.py
++++ b/build-arm-driver.py
+@@ -79,6 +79,8 @@
+ command.extend(['-Wall', '-Wextra', '-Werror', '-Wno-unused-parameter', '-Wno-missing-designated-field-initializers',
+                 '-Wno-c99-designator', '-Wno-reorder-init-list', '-Wno-deprecated-enum-enum-conversion',
+                 '-Wno-unnecessary-virtual-specifier', '-I', str(ROOT / '.cache/xnu-work/osfmk')])
++if identifier == 'ArmCpu':
++    command.append('-Wno-unused-but-set-global')
+ if component in ('NativeVirtioBlock', 'NativeRamBlock', 'NativeUfs'):
+     command += ['-I', str(ROOT / 'build/storage-abi/include')]
+     if args.verified_root:

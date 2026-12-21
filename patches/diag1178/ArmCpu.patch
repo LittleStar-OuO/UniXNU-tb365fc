@@ -1,15 +1,72 @@
 --- a/ArmCpu.cpp
 +++ b/ArmCpu.cpp
-@@ -133,2 +133,4 @@
+@@ -89,7 +89,7 @@
+ // Redistributor ISENABLER0: SGIs 0..15 (only SGI 0 is used by the kernel; the others let the self-SGI probe tell which INTIDs the GIC accepts) and PPI 27.
+ static const uint32_t kSgiPpiEnable = 0xffffU | (1U << 27);
+
+-static const uint32_t kIpiSpiBase = 1008;   // INTIDs 1008..1015 stand for 'IPI to logical core 0..7'
++static const uint32_t kIpiSpiBase = 600;    // diag1168: this GIC implements INTID 0..639 only (GICD_TYPER=0x790413); 600..607 are free SPIs
+
+ static uint32_t read32 (uintptr_t base, unsigned offset)
+ {
+@@ -105,6 +105,7 @@
+ static void spiIpiConfigure (uintptr_t dist, uint32_t core, uint64_t aff)
+ {
+   const uint32_t id = kIpiSpiBase + core;
++  if (dist == 0 || id >= ((read32 (dist, 4) & 31u) + 1u) * 32u) { return; }
+   write32 (dist, 0x80 + (id / 32) * 4, read32 (dist, 0x80 + (id / 32) * 4) | (1U << (id % 32)));
+   write32 (dist, 0xc00 + (id / 16) * 4, read32 (dist, 0xc00 + (id / 16) * 4) | (2U << ((id % 16) * 2)));
+   write32 (dist, 0x400 + (id / 4) * 4, 0x80808080);
+@@ -117,6 +118,7 @@
+ static void spiIpiSend (uintptr_t dist, uint32_t core)
+ {
+   const uint32_t id = kIpiSpiBase + core;
++  if (dist == 0 || id >= ((read32 (dist, 4) & 31u) + 1u) * 32u) { return; }
+   __asm__ volatile ("dsb ishst" ::: "memory");
+   write32 (dist, 0x200 + (id / 32) * 4, 1U << (id % 32));
+   __asm__ volatile ("dsb sy" ::: "memory");
+@@ -129,6 +131,8 @@
+   return value;
+ }
 
 +#include "ResetGuard.hpp"
 +
  static bool waitClear (uintptr_t base, unsigned offset, uint32_t mask)
-@@ -430,2 +432,3 @@
+ {
+   uint64_t frequency;
+@@ -361,12 +365,15 @@
+   unsigned skip = 0;
+   PE_parse_boot_argn ("armcpu-skip-gic", &skip, sizeof (skip));
+   skipGic = skip != 0;
+-  unsigned selfIpi = 0;
++  // diag1166: default-on SPI IPIs and self-IPI so XNU clears SIGPdisabled on
++  // every core and cpu_broadcast_xcall_simple() reaches all cores. Boot args
++  // still override (armcpu-spi-ipi=0 / armcpu-self-ipi=0).
++  unsigned selfIpi = 1;
+   PE_parse_boot_argn ("armcpu-self-ipi", &selfIpi, sizeof (selfIpi));
+-  gSelfIpi = selfIpi == 1;
+-  unsigned spiIpi = 0;
++  gSelfIpi = selfIpi != 0;
++  unsigned spiIpi = 1;
+   PE_parse_boot_argn ("armcpu-spi-ipi", &spiIpi, sizeof (spiIpi));
+-  gSpiIpi = spiIpi == 1;
++  gSpiIpi = spiIpi != 0;
+   unsigned diagnostic = 0;
+   PE_parse_boot_argn("armcpu-diagnostics", &diagnostic, sizeof(diagnostic));
+   diagnosePower=diagnostic==1;
+@@ -423,6 +430,7 @@
+     panic ("ArmCpu: CPU IRQ action registration failed");
+   }
    gController = controller;
 +  if (!skipGic) armResetGuard();
    initCPU (true);
-@@ -566,2 +569,3 @@
+   registerService ();
+   __atomic_store_n (&gBootRegistered, 1U, __ATOMIC_RELEASE);
+@@ -559,6 +567,7 @@
+ {
+   unsigned drained=0;
    for (;;) {
 +    checkResetGuard();
      armcpu_irq_phase=1;
+     uint64_t id;
+     __asm__ volatile ("mrs %0, icc_iar1_el1" : "=r" (id));

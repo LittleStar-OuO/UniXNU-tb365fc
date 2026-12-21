@@ -6,7 +6,7 @@ native_gpu_addon_install into /private/var/ngpu): "NGPUADD2", u32 count,
 u32 0, u64 total bytes, then per file u32 name bytes (with NUL), u32 mode,
 u64 size, u64 zlib size, padded name, padded stream.
 
-  make-native-gpu-addon.py OUTPUT
+  make-native-gpu-addon.py OUTPUT [RUNTIME_DIR]
 Reads gpu/out/mali-vk-probe, gpu/out/libvulkan_panfrost.dylib and the launchd
 job below.
 """
@@ -58,12 +58,13 @@ def pad(data):
 
 
 def main():
-    if len(sys.argv) != 2:
+    if len(sys.argv) not in (2, 3):
         sys.exit(__doc__)
     output = Path(sys.argv[1]).resolve()
-    probe = OUT / 'mali-vk-probe'
-    dylib = OUT / 'libvulkan_panfrost.dylib'
-    init = OUT / 'ngpu-init'
+    runtime = Path(sys.argv[2]) if len(sys.argv) == 3 else OUT
+    probe = runtime / 'mali-vk-probe'
+    dylib = runtime / 'libvulkan_panfrost.dylib'
+    init = runtime / 'ngpu-init'
     for path in (probe, dylib, init):
         if not path.is_file():
             sys.exit(f'missing {path}')
@@ -77,7 +78,7 @@ def main():
         files.append(('daemons/' + label + '.plist', 0o644, plist.encode()))
     # The Metal plug-in bundle (metal-plugin/build-plugin.sh output), union-mounted over
     # /System/Library/Extensions so Metal.framework's discovery (MetalPluginName) finds it.
-    bundle = OUT / 'NativeMaliMetal.bundle'
+    bundle = runtime / 'NativeMaliMetal.bundle'
     if bundle.is_dir():
         for path in sorted(p for p in bundle.rglob('*') if p.is_file()):
             mode = 0o755 if path.name in ('NativeMaliMetal', 'libvulkan_panfrost.dylib') else 0o644

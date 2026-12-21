@@ -1,14 +1,1647 @@
 --- a/NativeMali.cpp
 +++ b/NativeMali.cpp
-@@ -2105,4 +2105,5 @@
-     return &iconIntervals[(t - 405000000ULL) / 2000000ULL];
+@@ -21,6 +21,7 @@
+ #include <libkern/OSAtomic.h>
+ #include <pexpert/pexpert.h>
+ #include <kern/thread.h>
++#include <kern/clock.h>
+ #include <kern/task.h>
+ #include <sys/vnode.h>
+ #include <sys/uio.h>
+@@ -32,11 +33,28 @@
+ // C++ build mangles them and the kernel link fails with an undefined symbol.
+ extern "C" {
+ #include <arm/caches_internal.h>
++#include <arm/cpuid.h>
  }
+
+ extern "C" void native_boot_log_flush(void) __attribute__((weak_import));
+ extern "C" void proc_selfname(char *buf, int size);
+
++// diag1134: cross-core D-cache clean before a display copy job. The completion
++// thread that writes the frame surface back to its pages (surfaceWriteBackTexture)
++// can run on another CPU than the one submitting the display copy; the kernel's
++// IOMemoryDescriptor store/clean path (dcache_incoherent_io_store64) issues
++// DC CVAC on the calling core only, so dirty lines on other cores stay out of
++// DRAM and the GPU copies the previous frame (diag1124: dstgpu/dst6 probes).
++// Broadcast a full CleanPoC_Dcache to every core before the submit.
++extern "C" unsigned int cpu_broadcast_xcall_simple(boolean_t self_xcall,
++    void (*func)(void *), void *parm);
++static volatile UInt32 gXcallCalls, gXcallUs, gXcallRets;
++static void maliXcallClean(void *arg)
++{
++    (void)arg;
++    CleanPoC_Dcache();
++}
++
+ // The display probe calls this after OSMetaClass::preModLoad. The extern
+ // declaration also gives the compiler-emitted static initializer external
+ // linkage, so the archive link can resolve it.
+@@ -402,9 +420,117 @@
+ uint64_t gLastMmuFaultVa;
+ uint32_t gLastMmuFaultSt;
+
++struct CacheTimes {
++    void *owner;
++    uint64_t store[4], flush[4];
++    unsigned threshold, eligible, errors;
++    uint64_t largeStore, largeFlush;
++};
++struct JobTimes { uint64_t store, wait, flush, faultVa; unsigned sleeps, cfg, faultSt, mmuFaulted, jsState, gpuFault, gpuFaultAddrLo, gpuFaultAddrHi; CacheTimes *cache; };
++static uint64_t jobUs() {
++    uint64_t ns;
++    absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
++    return ns / 1000;
++}
++
++// diag1037: the console ring is 512 KiB; the first fault's scene lines
++// (d2mmuirq/d2pre/d2slot recover/d2res/d2sub fail...) were overwritten before
++// the 568 s report (diag1036: 416 s icon-service fault). Keep the first fault
++// scene and the lines in the 500 ms after it in kernel BSS and reprint them at
++// the 568 s report. Append-only; no behaviour change to submit/recovery.
++static const unsigned kFirstLogCap = 32 * 1024;
++static char gFirstLog[kFirstLogCap];
++static volatile UInt32 gFirstLen;
++static volatile UInt32 gFirstState;   // 0 idle, 1 scene, 2 window, 3 done
++static uint64_t gFirstStartUs, gFirstUntilUs;
++static unsigned gFirstKind, gFirstPid;
++
++static void firstLogAppend(const char *text, unsigned n)
++{
++    if (!n) return;
++    const unsigned len = __atomic_fetch_add(&gFirstLen, n, __ATOMIC_ACQ_REL);
++    if (len + n >= kFirstLogCap) {
++        __atomic_store_n(&gFirstLen, kFirstLogCap, __ATOMIC_RELEASE);
++        __atomic_store_n(&gFirstState, 3u, __ATOMIC_RELEASE);
++        return;
++    }
++    memcpy(gFirstLog + len, text, n);
++}
++
++static void firstFaultBegin(unsigned kind)
++{
++    if (!OSCompareAndSwap(0, 1, &gFirstState)) return;
++    gFirstKind = kind;
++    gFirstPid = (unsigned)proc_pid(current_proc());
++    gFirstStartUs = jobUs();
++    gFirstUntilUs = 0;
++    char hdr[160];
++    const int n = snprintf(hdr, sizeof hdr, "d2first-begin t=%llu kind=%u pid=%u\n",
++                           (unsigned long long)gFirstStartUs, kind, gFirstPid);
++    if (n > 0) {
++        const unsigned len = (unsigned)n < sizeof hdr ? (unsigned)n : (unsigned)sizeof hdr - 1;
++        firstLogAppend(hdr, len);
++    }
++    kprintf("d2first-begin t=%llu kind=%u pid=%u\n", (unsigned long long)gFirstStartUs, kind, gFirstPid);
++}
++
++static void firstFaultSceneEnd()
++{
++    if (__atomic_load_n(&gFirstState, __ATOMIC_ACQUIRE) != 1) return;
++    gFirstUntilUs = jobUs() + 500000ULL;
++    __atomic_store_n(&gFirstState, 2u, __ATOMIC_RELEASE);
++}
++
++static void kfprintf(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
++static void kfprintf(const char *fmt, ...)
++{
++    char buf[320];
++    va_list ap;
++    va_start(ap, fmt);
++    const int n = vsnprintf(buf, sizeof buf, fmt, ap);
++    va_end(ap);
++    if (n <= 0) return;
++    const unsigned len = (size_t)n < sizeof buf ? (unsigned)n : (unsigned)sizeof buf - 1;
++    kprintf("%s", buf);
++    const UInt32 st = __atomic_load_n(&gFirstState, __ATOMIC_ACQUIRE);
++    if (st == 1 || st == 2) {
++        if (st == 2 && jobUs() > gFirstUntilUs) {
++            __atomic_store_n(&gFirstState, 3u, __ATOMIC_RELEASE);
++            return;
++        }
++        char cap[224];
++        unsigned cn = len < sizeof cap - 1 ? len : (unsigned)sizeof cap - 1;
++        memcpy(cap, buf, cn);
++        if (cn && cap[cn - 1] == '\n') --cn;
++        cap[cn++] = '\n';
++        firstLogAppend(cap, cn);
++    }
++}
++
++static void firstFaultReprint(unsigned sec)
++{
++    const UInt32 len = __atomic_load_n(&gFirstLen, __ATOMIC_ACQUIRE);
++    const UInt32 st = __atomic_load_n(&gFirstState, __ATOMIC_ACQUIRE);
++    if (!len && !st) return;
++    kprintf("d2first-sum sec=%u state=%u kind=%u pid=%u len=%u t=%llu until=%llu\n",
++            sec, (unsigned)st, gFirstKind, gFirstPid, (unsigned)len,
++            (unsigned long long)gFirstStartUs, (unsigned long long)gFirstUntilUs);
++    char line[340];
++    unsigned at = 0;
++    while (at < len && at < kFirstLogCap) {
++        unsigned end = at;
++        while (end < len && end < kFirstLogCap && gFirstLog[end] != '\n') ++end;
++        unsigned n = end - at;
++        if (n > sizeof line - 1) n = sizeof line - 1;
++        memcpy(line, gFirstLog + at, n);
++        line[n] = 0;
++        if (n) kprintf("d2first %s\n", line);
++        at = end + 1;
++    }
++}
+ bool submitAndWait(volatile uint32_t *g, uint64_t headVa, uint32_t shader,
+     uint32_t jscfg, uint32_t *rawOut, uint32_t *jsstOut, int slot,
+-    bool *faultOut)
++    bool *faultOut, JobTimes *timing)
+ {
+     *faultOut = false;
+     const uint32_t base = 0x1800u + (uint32_t)slot * 0x80u;
+@@ -426,6 +552,7 @@
+     w32(g, next + 0x14, 0);
+     w32(g, next + 0x00, (uint32_t)headVa);
+     w32(g, next + 0x04, (uint32_t)(headVa >> 32));
++    timing->cfg = jscfg;
+     w32(g, next + 0x18, jscfg);
+     w32(g, next + 0x30, ++flushIdSeq);
+     w32(g, next + 0x20, 1);
+@@ -450,9 +577,10 @@
+         if (mmuRaw & 1u) {
+             if (r32(g, 0x241c) & 0xff) {
+                 static unsigned d2MmuIrq;
++                firstFaultBegin(1);
+                 if (d2MmuIrq < 8) {
+                     d2MmuIrq++;
+-                    kprintf("d2mmuirq raw=%x st=%x fa=%x%08x\n", mmuRaw,
++                    kfprintf("d2mmuirq raw=%x st=%x fa=%x%08x\n", mmuRaw,
+                             r32(g, 0x241c), r32(g, 0x2424), r32(g, 0x2420));
+                 }
+                 break;
+@@ -461,17 +589,24 @@
+             w32(g, 0x2004, 0xffffffff);
+             mmuRaw = 0;
+         }
++        ++timing->sleeps;
+         IOSleep(i < shortPolls ? 1 : 5);
+     }
+     *rawOut = raw;
+     *jsstOut = r32(g, base + 0x24);
++    timing->mmuFaulted = (mmuRaw & 1u) && (r32(g, 0x241c) & 0xff) ? 1u : 0u;
++    timing->jsState = *jsstOut;
++    timing->gpuFault = r32(g, 0x3c);
++    timing->gpuFaultAddrLo = r32(g, 0x40);
++    timing->gpuFaultAddrHi = r32(g, 0x44);
+     if ((raw & faultBit) || (mmuRaw & 1u) || !(raw & doneBit)) {
++        firstFaultBegin(0);
+         static unsigned snapshots;
+         if (snapshots < 12) {
+             ++snapshots;
+             const uint32_t gpuIrq = r32(g, 0x20), gpuFault = r32(g, 0x3c);
+             const uint32_t addrLo = r32(g, 0x40), addrHi = r32(g, 0x44);
+-            kprintf("d2pre pid=%d slot=%d head=%llx cur=%x%08x tail=%x%08x raw=%x js=%x irq=%x gf=%x addr=%x%08x mmu=%x\n",
++            kfprintf("d2pre pid=%d slot=%d head=%llx cur=%x%08x tail=%x%08x raw=%x js=%x irq=%x gf=%x addr=%x%08x mmu=%x\n",
+                     proc_pid(current_proc()), slot, (unsigned long long)headVa,
+                     r32(g, base + 4), r32(g, base), r32(g, base + 12), r32(g, base + 8),
+                     raw, *jsstOut, gpuIrq, gpuFault, addrHi, addrLo, mmuRaw);
+@@ -484,6 +619,8 @@
+         // MaliDevice::submit run the device recovery.
+         gLastMmuFaultSt = r32(g, 0x241c);
+         gLastMmuFaultVa = ((uint64_t)r32(g, 0x2424) << 32) | (uint64_t)r32(g, 0x2420);
++        timing->faultSt = gLastMmuFaultSt;
++        timing->faultVa = gLastMmuFaultVa;
+         w32(g, 0x2004, 0xffffffff);    // MMU_INT_CLEAR
+         *faultOut = true;
+         return false;
+@@ -495,9 +632,10 @@
+         // reset too (panfrost_job.c:697-709 quiesce + panfrost_device_reset);
+         // report it so MaliDevice::submit runs the recovery.
+         static unsigned d2Hang;
++        firstFaultBegin(2);
+         if (d2Hang < 8) {
+             d2Hang++;
+-            kprintf("d2hang slot=%d raw=%x jsst=%x jsstate=%x gint=%x\n", slot,
++            kfprintf("d2hang slot=%d raw=%x jsst=%x jsstate=%x gint=%x\n", slot,
+                     raw, r32(g, base + 0x24), r32(g, 0x1010), r32(g, 0x20));
+         }
+         *faultOut = true;
+@@ -525,9 +663,10 @@
+         // (no DONE, no FAULT, raw=0) because the reset clears AS_TRANSTAB /
+         // MEMATTR and nothing restored them.
+         static unsigned d2Reset;
++        firstFaultBegin(3);
+         if (d2Reset < 8) {
+             d2Reset++;
+-            kprintf("d2slot stop slot=%d raw=%x st=%x\n", slot, raw,
++            kfprintf("d2slot stop slot=%d raw=%x st=%x\n", slot, raw,
+                     r32(g, base + 0x24));
+         }
+         raw = 0;
+@@ -851,8 +990,23 @@
+     void *owner;
+ };
+
++static unsigned boCreated[2],boDropped[2],boLive,boPeak;
++// diag1098: record BO lifecycle events (alloc/import/free) with time, VA, pages,
++// pid and imported flag, so a fault inside a freed BO can be tied to who freed
++// it and when. Bounded ring of 64 entries; printed at the fault.
++struct BoEvent { uint64_t time; uint64_t va; uint32_t pages, pid, flags; };
++static BoEvent gBoEvents[64];
++static volatile UInt32 gBoEventNext;
++static void boEvent(uint64_t va, uint32_t pages, uint32_t flags)
++{
++    const UInt32 i = __atomic_fetch_add(&gBoEventNext, 1, __ATOMIC_RELAXED) & 63u;
++    gBoEvents[i].time = jobUs();
++    gBoEvents[i].va = va;
++    gBoEvents[i].pages = pages;
++    gBoEvents[i].pid = (uint32_t)proc_pid(current_proc());
++    gBoEvents[i].flags = flags;   // 1 alloc, 2 import, 4 free, 8 free-imported
++}
+ struct MaliDevice {
+-    // Shared across clients; the per-process DRM table size is not a device-wide limit.
+     static const int kMaxBo = 192;
+     static const uint64_t kVaBase = 0x200000;
+     volatile uint32_t *gpu = nullptr;
+@@ -1029,6 +1183,10 @@
+             bo[i].va = va;
+             bo[i].used = true;
+             bo[i].owner = owner;
++            boEvent(va, bo[i].pages, 1u);
++            __atomic_fetch_add(&boCreated[bo[i].mem.imported?1:0],1,__ATOMIC_RELAXED);
++            const unsigned live=__atomic_add_fetch(&boLive,1,__ATOMIC_RELAXED);
++            if(live>__atomic_load_n(&boPeak,__ATOMIC_RELAXED))__atomic_store_n(&boPeak,live,__ATOMIC_RELAXED);
+             return i;
+         }
+         return -1;
+@@ -1086,6 +1244,10 @@
+             bo[i].va = va;
+             bo[i].used = true;
+             bo[i].owner = owner;
++            boEvent(va, bo[i].pages, 2u);
++            __atomic_fetch_add(&boCreated[bo[i].mem.imported?1:0],1,__ATOMIC_RELAXED);
++            const unsigned live=__atomic_add_fetch(&boLive,1,__ATOMIC_RELAXED);
++            if(live>__atomic_load_n(&boPeak,__ATOMIC_RELAXED))__atomic_store_n(&boPeak,live,__ATOMIC_RELAXED);
+             return i;
+         }
+         return -1;
+@@ -1144,7 +1306,10 @@
+             }
+             bo[h].mem.desc->release();
+         }
++        boEvent(bo[h].va, bo[h].pages, 4u | (bo[h].mem.imported ? 8u : 0u));
+         as.freeVa(bo[h].va, bo[h].pages);
++        __atomic_fetch_add(&boDropped[bo[h].mem.imported?1:0],1,__ATOMIC_RELAXED);
++        __atomic_fetch_sub(&boLive,1,__ATOMIC_RELAXED);
+         bo[h].mem = GpuMem{};
+         bo[h].va = 0;
+         bo[h].pages = 0;
+@@ -1175,27 +1340,33 @@
+         return (h >= 0 && h < kMaxBo && bo[h].used) ? bo[h].va : 0;
+     }
+
+-    void storeAll()
++    void cacheAll(IOOptionBits operation, CacheTimes *cache)
+     {
+-        // Page-table updates are stored when the L3 entry is written (the
+-        // tables are ~1 GiB of VA now, so a whole-table store per submit would
+-        // dominate small frames).
+-        for (int i = 0; i < kMaxBo; i++) {
+-            if (bo[i].used) {
+-                bo[i].mem.desc->performOperation(kIOMemoryIncoherentIOStore, 0,
+-                    bo[i].mem.len);
++        for (auto &b : bo) {
++            if (!b.used) continue;
++            const auto start = cache ? jobUs() : 0;
++            const auto rc = b.mem.desc->performOperation(operation, 0, b.mem.len);
++            if (cache) {
++                const auto us = jobUs() - start;
++                if (rc != kIOReturnSuccess) ++cache->errors;
++                if (cache->threshold && b.mem.len >= cache->threshold) {
++                    if (operation == kIOMemoryIncoherentIOStore) {
++                        ++cache->eligible;
++                        cache->largeStore += us;
++                    } else {
++                        cache->largeFlush += us;
++                    }
++                }
++                const unsigned k = (b.owner == cache->owner ? 0u : 2u) + (b.mem.imported ? 1u : 0u);
++                auto *times = operation == kIOMemoryIncoherentIOStore ? cache->store : cache->flush;
++                times[k] += us;
+             }
+         }
+     }
+
+-    void flushAll()
++    void flushAll(CacheTimes *cache = nullptr)
+     {
+-        for (int i = 0; i < kMaxBo; i++) {
+-            if (bo[i].used) {
+-                bo[i].mem.desc->performOperation(kIOMemoryIncoherentIOFlush, 0,
+-                    bo[i].mem.len);
+-            }
+-        }
++        cacheAll(kIOMemoryIncoherentIOFlush, cache);
+     }
+
+     uint8_t *cpuForVa(uint64_t va)
+@@ -1248,14 +1419,18 @@
+     }
+
+     bool submit(uint64_t headVa, uint32_t reqFlags, uint32_t *raw,
+-                uint32_t *jsst)
++                uint32_t *jsst, JobTimes *timing = nullptr)
+     {
++        JobTimes local = {};
++        if (!timing) timing = &local;
+         if (!ensureAs()) {
+             *raw = 0xffffffffu;
+             *jsst = 0;
+             return false;
+         }
+-        storeAll();
++        const auto tStore = jobUs();
++        cacheAll(kIOMemoryIncoherentIOStore, timing->cache);
++        timing->store = jobUs() - tStore;
+         // The slot is chosen by the submission's own FS requirement, exactly as
+         // kbase does: fragment chains belong to slot 0 (0x1840), vertex, tiler
+         // and compute chains to slot 1 (0x18c0). A chain on the wrong slot is
+@@ -1284,9 +1459,9 @@
+             PE_parse_boot_argn("mali-flush-invalidate", &on, sizeof on);
+             flushInvalidate = on == 1;
+         }
+-        // Flush reduction correlated with stale compute job headers and grid dimensions on MT6835.
+         const bool computeHead = slot == 1 && type == 4;
+-        uint32_t cfgBase = (noFlushReduction || computeHead) ? 0x1000u : 0x5000u;
++        const bool fragmentHead = slot == 0 && type == 9;
++        uint32_t cfgBase = (noFlushReduction || computeHead || fragmentHead) ? 0x1000u : 0x5000u;
+         if (flushInvalidate) cfgBase |= 0x2000u;   // END_FLUSH_CLEAN -> CLEAN_INVALIDATE (add bit13)
+         constexpr uint32_t startCleanInvalidate = 3u << 8;
+         const uint32_t jscfg = cfgBase | startCleanInvalidate | chainFlags[slot];
+@@ -1333,9 +1508,28 @@
+                 }
+             }
+         }
++        uint32_t beforeJob[32] = {};
++        const uint8_t *job = slot == 1 && cpuForVaRemain(headVa) >= sizeof beforeJob ? cpuForVa(headVa) : nullptr;
++        if (job) memcpy(beforeJob, job, sizeof beforeJob);
++        const uint64_t nextVa = ((uint64_t)beforeJob[7] << 32) | beforeJob[6];
++        uint32_t beforeNext[32] = {};
++        const uint8_t *nextJob = nextVa && !(nextVa & 0x7f) && cpuForVaRemain(nextVa) >= sizeof beforeNext ? cpuForVa(nextVa) : nullptr;
++        if (nextJob) memcpy(beforeNext, nextJob, sizeof beforeNext);
+         bool faulted = false;
++        // diag1134: the display copy (slot 1, type 4, wg 0x3f, grid 16000x1x1)
++        // reads the frame surface the compositor wrote back from its completion
++        // thread. Clean every core's D-cache before the GPU reads it.
++        if (slot == 1 && type == 4 && beforeJob[8] == 0x3f && beforeJob[10] == 16000) {
++            const auto tX = jobUs();
++            const unsigned int r = cpu_broadcast_xcall_simple(TRUE, maliXcallClean, (void *)&gXcallCalls);
++            __atomic_fetch_add(&gXcallCalls, 1, __ATOMIC_RELAXED);
++            __atomic_fetch_add(&gXcallUs, (UInt32)(jobUs() - tX), __ATOMIC_RELAXED);
++            __atomic_fetch_add(&gXcallRets, r, __ATOMIC_RELAXED);
++        }
++        const auto tWait = jobUs();
+         const bool done = submitAndWait(gpu, headVa, shader, jscfg, raw, jsst,
+-                                        slot, &faulted);
++                                        slot, &faulted, timing);
++        timing->wait = jobUs() - tWait;
+         // diag806: recover the whole device after a fault, not just the slot.
+         // panfrost treats JOB_BUS_FAULT as needing a device reset
+         // (panfrost_device.c:497) and its MMU fault path resets too. The reset
+@@ -1369,7 +1563,7 @@
+             static unsigned d2Recover;
+             if (d2Recover < 8) {
+                 d2Recover++;
+-                kprintf("d2slot recover l2=%x sh=%x tl=%x ok=%d tt=%x jsst=%x slot=%d reset=%d postStopHead=%x%08x\n",
++                kfprintf("d2slot recover l2=%x sh=%x tl=%x ok=%d tt=%x jsst=%x slot=%d reset=%d postStopHead=%x%08x\n",
+                         l2, sh, tl, powered ? 1 : 0, r32(gpu, asReg(0, 0x00)),
+                         *jsst, slot, reset ? 1 : 0, headHi, headLo);
+             }
+@@ -1377,11 +1571,57 @@
+         static unsigned d2rLogged[2];
+         if (d2rLogged[slot] < (faulted ? 20u : 12u)) {
+             d2rLogged[slot]++;
+-            kprintf("d2r slot=%d ty=%d cfg=%x raw=%x jsst=%x ch=%x\n",
++            kfprintf("d2r slot=%d ty=%d cfg=%x raw=%x jsst=%x ch=%x\n",
+                     slot, type, jscfg, *raw, *jsst,
+                     chainStatus(headVa));
+         }
+-        flushAll();
++        const auto tFlush = jobUs();
++        flushAll(timing->cache);
++        timing->flush = jobUs() - tFlush;
++        if (slot == 1) {
++            static unsigned iconGood,iconBad;
++            if (job && type==4 && tWait>=405000000 && tWait<500000000 && (done?iconGood<24:iconBad<16)) {
++                char name[32]={};
++                proc_selfname(name,sizeof name);
++                if(!strncmp(name,"iconservicesag",14)) {
++                    if(done)++iconGood;else ++iconBad;
++                    uint32_t post[32],delta=0;
++                    memcpy(post,job,sizeof post);
++                    for(unsigned i=4;i<32;++i)if(post[i]!=beforeJob[i])delta|=1u<<i;
++                    kfprintf("d2ic t=%llu pid=%d ok=%u js=%x head=%llx hdr=%x/%x next=%x/%x diff=%x cfg=%x\n",
++                        (unsigned long long)tWait,proc_pid(current_proc()),(unsigned)done,*jsst,(unsigned long long)headVa,beforeJob[4],post[4],beforeJob[6],post[6],delta,jscfg);
++                    for(unsigned i=0;i<2;++i) {
++                        const uint32_t *w=i?post:beforeJob;
++                        kfprintf("d2icp t=%llu post=%u wg=%x task=%x grid=%x,%x,%x fau=%x res=%x:%x shader=%x:%x tls=%x:%x data=%x:%x\n",
++                            (unsigned long long)tWait,i,w[8],w[9],w[10],w[11],w[12],w[17],w[25],w[24],w[27],w[26],w[29],w[28],w[31],w[30]);
++                    }
++                }
++            }
++            static unsigned good[3], bad;
++            const unsigned sample = type == 4 ? 0 : nextJob ? 1 : 2;
++            if ((!done && bad++ < 12) || (done && tWait >= 380000000 && good[sample]++ < 4)) {
++                if (nextJob) {
++                    uint32_t after[32], diff = 0, nz = 0;
++                    memcpy(after, nextJob, sizeof after);
++                    for (unsigned j = 4; j < 32; ++j) {
++                        if (beforeNext[j] != after[j]) diff |= 1u << j;
++                        if (beforeNext[j]) nz |= 1u << j;
++                    }
++                    kfprintf("d2next t=%llu ok=%u ty=%u pre=%x post=%x hdr=%x nz=%x diff=%x js=%x\n",
++                        (unsigned long long)tWait, (unsigned)done, (beforeNext[4] >> 1) & 127u,
++                        beforeNext[0], after[0], beforeNext[4], nz, diff, *jsst);
++                }
++                uint32_t afterJob[32] = {}, changed = 0, populated = 0;
++                if (job) memcpy(afterJob, job, sizeof afterJob);
++                for (unsigned j = 4; j < 32; ++j) {
++                    if (beforeJob[j] != afterJob[j]) changed |= 1u << j;
++                    if (beforeJob[j]) populated |= 1u << j;
++                }
++                kfprintf("d2jobcheck t=%llu ok=%u mapped=%u ty=%d pre=%x post=%x hdr=%x next=%x:%x nz=%x diff=%x js=%x\n",
++                    (unsigned long long)tWait, (unsigned)done, (unsigned)(job != nullptr), type,
++                    beforeJob[0], afterJob[0], beforeJob[4], beforeJob[7], beforeJob[6], populated, changed, *jsst);
++            }
++        }
+         static unsigned fragmentSamples[2];
+         unsigned &samples = fragmentSamples[done ? 0 : 1];
+         if (slot == 0 && type == 9 && samples < 16 && cpuForVaRemain(headVa) >= 64) {
+@@ -1699,6 +1939,33 @@
+     if (native_boot_log_flush) native_boot_log_flush();
+ }
+
++using LaunchVisit = int (*)(proc_t, void *);
++extern "C" void proc_iterate(unsigned, LaunchVisit, void *, LaunchVisit, void *);
++extern "C" struct recount_times_mach recount_task_times(task_t);
++struct LaunchSample { uint64_t stamp, user, system; int pid; };
++static int sampleLaunch(proc_t proc, void *context) {
++    char name[32] = {};
++    const int pid = proc_pid(proc);
++    proc_name(pid, name, sizeof name);
++    const int kind = !strcmp(name, "Preferences") ? 0 : !strcmp(name, "SpringBoard") ? 1 :
++        !strcmp(name, "backboardd") ? 2 : !strncmp(name, "WidgetRenderer", 14) ? 3 :
++        !strcmp(name, "chronod") ? 4 : !strncmp(name, "iconservicesag", 14) ? 5 : -1;
++    if (kind < 0) return 0;
++    task_t task = proc_task(proc);
++    if (!task) return 0;
++    auto &sample = static_cast<LaunchSample *>(context)[kind];
++    if (sample.pid) {
++        sample.pid = -1;
++        return 0;
++    }
++    const auto times = recount_task_times(task);
++    sample.pid = pid;
++    sample.stamp = jobUs();
++    absolutetime_to_nanoseconds(times.rtm_user, &sample.user);
++    absolutetime_to_nanoseconds(times.rtm_system, &sample.system);
++    return 0;
++}
++
+ void probeThread(void *, wait_result_t)
+ {
+     IOSleep(3000);
+@@ -1709,6 +1976,23 @@
+     if (native_boot_log_flush) {
+         native_boot_log_flush();
+     }
++    static LaunchSample samples[16][6];
++    for (unsigned i = 0; i < 16; ++i) {
++        const uint64_t due = (405ULL + 2 * i) * 1000000;
++        const auto now = jobUs();
++        if (now < due) IOSleep((due - now + 999) / 1000);
++        if (jobUs() < due + 1000000)
++            proc_iterate(1u, sampleLaunch, samples[i], nullptr, nullptr);
++    }
++    const auto now = jobUs();
++    if (now < 558000000ULL) IOSleep((558000000ULL - now + 999) / 1000);
++    for (unsigned i = 0; i < 16; ++i) {
++        for (unsigned k = 0; k < 6; ++k) {
++            const auto &s = samples[i][k];
++            kprintf("d2launch due=%u group=%u t=%llu pid=%d user=%llu sys=%llu\n", 405 + 2 * i, k,
++                (unsigned long long)s.stamp, s.pid, s.user / 1000ULL, s.system / 1000ULL);
++        }
++    }
+ }
+
+ } // namespace
+@@ -1768,9 +2052,157 @@
+ struct MaliGopWait { uint64_t timeout_ms; };
+ struct MaliLogIn { char text[200]; };
+
++static unsigned widgetGpu[6][6];
++static uint64_t displayWindow;
++struct CopyFailure {
++    uint64_t key, time, faultVa, wait, result;
++    unsigned faultSt, js, cfg, completed;
++};
++static CopyFailure copyFailures[8];
++static unsigned copyFailureCount;
++static unsigned copyFailureTotal, copyFailureOverflow;
++static unsigned displayWindows, displayCopies, displayRejected, displayFailed, displayReported, displayMissed;
++static uint64_t displayKey(uint64_t sequence) {
++    return ((uint64_t)(unsigned)proc_pid(current_proc()) << 32) | (uint32_t)sequence;
++}
++static unsigned widgetMethods, widgetFailed, widgetLogs, widgetFlags;
++static void widgetLogStage(const char *text) {
++    static const char *const keys[]={"plugin in ","no bundle directory","no PanVK at","opening ","open failed","open threw","device ready","no device","command buffer refused","pipeline refused","nmb_device_open","not writable","embedded self-test off","shim self=","failed","refused"};
++    unsigned flags=0;
++    for(unsigned j=0;j<sizeof(keys)/sizeof(keys[0]);++j){
++        const size_t len=strlen(keys[j]);
++        for(const char *s=text;*s;++s)if(*s==keys[j][0] && !strncmp(s,keys[j],len)){flags|=1u<<j;break;}
++    }
++    __atomic_fetch_or(&widgetFlags,flags,__ATOMIC_RELAXED);
++    __atomic_fetch_add(&widgetLogs,1,__ATOMIC_RELAXED);
++}
++struct FailedSubmit {
++    uint64_t time,offset,faultVa,wait,total;
++    unsigned pid,js,target,desc0,desc1,code0,code1,moved,cfg;
++    unsigned covered,prior,line0,line1,lastGood;
++    unsigned faultSt,mmuFaulted,jsState,gpuFault,gpuAddrLo,gpuAddrHi;
++};
++static FailedSubmit failedSubmits[12];
++static unsigned failedCount;
++static unsigned failedTotal, failedOverflow;
++struct FragmentStats {
++    uint64_t wait,targetWait;
++    unsigned count,single,triple,failed,targetFailed,reduced;
++};
++static FragmentStats fragmentStats[5];
++struct IconInterval {
++    unsigned calls[3];
++    uint64_t elapsed[3], wait, store, flush;
++    uint64_t scans, objects[4], bytes[4], storeUs[4], flushUs[4];
++    uint64_t eligible, errors, largeStore, largeFlush;
++    uint64_t empty, capped, refs, missing, foreign, imported, headMissing, headUnlisted, unlistedOwn;
++    uint64_t interior, zeros, overlaps, shaders, descUnlisted, codeUnlisted;
++    uint64_t indirect[4][3], unreadable;
++};
++static IconInterval iconIntervals[15];
++static IconInterval *iconInterval(uint64_t t) {
++    if (t < 405000000ULL || t >= 435000000ULL) return nullptr;
++    return &iconIntervals[(t - 405000000ULL) / 2000000ULL];
++}
 +extern "C" unsigned tb365fc_reset_remaining();
- extern "C" void reportWidgetGpu(unsigned sec) {
-     if(sec>=560) {
-@@ -2126,4 +2127,5 @@
-             __atomic_load_n(&gXcallUs, __ATOMIC_RELAXED));
-         {
++extern "C" void reportWidgetGpu(unsigned sec) {
++    if(sec>=560) {
++        const auto saved = __atomic_load_n(&copyFailureCount, __ATOMIC_ACQUIRE);
++        for (unsigned i = 0; i < saved; ++i) {
++            const auto &f = copyFailures[i];
++            const auto completed = __atomic_load_n(&f.completed, __ATOMIC_ACQUIRE);
++            const auto result = completed ? __atomic_load_n(&f.result, __ATOMIC_RELAXED) : ~0ULL;
++            kprintf("d2copyfail pid=%u seq=%u t=%llu cfg=%x js=%x mmu=%x fa=%llx wait=%llu complete=%u status=%x rc=%x\n",
++                (unsigned)(f.key >> 32), (unsigned)f.key, (unsigned long long)f.time, f.cfg, f.js, f.faultSt,
++                (unsigned long long)f.faultVa, (unsigned long long)f.wait, completed, (unsigned)(result >> 32), (unsigned)result);
++        }
++        kprintf("d2display sec=%u windows=%u failed=%u falseOk=%u ambiguous=%u pending=%u copySaved=%u copyTotal=%u copyOverflow=%u\n", sec,
++            __atomic_load_n(&displayWindows, __ATOMIC_RELAXED), __atomic_load_n(&displayFailed, __ATOMIC_RELAXED),
++            __atomic_load_n(&displayReported, __ATOMIC_RELAXED), __atomic_load_n(&displayMissed, __ATOMIC_RELAXED),
++            (unsigned)(__atomic_load_n(&displayWindow, __ATOMIC_ACQUIRE) != 0),
++            saved, __atomic_load_n(&copyFailureTotal, __ATOMIC_RELAXED), __atomic_load_n(&copyFailureOverflow, __ATOMIC_RELAXED));
++        kprintf("d2xclean sec=%u calls=%u rets=%u us=%u\n", sec,
++            __atomic_load_n(&gXcallCalls, __ATOMIC_RELAXED),
++            __atomic_load_n(&gXcallRets, __ATOMIC_RELAXED),
++            __atomic_load_n(&gXcallUs, __ATOMIC_RELAXED));
++        {
 +            kprintf("d2irqguard sec=%u remaining=%u\n", sec, tb365fc_reset_remaining());
-             extern volatile uint64_t armcpu_ipi_interrupts, armcpu_ipi_sent;
-             extern volatile uint32_t armcpu_core_sgi[8], armcpu_core_timer[8];
++            extern volatile uint64_t armcpu_ipi_interrupts, armcpu_ipi_sent;
++            extern volatile uint32_t armcpu_core_sgi[8], armcpu_core_timer[8];
++            kprintf("d2xipi sec=%u ipi=%llu sent=%llu sgi=%u/%u/%u/%u tmr=%u/%u/%u/%u\n", sec,
++                (unsigned long long)armcpu_ipi_interrupts, (unsigned long long)armcpu_ipi_sent,
++                (unsigned)armcpu_core_sgi[0], (unsigned)armcpu_core_sgi[1],
++                (unsigned)armcpu_core_sgi[2], (unsigned)armcpu_core_sgi[3],
++                (unsigned)armcpu_core_timer[0], (unsigned)armcpu_core_timer[1],
++                (unsigned)armcpu_core_timer[2], (unsigned)armcpu_core_timer[3]);
++        }
++        for (unsigned i = 0; i < 15; ++i) {
++            const auto &s = iconIntervals[i];
++            auto read = [](const uint64_t &v) { return (unsigned long long)__atomic_load_n(&v, __ATOMIC_RELAXED); };
++            if (read(s.scans))
++                for (unsigned k = 0; k < 4; ++k)
++                    kprintf("d2ind from=%u kind=%u listed=%llu unlisted=%llu unresolved=%llu unreadable=%llu\n",
++                        405+2*i, k, read(s.indirect[k][0]), read(s.indirect[k][1]), read(s.indirect[k][2]), read(s.unreadable));
++            if (read(s.scans))
++                kprintf("d2range from=%u interior=%llu zero=%llu overlap=%llu shaders=%llu descUnlisted=%llu codeUnlisted=%llu\n",
++                    405+2*i, read(s.interior), read(s.zeros), read(s.overlaps), read(s.shaders), read(s.descUnlisted), read(s.codeUnlisted));
++            if (read(s.scans))
++                kprintf("d2refs from=%u n=%llu empty=%llu cap=%llu refs=%llu missing=%llu foreign=%llu imported=%llu headMiss=%llu headUnlisted=%llu unlistedOwn=%llu\n",
++                    405+2*i, read(s.scans), read(s.empty), read(s.capped), read(s.refs), read(s.missing), read(s.foreign),
++                    read(s.imported), read(s.headMissing), read(s.headUnlisted), read(s.unlistedOwn));
++            if (read(s.scans))
++                kprintf("d2bulk from=%u threshold=%u eligible=%llu errors=%llu store=%llu flush=%llu\n",
++                    405+2*i, cache_info()->c_bulksize_op, read(s.eligible), read(s.errors), read(s.largeStore), read(s.largeFlush));
++            if (read(s.scans))
++                kprintf("d2cache from=%u store=%llu/%llu/%llu/%llu flush=%llu/%llu/%llu/%llu\n",
++                    405+2*i, read(s.storeUs[0]), read(s.storeUs[1]), read(s.storeUs[2]), read(s.storeUs[3]),
++                    read(s.flushUs[0]), read(s.flushUs[1]), read(s.flushUs[2]), read(s.flushUs[3]));
++            if (read(s.scans))
++                kprintf("d2scope from=%u n=%llu objects=%llu/%llu/%llu/%llu bytes=%llu/%llu/%llu/%llu\n",
++                    405+2*i, read(s.scans), read(s.objects[0]), read(s.objects[1]), read(s.objects[2]), read(s.objects[3]),
++                    read(s.bytes[0]), read(s.bytes[1]), read(s.bytes[2]), read(s.bytes[3]));
++            kprintf("d2icon from=%u submit=%u/%llu log=%u/%llu other=%u/%llu wait=%llu store=%llu flush=%llu\n",
++                405+2*i, __atomic_load_n(&s.calls[0],__ATOMIC_RELAXED), read(s.elapsed[0]),
++                __atomic_load_n(&s.calls[1],__ATOMIC_RELAXED), read(s.elapsed[1]),
++                __atomic_load_n(&s.calls[2],__ATOMIC_RELAXED), read(s.elapsed[2]), read(s.wait), read(s.store), read(s.flush));
++        }
++        for(unsigned i=0;i<5;++i) {
++            auto &s=fragmentStats[i];
++            kprintf("d2frag phase=%u n=%u single=%u triple=%u failed=%u targetFailed=%u reduced=%u wait=%llu targetWait=%llu\n",i,
++                __atomic_load_n(&s.count,__ATOMIC_RELAXED),__atomic_load_n(&s.single,__ATOMIC_RELAXED),__atomic_load_n(&s.triple,__ATOMIC_RELAXED),
++                __atomic_load_n(&s.failed,__ATOMIC_RELAXED),__atomic_load_n(&s.targetFailed,__ATOMIC_RELAXED),__atomic_load_n(&s.reduced,__ATOMIC_RELAXED),
++                (unsigned long long)__atomic_load_n(&s.wait,__ATOMIC_RELAXED),(unsigned long long)__atomic_load_n(&s.targetWait,__ATOMIC_RELAXED));
++        }
++        const unsigned count=__atomic_load_n(&failedCount,__ATOMIC_ACQUIRE);
++        kprintf("d2failcount sec=%u n=%u total=%u overflow=%u\n",sec,count,
++            __atomic_load_n(&failedTotal,__ATOMIC_RELAXED),__atomic_load_n(&failedOverflow,__ATOMIC_RELAXED));
++        for(unsigned i=0;i<count;++i) {
++            const auto &r=failedSubmits[i];
++            if(r.target)kprintf("d2line t=%llu covered=%u prior=%u hash=%x/%x good=%x\n",(unsigned long long)r.time,r.covered,r.prior,r.line0,r.line1,r.lastGood);
++            kprintf("d2saved t=%llu pid=%u js=%x cfg=%x target=%u desc=%x/%x code240=%x/%x moved=%u fault=%llx mmu=%x fa=%llx wait=%llu jsst=%x gf=%x gfa=%x%08x total=%llu\n",
++                (unsigned long long)r.time,r.pid,r.js,r.cfg,r.target,r.desc0,r.desc1,r.code0,r.code1,r.moved,(unsigned long long)r.offset,
++                r.faultSt,(unsigned long long)r.faultVa,(unsigned long long)r.wait,r.jsState,r.gpuFault,r.gpuAddrHi,r.gpuAddrLo,(unsigned long long)r.total);
++        }
++        firstFaultReprint(sec);
++    }
++    kprintf("d2bolife sec=%u live=%u peak=%u alloc=%u free=%u import=%u drop=%u\n",sec,
++        __atomic_load_n(&boLive,__ATOMIC_RELAXED),__atomic_load_n(&boPeak,__ATOMIC_RELAXED),
++        __atomic_load_n(&boCreated[0],__ATOMIC_RELAXED),__atomic_load_n(&boDropped[0],__ATOMIC_RELAXED),
++        __atomic_load_n(&boCreated[1],__ATOMIC_RELAXED),__atomic_load_n(&boDropped[1],__ATOMIC_RELAXED));
++    kprintf("d2wpath sec=%u methods=%x failed=%x logs=%u flags=%x\n",sec,
++        __atomic_load_n(&widgetMethods,__ATOMIC_RELAXED),__atomic_load_n(&widgetFailed,__ATOMIC_RELAXED),
++        __atomic_load_n(&widgetLogs,__ATOMIC_RELAXED),__atomic_load_n(&widgetFlags,__ATOMIC_RELAXED));
++    for (unsigned i=0;i<6;i++) {
++        unsigned n[6];
++        for (unsigned j=0;j<6;j++) n[j]=__atomic_load_n(&widgetGpu[i][j],__ATOMIC_RELAXED);
++        kprintf("d2wg sec=%u kind=%u open=%u ready=%u alloc=%u import=%u done=%u fail=%u\n",sec,i,n[0],n[1],n[2],n[3],n[4],n[5]);
++    }
++}
+ class NativeMaliUserClient : public IOUserClient {
+     OSDeclareDefaultStructors(NativeMaliUserClient)
+ public:
++    unsigned widgetKind = 3;
++    void countGpu(unsigned key) { __atomic_fetch_add(&widgetGpu[widgetKind][key],1,__ATOMIC_RELAXED); }
+     bool initWithTask(task_t owningTask, void *securityID, UInt32 type,
+         OSDictionary *properties) APPLE_KEXT_OVERRIDE;
+     bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
+@@ -1857,6 +2289,11 @@
+     if (!client) {
+         return kIOReturnNoMemory;
+     }
++    char process[32] = {};
++    proc_selfname(process, sizeof process);
++    client->widgetKind = !strncmp(process,"WidgetRenderer",14) ? 0 : !strcmp(process,"chronod") ? 1 : !strcmp(process,"SpringBoard") ? 2 :
++        !strncmp(process,"iconservicesag",14) ? 4 : !strcmp(process,"Preferences") ? 5 : 3;
++    client->countGpu(0);
+     if (!client->initWithTask(owningTask, securityID, type, properties)) {
+         kprintf("d2uf %s init\n", provider->getName() ? provider->getName() : "?");
+         client->release();
+@@ -1876,6 +2313,7 @@
+         client->release();
+         return kIOReturnError;
+     }
++    client->countGpu(1);
+     *handler = client;
+     return kIOReturnSuccess;
+ }
+@@ -2021,12 +2459,28 @@
+         return kIOReturnBadArgument;
+     }
+     maliCoreLock();
++    const uint64_t allocStart=jobUs();
+     const int handle = client->core->dev.boAlloc(static_cast<size_t>(in->bytes),
+         client);
++    static unsigned failedLogs,settingsLogs;
++    if ((handle<0 && failedLogs<32) || (handle>=0 && client->widgetKind==5 && settingsLogs<32)) {
++        if(handle<0)++failedLogs;else ++settingsLogs;
++        auto &dev=client->core->dev;
++        unsigned used=0,own=0;
++        uint64_t bytes=0;
++        for(const auto &entry:dev.bo)if(entry.used) {
++            ++used;bytes+=entry.mem.len;
++            if(entry.owner==client)++own;
++        }
++        kprintf("d2allocstat t=%llu pid=%d kind=%u bytes=%llu handle=%d used=%u max=%u own=%u mb=%llu pages=%u us=%llu\n",
++            (unsigned long long)allocStart,proc_pid(current_proc()),client->widgetKind,(unsigned long long)in->bytes,handle,used,
++            (unsigned)MaliDevice::kMaxBo,own,(unsigned long long)(bytes>>20),(unsigned)dev.as.usedPages,(unsigned long long)(jobUs()-allocStart));
++    }
+     if (handle < 0) {
+         maliCoreUnlock();
+         return kIOReturnNoMemory;
+     }
++    client->countGpu(2);
+     const MaliBo &bo = client->core->dev.bo[handle];
+     out->handle = static_cast<uint64_t>(handle + 1);
+     out->va = bo.va;
+@@ -2145,6 +2599,7 @@
+         desc->release();
+         return kIOReturnNoMemory;
+     }
++    client->countGpu(3);
+     const MaliBo &bo = client->core->dev.bo[h];
+     out->handle = static_cast<uint64_t>(h + 1);
+     out->va = bo.va;
+@@ -2195,10 +2650,291 @@
+         static unsigned d2hp;
+         for (int pass = 0; pass < 2; pass++) {
+             if (pass == 1) {
++                JobTimes timing = {};
++                const auto begin = jobUs();
+                 maliCoreLock();
++                const auto locked = jobUs();
++                auto &dev=client->core->dev;
++                auto owned=[&](uint64_t va,size_t bytes)->const uint8_t * {
++                    for(auto &b:dev.bo) {
++                        if(!b.used || b.owner!=client || !b.mem.cpu || b.mem.imported || va<b.va || bytes>b.mem.len)continue;
++                        if(va-b.va<=b.mem.len-bytes)return static_cast<const uint8_t *>(b.mem.cpu)+(va-b.va);
++                    }
++                    return nullptr;
++                };
++                struct CodeSample {uint32_t desc,code;uint64_t base;};
++                auto sample=[&](uint64_t addr) {
++                    CodeSample result={};
++                    const uint8_t *p=owned(addr,32);
++                    if(!p || (addr&31))return result;
++                    uint32_t words[8];memcpy(words,p,sizeof words);
++                    result.desc=2166136261u;
++                    for(unsigned i=0;i<8;++i)if(i!=2 && i!=3)result.desc=(result.desc^words[i])*16777619u;
++                    result.base=((uint64_t)words[3]<<32)|words[2];
++                    constexpr unsigned first=0x240,end=0x340;
++                    p=owned(result.base,end);
++                    if(!p || !result.base || (result.base&7))return result;
++                    result.code=2166136261u;
++                    for(unsigned i=first;i<end;++i)result.code=(result.code^p[i])*16777619u;
++                    return result;
++                };
++                uint64_t program=0, resources=0, tsd=0, fau=0;
++                const uint8_t *probeJob=nullptr;
++                if(begin>=400000000 && begin<600000000 && !(in->head_va&127)) {
++                    const uint8_t *p=owned(in->head_va,128);
++                    if(p) {
++                        uint32_t w[32];memcpy(w,p,sizeof w);
++                        if(((w[4]>>1)&127)==4 && w[8]==0x1c1f && w[9]==0x8001 && w[10]==2 && w[11]==8 && w[12]==1 && (w[17]&255)==7) {
++                            char name[32]={};proc_selfname(name,sizeof name);
++                            if(!strncmp(name,"iconservicesag",14)) {
++                                resources=((uint64_t)w[25]<<32)|w[24];
++                                program=((uint64_t)w[27]<<32)|w[26];
++                                tsd=((uint64_t)w[29]<<32)|w[28];
++                                fau=((uint64_t)w[31]<<32)|w[30];
++                                probeJob=p;
++                            }
++                        }
++                    }
++                }
++                const uint8_t *fb=nullptr;
++                static uint32_t fbBefore[96];
++                const uint8_t *fragment=nullptr;
++                unsigned segments=0;
++                uint32_t bounds[2]={};
++                if(client->widgetKind==0 && (in->flags&1) && !(in->head_va&127)) {
++                    const uint8_t *p=owned(in->head_va,64);
++                    if(p) {
++                        uint64_t tag;memcpy(&tag,p+40,sizeof tag);
++                        if(((tag&63)==11 || (tag&63)==1) && ((p[16]>>1)&127)==9) {
++                            segments=(tag&63)==1?3:6;
++                            fb=owned(tag&~63ull,segments*64);
++                            if(fb) {
++                                fragment=p;
++                                memcpy(bounds,p+32,sizeof bounds);
++                                memcpy(fbBefore,fb,segments*64);
++                                if(fbBefore[8]!=0x02070207 || ((fbBefore[11]>>19)&15)!=(segments==3?0u:2u))fb=nullptr;
++                            }
++                        }
++                    }
++                }
++                const CodeSample pre=probeJob?sample(program):CodeSample{};
++                constexpr unsigned span=8192,block=64;
++                static unsigned lines[span/block],good[span/block];
++                static uint64_t goodBase;
++                static int goodPid;
++                const auto digest=[](const uint8_t *p) {
++                    unsigned h=2166136261u;
++                    for(unsigned j=0;j<block;++j)h=(h^p[j])*16777619u;
++                    return h;
++                };
++                const uint8_t *bytes=pre.base && !(pre.base&63)?owned(pre.base,span):nullptr;
++                if(bytes)for(unsigned j=0;j<span/block;++j)lines[j]=digest(bytes+block*j);
++                if (bytes && client->widgetKind == 4) {
++                    if (auto *s = iconInterval(begin)) {
++                        auto classify = [&](unsigned k, uint64_t va, uint64_t length) {
++                            if (!va && !length) return;
++                            unsigned group = 2;
++                            for (const auto &b : dev.bo) {
++                                if (!b.used || !b.va || b.owner != client || b.mem.imported || !length ||
++                                    va < b.va || length > b.mem.len || va - b.va > b.mem.len - length) continue;
++                                group = 1;
++                                for (unsigned j = 0; j < in->buffer_count && j < kMaliAbiMaxBuffers; ++j) {
++                                    const auto ref = in->buffers[j];
++                                    if (ref >= b.va && ref - b.va < b.mem.len) { group = 0; break; }
++                                }
++                                break;
++                            }
++                            __atomic_fetch_add(&s->indirect[k][group], 1, __ATOMIC_RELAXED);
++                        };
++                        if (tsd) classify(1, tsd, 1);
++                        if (fau) classify(2, fau, 1);
++                        const unsigned n = resources & 63u;
++                        const uint64_t base = resources & ~63ULL;
++                        classify(0, base, 16u*n);
++                        const auto *table = base && n && !(n & 3) ? owned(base, 16u*n) : nullptr;
++                        if (!table) __atomic_fetch_add(&s->unreadable, 1, __ATOMIC_RELAXED);
++                        else for (unsigned j = 0; j < n; ++j) {
++                            uint64_t entry[2];
++                            memcpy(entry, table + 16*j, sizeof entry);
++                            classify(3, entry[0] & 0x00ffffffffffffffULL, entry[1]);
++                        }
++                    }
++                }
++                CacheTimes costs = {};
++                if (client->widgetKind == 4 && iconInterval(begin)) {
++                    costs.owner = client;
++                    costs.threshold = cache_info()->c_bulksize_op;
++                    timing.cache = &costs;
++                }
++                const auto window = __atomic_load_n(&displayWindow, __ATOMIC_ACQUIRE);
++                bool displayCopy = false;
++                if (window && window == displayKey((uint32_t)window) && !(in->flags & 1)) {
++                    if (const auto *p = owned(in->head_va, 64)) {
++                        uint32_t w[16];
++                        memcpy(w, p, sizeof w);
++                        displayCopy = ((w[4] >> 1) & 127) == 4 && w[8] == 0x3f &&
++                                      w[10] == 16000 && w[11] == 1 && w[12] == 1;
++                    }
++                }
+                 done = client->core->dev.submit(in->head_va, in->flags, &raw,
+-                                                &jsst);
++                                                &jsst, &timing);
++                if (displayCopy && window == __atomic_load_n(&displayWindow, __ATOMIC_ACQUIRE)) {
++                    __atomic_fetch_add(&displayCopies, 1, __ATOMIC_RELAXED);
++                    if (!done) {
++                        __atomic_fetch_add(&displayRejected, 1, __ATOMIC_RELEASE);
++                        __atomic_fetch_add(&displayFailed, 1, __ATOMIC_RELAXED);
++                        __atomic_fetch_add(&copyFailureTotal, 1, __ATOMIC_RELAXED);
++                        const unsigned index = __atomic_load_n(&copyFailureCount, __ATOMIC_RELAXED);
++                        if (index < 8) {
++                            copyFailures[index] = {window, begin, timing.faultVa, timing.wait, 0, timing.faultSt, jsst, timing.cfg, 0};
++                            __atomic_store_n(&copyFailureCount, index + 1, __ATOMIC_RELEASE);
++                        } else __atomic_fetch_add(&copyFailureOverflow, 1, __ATOMIC_RELAXED);
++                    }
++                    kfprintf("d2copy seq=%u t=%llu pid=%u ok=%u js=%x wait=%llu\n", (unsigned)window,
++                        (unsigned long long)begin, (unsigned)(window >> 32), (unsigned)done, jsst, (unsigned long long)timing.wait);
++                }
++                if(!done) {
++                    __atomic_fetch_add(&failedTotal,1,__ATOMIC_RELAXED);
++                    const unsigned i=__atomic_load_n(&failedCount,__ATOMIC_RELAXED);
++                    if(i<12) {
++                        const CodeSample after=probeJob?sample(program):CodeSample{};
++                        uint64_t fault=0;
++                        if(probeJob)memcpy(&fault,probeJob+8,sizeof fault);
++                        const uint64_t offset=fault && pre.base && fault>=pre.base?fault-pre.base:~0ull;
++                        failedSubmits[i]={begin,offset,timing.faultVa,timing.wait,jobUs()-locked,(unsigned)proc_pid(current_proc()),jsst,(unsigned)(probeJob!=nullptr),pre.desc,after.desc,pre.code,after.code,(unsigned)(pre.base!=after.base),timing.cfg,0,0,0,0,0,timing.faultSt,timing.mmuFaulted,timing.jsState,timing.gpuFault,timing.gpuFaultAddrLo,timing.gpuFaultAddrHi};
++                        if(bytes && offset<span && pre.base==after.base) {
++                            auto &r=failedSubmits[i];
++                            const unsigned j=offset/block;
++                            r.covered=1;
++                            r.line0=lines[j];
++                            r.line1=digest(bytes+block*j);
++                            if(goodBase==pre.base && goodPid==proc_pid(current_proc())) {
++                                r.prior=1;
++                                r.lastGood=good[j];
++                            }
++                        }
++                        __atomic_store_n(&failedCount,i+1,__ATOMIC_RELEASE);
++                    } else __atomic_fetch_add(&failedOverflow,1,__ATOMIC_RELAXED);
++                }
++                if (client->widgetKind == 4) {
++                    if (auto *s = iconInterval(begin)) {
++                        uint64_t objects[4] = {}, sizes[4] = {};
++                        unsigned found = 0, foreign = 0, imported = 0, unlisted = 0;
++                        bool head = false, headListed = false;
++                        const unsigned count = in->buffer_count;
++                        unsigned zeros = 0, overlaps = 0, interior = 0;
++                        bool descListed = false, codeListed = false;
++                        for (unsigned j = 0; j < count && j < kMaliAbiMaxBuffers; ++j)
++                            zeros += in->buffers[j] == 0;
++                        for (const auto &b : dev.bo) {
++                            if (!b.used) continue;
++                            const unsigned k = (b.owner == client ? 0u : 2u) + (b.mem.imported ? 1u : 0u);
++                            unsigned mask = 0;
++                            auto contains = [&](uint64_t va) { return b.va && va >= b.va && va - b.va < b.mem.len; };
++                            for (unsigned j = 0; j < count && j < kMaliAbiMaxBuffers; ++j) {
++                                const auto va = in->buffers[j];
++                                if (!contains(va)) continue;
++                                mask |= 1u << j;
++                                if (va != b.va) interior |= 1u << j;
++                            }
++                            if (bytes && k == 0 && mask) {
++                                descListed |= contains(program);
++                                codeListed |= contains(pre.base);
++                            }
++                            overlaps |= found & mask;
++                            found |= mask;
++                            if (b.owner != client) foreign |= mask;
++                            if (b.mem.imported) imported |= mask;
++                            if (b.owner == client && !mask) ++unlisted;
++                            if (k == 0 && b.va && in->head_va >= b.va && in->head_va - b.va < b.mem.len) {
++                                head = true;
++                                headListed = mask != 0;
++                            }
++                            ++objects[k];
++                            sizes[k] += b.mem.len;
++                        }
++                        for (unsigned k = 0; k < 4; ++k) {
++                            __atomic_fetch_add(&s->objects[k], objects[k], __ATOMIC_RELAXED);
++                            __atomic_fetch_add(&s->bytes[k], sizes[k], __ATOMIC_RELAXED);
++                            __atomic_fetch_add(&s->storeUs[k], costs.store[k], __ATOMIC_RELAXED);
++                            __atomic_fetch_add(&s->flushUs[k], costs.flush[k], __ATOMIC_RELAXED);
++                        }
++                        __atomic_fetch_add(&s->eligible, costs.eligible, __ATOMIC_RELAXED);
++                        __atomic_fetch_add(&s->errors, costs.errors, __ATOMIC_RELAXED);
++                        __atomic_fetch_add(&s->largeStore, costs.largeStore, __ATOMIC_RELAXED);
++                        __atomic_fetch_add(&s->largeFlush, costs.largeFlush, __ATOMIC_RELAXED);
++                        __atomic_fetch_add(&s->interior, __builtin_popcount(interior), __ATOMIC_RELAXED);
++                        __atomic_fetch_add(&s->zeros, zeros, __ATOMIC_RELAXED);
++                        __atomic_fetch_add(&s->overlaps, __builtin_popcount(overlaps), __ATOMIC_RELAXED);
++                        if (bytes) {
++                            __atomic_fetch_add(&s->shaders, 1, __ATOMIC_RELAXED);
++                            __atomic_fetch_add(&s->descUnlisted, !descListed, __ATOMIC_RELAXED);
++                            __atomic_fetch_add(&s->codeUnlisted, !codeListed, __ATOMIC_RELAXED);
++                        }
++                        __atomic_fetch_add(&s->empty, count == 0, __ATOMIC_RELAXED);
++                        __atomic_fetch_add(&s->capped, count >= kMaliAbiMaxBuffers, __ATOMIC_RELAXED);
++                        __atomic_fetch_add(&s->refs, count, __ATOMIC_RELAXED);
++                        __atomic_fetch_add(&s->missing, count - __builtin_popcount(found), __ATOMIC_RELAXED);
++                        __atomic_fetch_add(&s->foreign, __builtin_popcount(foreign), __ATOMIC_RELAXED);
++                        __atomic_fetch_add(&s->imported, __builtin_popcount(imported), __ATOMIC_RELAXED);
++                        __atomic_fetch_add(&s->headMissing, !head, __ATOMIC_RELAXED);
++                        __atomic_fetch_add(&s->headUnlisted, head && !headListed, __ATOMIC_RELAXED);
++                        __atomic_fetch_add(&s->unlistedOwn, unlisted, __ATOMIC_RELAXED);
++                        __atomic_fetch_add(&s->scans, 1, __ATOMIC_RELAXED);
++                        __atomic_fetch_add(&s->wait, timing.wait, __ATOMIC_RELAXED);
++                        __atomic_fetch_add(&s->store, timing.store, __ATOMIC_RELAXED);
++                        __atomic_fetch_add(&s->flush, timing.flush, __ATOMIC_RELAXED);
++                    }
++                }
++                if(client->widgetKind==0 && (in->flags&1)) {
++                    const unsigned sec=begin/1000000;
++                    auto &s=fragmentStats[sec<405?0:sec<420?1:sec<440?2:sec<500?3:4];
++                    __atomic_fetch_add(&s.wait,timing.wait,__ATOMIC_RELAXED);
++                    __atomic_fetch_add(&s.count,1,__ATOMIC_RELAXED);
++                    if(!done)__atomic_fetch_add(&s.failed,1,__ATOMIC_RELAXED);
++                    if(timing.cfg&0x4000)__atomic_fetch_add(&s.reduced,1,__ATOMIC_RELAXED);
++                    if(fb) {
++                        __atomic_fetch_add(segments==3?&s.single:&s.triple,1,__ATOMIC_RELAXED);
++                        __atomic_fetch_add(&s.targetWait,timing.wait,__ATOMIC_RELAXED);
++                        if(!done)__atomic_fetch_add(&s.targetFailed,1,__ATOMIC_RELAXED);
++                    }
++                }
++                if(fb) {
++                    unsigned changed=0;
++                    for(unsigned i=0;i<segments;++i)if(memcmp(fb+64*i,fbBefore+16*i,64))changed|=1u<<i;
++                    uint32_t post[2];memcpy(post,fragment+32,sizeof post);
++                    const unsigned count=segments==3?1:3;
++                    const auto *a=fbBefore+(segments-count)*16;
++                    unsigned present=0,write=0;
++                    for(unsigned i=0;i<count;++i) {
++                        const auto *rt=a+16*i;
++                        if(rt[8] || rt[9])present|=1u<<i;
++                        if(rt[1]&1)write|=1u<<i;
++                    }
++                    kprintf("d2tile t=%llu n=%u ok=%u js=%x cfg=%x diff=%x addr=%x wr=%x min=%x/%x max=%x/%x fb=%x/%x ctrl=%x stride=%x\n",(unsigned long long)begin,count,(unsigned)done,jsst,timing.cfg,changed,present,write,bounds[0],post[0],bounds[1],post[1],fbBefore[9],fbBefore[10],a[1],a[10]);
++                }
++                if(done && bytes) {
++                    memcpy(good,lines,sizeof lines);
++                    goodBase=pre.base;
++                    goodPid=proc_pid(current_proc());
++                }
++                if(probeJob) {
++                    static unsigned successes,failures;
++                    if(done?successes++<64:failures++<12) {
++                        const CodeSample post=sample(program);
++                        uint64_t fault=0;memcpy(&fault,probeJob+8,sizeof fault);
++                        kprintf("d2code t=%llu pid=%d ok=%u js=%x cfg=%x span=%u desc=%x/%x code240=%x/%x moved=%u fault=%llx\n",(unsigned long long)begin,proc_pid(current_proc()),(unsigned)done,jsst,timing.cfg,bytes?span:0,pre.desc,post.desc,pre.code,post.code,(unsigned)(pre.base!=post.base),(unsigned long long)(fault && pre.base && fault>=pre.base?fault-pre.base:~0ull));
++                    }
++                }
++                static unsigned reports;
++                const bool report = begin >= 290000000 && reports++ < 110;
+                 maliCoreUnlock();
++                if (report) {
++                    kprintf("d2stage t=%llu pid=%d lock=%llu store=%llu wait=%llu sleeps=%u flush=%llu total=%llu\n",
++                        (unsigned long long)begin, proc_pid(current_proc()), (unsigned long long)(locked-begin),
++                        (unsigned long long)timing.store, (unsigned long long)timing.wait, timing.sleeps,
++                        (unsigned long long)timing.flush, (unsigned long long)(jobUs()-begin));
++                }
+             }
+             if (d2hp < 20) {
+                 for (int b = 0; b < MaliDevice::kMaxBo; b++) {
+@@ -2219,20 +2955,22 @@
+         }
+     }
+     {
++        client->countGpu(done ? 4 : 5);
+         static unsigned d2subOk, d2subFail;
+         if (!done) {
++            firstFaultBegin(4);
+             if (d2subFail < 12) {
+                 volatile uint32_t *g = client->core->gpuWin.base;
+-                kprintf("d2sub fail pid=%d raw=%x jsst=%x st0=%x st1=%x ch=%x\n",
++                kfprintf("d2sub fail pid=%d raw=%x jsst=%x st0=%x st1=%x ch=%x\n",
+                         proc_pid(current_proc()), raw, jsst, r32(g, 0x1864),
+                         r32(g, 0x18e4),
+                         client->core->dev.chainStatus(in->head_va));
+-                kprintf("d2mmu st=%x fa=%x%08x asst=%x\n",
++                kfprintf("d2mmu st=%x fa=%x%08x asst=%x\n",
+                         r32(g, 0x241c), r32(g, 0x2424), r32(g, 0x2420),
+                         r32(g, 0x2428));
+                 // diag809: the MMU fault this submit caught (the registers above
+                 // read 0 because submitAndWait cleared MMU_INT after recording).
+-                kprintf("d2mmulast st=%x fa=%llx\n", gLastMmuFaultSt,
++                kfprintf("d2mmulast st=%x fa=%llx\n", gLastMmuFaultSt,
+                         (unsigned long long)gLastMmuFaultVa);
+                 {
+                     // diag805: is the faulting VA inside a BO that exists (mapped) or was freed? "inside N" means
+@@ -2249,15 +2987,29 @@
+                             break;
+                         }
+                     }
+-                    kprintf("d2fa %llx %s%d\n", (unsigned long long)fa,
++                    kfprintf("d2fa %llx %s%d\n", (unsigned long long)fa,
+                             inside >= 0 ? "inside " : "none", inside);
+                     uint64_t fb = 0;
+                     uint32_t fp = 0;
+                     const int fh = client->core->dev.as.freedHit(fa, &fb, &fp);
+-                    kprintf("d2fr %llx %s%d %llx+%x\n",
++                    kfprintf("d2fr %llx %s%d %llx+%x\n",
+                             (unsigned long long)fa,
+                             fh >= 0 ? "freed " : "unrec", fh,
+                             (unsigned long long)fb, fp);
++                    // diag1098: print the recent BO lifecycle ring (newest first) when the
++                    // fault lands in a freed BO, to see who freed that VA and when.
++                    if (fh >= 0) {
++                        const UInt32 n = __atomic_load_n(&gBoEventNext, __ATOMIC_RELAXED);
++                        const UInt32 cnt = n < 64 ? n : 64;
++                        kfprintf("d2bor n=%u next=%u\n", (unsigned)cnt, (unsigned)n);
++                        for (UInt32 k = 1; k <= cnt; ++k) {
++                            const UInt32 idx = (n - k) & 63u;
++                            const BoEvent &e = gBoEvents[idx];
++                            kfprintf("d2boev i=%u t=%llu va=%llx pg=%x pid=%u f=%x\n",
++                                    (unsigned)idx, (unsigned long long)e.time,
++                                    (unsigned long long)e.va, e.pages, e.pid, e.flags);
++                        }
++                    }
+                     // diag806: the nearest live BO below the fault VA, with
+                     // its distance - the fault VA of the diag797-805 runs
+                     // belongs to no live BO, so this shows which allocation it
+@@ -2270,55 +3022,55 @@
+                             if (!near || mb.va > near->va) near = &mb;
+                         }
+                         if (near) {
+-                            kprintf("d2fn %llx near va=%llx len=%llx d=%llx\n",
++                            kfprintf("d2fn %llx near va=%llx len=%llx d=%llx\n",
+                                     (unsigned long long)fa,
+                                     (unsigned long long)near->va,
+                                     (unsigned long long)near->mem.len,
+                                     (unsigned long long)(fa - near->va));
+                         } else {
+-                            kprintf("d2fn %llx none\n", (unsigned long long)fa);
++                            kfprintf("d2fn %llx none\n", (unsigned long long)fa);
+                         }
+                     }
+                 }
+-                kprintf("d2gf st=%x fa=%x%08x int=%x gst=%x\n",
++                kfprintf("d2gf st=%x fa=%x%08x int=%x gst=%x\n",
+                         r32(g, 0x3c), r32(g, 0x44), r32(g, 0x40),
+                         r32(g, 0x20), r32(g, 0x34));
+                 static bool dumped;
+                 if (!dumped) {
+                     dumped = true;
+-                    kprintf("d2js %08x %08x %08x %08x %08x %08x %08x %08x\n",
++                    kfprintf("d2js %08x %08x %08x %08x %08x %08x %08x %08x\n",
+                             r32(g, 0x1800), r32(g, 0x1804), r32(g, 0x1808),
+                             r32(g, 0x180c), r32(g, 0x1810), r32(g, 0x1814),
+                             r32(g, 0x1818), r32(g, 0x181c));
+-                    kprintf("d2js2 %08x %08x %08x %08x %08x %08x %08x %08x\n",
++                    kfprintf("d2js2 %08x %08x %08x %08x %08x %08x %08x %08x\n",
+                             r32(g, 0x1820), r32(g, 0x1824), r32(g, 0x1828),
+                             r32(g, 0x182c), r32(g, 0x1830), r32(g, 0x1834),
+                             r32(g, 0x1838), r32(g, 0x183c));
+-                    kprintf("d2js3 %08x %08x %08x %08x %08x %08x %08x %08x\n",
++                    kfprintf("d2js3 %08x %08x %08x %08x %08x %08x %08x %08x\n",
+                             r32(g, 0x1840), r32(g, 0x1844), r32(g, 0x1848),
+                             r32(g, 0x184c), r32(g, 0x1850), r32(g, 0x1854),
+                             r32(g, 0x1858), r32(g, 0x185c));
+-                    kprintf("d2js4 %08x %08x %08x %08x %08x %08x %08x %08x\n",
++                    kfprintf("d2js4 %08x %08x %08x %08x %08x %08x %08x %08x\n",
+                             r32(g, 0x1860), r32(g, 0x1864), r32(g, 0x1868),
+                             r32(g, 0x186c), r32(g, 0x1870), r32(g, 0x1874),
+                             r32(g, 0x1878), r32(g, 0x187c));
+-                    kprintf("d2js5 %08x %08x %08x %08x %08x %08x %08x %08x\n",
++                    kfprintf("d2js5 %08x %08x %08x %08x %08x %08x %08x %08x\n",
+                             r32(g, 0x1880), r32(g, 0x1884), r32(g, 0x1888),
+                             r32(g, 0x188c), r32(g, 0x1890), r32(g, 0x1894),
+                             r32(g, 0x1898), r32(g, 0x189c));
+-                    kprintf("d2js6 %08x %08x %08x %08x %08x %08x %08x %08x\n",
++                    kfprintf("d2js6 %08x %08x %08x %08x %08x %08x %08x %08x\n",
+                             r32(g, 0x18a0), r32(g, 0x18a4), r32(g, 0x18a8),
+                             r32(g, 0x18ac), r32(g, 0x18b0), r32(g, 0x18b4),
+                             r32(g, 0x18b8), r32(g, 0x18bc));
+-                    kprintf("d2js7 %08x %08x %08x %08x %08x %08x %08x %08x\n",
++                    kfprintf("d2js7 %08x %08x %08x %08x %08x %08x %08x %08x\n",
+                             r32(g, 0x18c0), r32(g, 0x18c4), r32(g, 0x18c8),
+                             r32(g, 0x18cc), r32(g, 0x18d0), r32(g, 0x18d4),
+                             r32(g, 0x18d8), r32(g, 0x18dc));
+-                    kprintf("d2js8 %08x %08x %08x %08x %08x %08x %08x %08x\n",
++                    kfprintf("d2js8 %08x %08x %08x %08x %08x %08x %08x %08x\n",
+                             r32(g, 0x18e0), r32(g, 0x18e4), r32(g, 0x18e8),
+                             r32(g, 0x18ec), r32(g, 0x18f0), r32(g, 0x18f4),
+                             r32(g, 0x18f8), r32(g, 0x18fc));
+-                    kprintf("d2int raw=%x mask=%x stat=%x\n",
++                    kfprintf("d2int raw=%x mask=%x stat=%x\n",
+                             r32(g, 0x1000), r32(g, 0x1008), r32(g, 0x100c));
+                 }
+                 // The faulting address and the chain that used it: each job's header, its
+@@ -2326,16 +3078,178 @@
+                 static bool chainDumped;
+                 if (!chainDumped) {
+                     chainDumped = true;
+-                    const uint64_t fault = ((uint64_t)r32(g, 0x2424) << 32) |
+-                                           (uint64_t)r32(g, 0x2420);
+-                    kprintf("d2cfault pid=%d %llx head=%llx\n",
++                    const uint64_t fault = gLastMmuFaultVa ? gLastMmuFaultVa
++                        : (((uint64_t)r32(g, 0x2424) << 32) | (uint64_t)r32(g, 0x2420));
++                    kfprintf("d2cfault pid=%d %llx head=%llx\n",
+                             proc_pid(current_proc()), (unsigned long long)fault,
+                             (unsigned long long)in->head_va);
++                    // diag1020: for a compute job, decode the resource table (v9.xml:1496-1533)
++                    // and search every entry range for the fault address.
++                    if (in->head_va && client->core->dev.cpuForVaRemain(in->head_va) >= 128) {
++                        const uint8_t *jp = client->core->dev.cpuForVa(in->head_va);
++                        uint32_t w[32];
++                        memcpy(w, jp, sizeof w);
++                        if (((w[4] >> 1) & 127) == 4) {
++                            const uint64_t resources = ((uint64_t)w[25] << 32) | w[24];
++                            const uint64_t program = ((uint64_t)w[27] << 32) | w[26];
++                            const uint64_t tsd = ((uint64_t)w[29] << 32) | w[28];
++                            const uint64_t fau = ((uint64_t)w[31] << 32) | w[30];
++                            kfprintf("d2res hdr wg=%x task=%x grid=%x,%x,%x res=%llx prog=%llx tsd=%llx fau=%llx\n",
++                                    w[8], w[9], w[10], w[11], w[12],
++                                    (unsigned long long)resources, (unsigned long long)program,
++                                    (unsigned long long)tsd, (unsigned long long)fau);
++                            const unsigned n = resources & 63u;
++                            const uint64_t base = resources & ~63ULL;
++                            if (base && n && !(n & 3) && client->core->dev.cpuForVaRemain(base) >= 16u * n) {
++                                const uint8_t *table = client->core->dev.cpuForVa(base);
++                                for (unsigned j = 0; j < n; ++j) {
++                                    uint64_t entry[2];
++                                    memcpy(entry, table + 16 * j, sizeof entry);
++                                    const uint64_t lo = entry[0] & 0x00ffffffffffffffULL;
++                                    const uint64_t len = entry[1];
++                                    const bool hit = fault && len && fault >= lo && fault - lo < len;
++                                    kfprintf("d2re %u lo=%llx len=%llx%s\n", j,
++                                            (unsigned long long)lo, (unsigned long long)len,
++                                            hit ? " FAULT" : "");
++                                }
++                            } else {
++                                kfprintf("d2re unreadable base=%llx n=%u\n",
++                                        (unsigned long long)base, n);
++                            }
++                            // diag1068: match the full 64-bit fault when it is above 4 GiB
++                            // (a 32-bit compare hit every zero word for 41f200000000); keep
++                            // the 32-bit compare for low faults such as 0x200.
++                            for (unsigned j = 0; j < 32; ++j) {
++                                if (!fault) break;
++                                if (fault <= 0xffffffffULL) {
++                                    if (w[j] == (uint32_t)fault)
++                                        kfprintf("d2rw hit %u w=%08x\n", j, w[j]);
++                                } else if ((j & 1u) == 0 && j + 1 < 32 &&
++                                           (((uint64_t)w[j + 1] << 32) | w[j]) == fault) {
++                                    kfprintf("d2rw hit %u w=%08x%08x\n", j, w[j + 1], w[j]);
++                                }
++                            }
++                            // diag1057: the fault VA 0x200 in diag1056 was a READ below kVaBase and
++                            // belonged to no BO. Dump the memory the job's own descriptors point at
++                            // (resource entry targets, program descriptor, thread storage, FAU) so
++                            // the source of that pointer can be traced, and search them for the
++                            // fault value. Read-only; bounded (<=64 bytes per target).
++                            // diag1074: dump the descriptor targets even when fault == 0
++                            // (diag1072 seq=15 had fa=0 and the old `if (fault)` guard skipped
++                            // the whole dump). With fault == 0 no value search is done.
++                            {
++                                auto dump = [&](const char *tag, uint64_t va, unsigned max) {
++                                    if (!va) return;
++                                    const size_t rem = client->core->dev.cpuForVaRemain(va);
++                                    if (!rem) { kfprintf("d2mem %s va=%llx unmapped\n", tag, (unsigned long long)va); return; }
++                                    const unsigned lim = (unsigned)(rem < max ? rem : max);
++                                    const uint8_t *q = client->core->dev.cpuForVa(va);
++                                    unsigned hits = 0;
++                                    if (fault) {
++                                        for (unsigned off = 0; off + 4 <= lim; off += 4) {
++                                            uint32_t v; memcpy(&v, q + off, 4);
++                                            bool match;
++                                            if (fault <= 0xffffffffULL) {
++                                                match = v == (uint32_t)fault;
++                                            } else {
++                                                match = off + 8 <= lim &&
++                                                        (((uint64_t)q[off + 7] << 56) | ((uint64_t)q[off + 6] << 48) |
++                                                         ((uint64_t)q[off + 5] << 40) | ((uint64_t)q[off + 4] << 32) |
++                                                         v) == fault;
++                                            }
++                                            if (match) {
++                                                ++hits;
++                                                if (hits <= 8)
++                                                    kfprintf("d2mh %s va=%llx off=%x\n", tag, (unsigned long long)va, off);
++                                            }
++                                        }
++                                    }
++                                    kfprintf("d2mem %s va=%llx lim=%x hits=%u\n", tag, (unsigned long long)va, lim, hits);
++                                    for (unsigned off = 0; off + 16 <= lim && off < 64; off += 16) {
++                                        const uint32_t *m = reinterpret_cast<const uint32_t *>(q + off);
++                                        kfprintf("d2mw %s %02x %08x %08x %08x %08x\n", tag, off, m[0], m[1], m[2], m[3]);
++                                    }
++                                };
++                                const unsigned n = resources & 63u;
++                                const uint64_t rbase = resources & ~63ULL;
++                                if (rbase && n && !(n & 3) && client->core->dev.cpuForVaRemain(rbase) >= 16u * n) {
++                                    const uint8_t *table = client->core->dev.cpuForVa(rbase);
++                                    for (unsigned j = 0; j < n && j < 8; ++j) {
++                                        uint64_t entry[2];
++                                        memcpy(entry, table + 16 * j, sizeof entry);
++                                        const uint64_t lo = entry[0] & 0x00ffffffffffffffULL;
++                                        if (lo && entry[1]) dump(j == 0 ? "res0" : j == 1 ? "res1" : "resN", lo, 64);
++                                    }
++                                }
++                                dump("prog", program, 64);
++                                dump("tsd", tsd, 64);
++                                dump("fau", fau, 64);
++                                dump("head", in->head_va, 128);
++                            }
++                        }
++                    }
++                    // diag1093: the failing chain can hold more than one compute job
++                    // (diag1084 showed a display copy followed by an icon compute job in
++                    // the same chain); decode and dump every compute job in the chain so
++                    // the source of a low fault address can be checked in each.
++                    {
++                        uint64_t cva = in->head_va;
++                        for (int j = 0; j < 4 && cva; ++j) {
++                            if (client->core->dev.cpuForVaRemain(cva) < 128) break;
++                            const uint8_t *jp = client->core->dev.cpuForVa(cva);
++                            uint32_t w[32];
++                            memcpy(w, jp, sizeof w);
++                            const int ty = (int)((w[4] >> 1) & 127);
++                            const uint64_t next = ((uint64_t)w[7] << 32) | w[6];
++                            if (ty == 4) {
++                                const uint64_t resources = ((uint64_t)w[25] << 32) | w[24];
++                                const uint64_t program = ((uint64_t)w[27] << 32) | w[26];
++                                const uint64_t tsd = ((uint64_t)w[29] << 32) | w[28];
++                                const uint64_t fau = ((uint64_t)w[31] << 32) | w[30];
++                                kfprintf("d2ch j=%d va=%llx wg=%x task=%x grid=%x,%x,%x res=%llx prog=%llx tsd=%llx fau=%llx st=%x\n",
++                                        j, (unsigned long long)cva, w[8], w[9], w[10], w[11], w[12],
++                                        (unsigned long long)resources, (unsigned long long)program,
++                                        (unsigned long long)tsd, (unsigned long long)fau, w[0]);
++                                auto d2 = [&](const char *tag, uint64_t mva, unsigned max) {
++                                    if (!mva) return;
++                                    const size_t rem = client->core->dev.cpuForVaRemain(mva);
++                                    if (!rem) { kfprintf("d2chmem j=%d %s va=%llx unmapped\n", j, tag, (unsigned long long)mva); return; }
++                                    const unsigned lim = (unsigned)(rem < max ? rem : max);
++                                    const uint8_t *q = client->core->dev.cpuForVa(mva);
++                                    kfprintf("d2chmem j=%d %s va=%llx lim=%x\n", j, tag, (unsigned long long)mva, lim);
++                                    for (unsigned off = 0; off + 16 <= lim && off < 64; off += 16) {
++                                        const uint32_t *m = reinterpret_cast<const uint32_t *>(q + off);
++                                        kfprintf("d2chmw j=%d %s %02x %08x %08x %08x %08x\n", j, tag, off, m[0], m[1], m[2], m[3]);
++                                    }
++                                };
++                                const unsigned n = resources & 63u;
++                                const uint64_t rbase = resources & ~63ULL;
++                                if (rbase && n && !(n & 3) && client->core->dev.cpuForVaRemain(rbase) >= 16u * n) {
++                                    const uint8_t *table = client->core->dev.cpuForVa(rbase);
++                                    for (unsigned k = 0; k < n && k < 8; ++k) {
++                                        uint64_t entry[2];
++                                        memcpy(entry, table + 16 * k, sizeof entry);
++                                        const uint64_t lo = entry[0] & 0x00ffffffffffffffULL;
++                                        const uint64_t len = entry[1];
++                                        const bool hit = fault && len && fault >= lo && fault - lo < len;
++                                        kfprintf("d2chre j=%d %u lo=%llx len=%llx%s\n", j, k,
++                                                (unsigned long long)lo, (unsigned long long)len, hit ? " FAULT" : "");
++                                        if (lo && len) d2(k == 0 ? "res0" : k == 1 ? "res1" : "resN", lo, 64);
++                                    }
++                                }
++                                d2("prog", program, 64);
++                                d2("tsd", tsd, 64);
++                                d2("fau", fau, 64);
++                                d2("head", cva, 128);
++                            }
++                            cva = next;
++                        }
++                    }
+                     uint64_t va = in->head_va;
+                     for (int j = 0; j < 4 && va; j++) {
+                         uint8_t *p = client->core->dev.cpuForVa(va);
+                         if (!p) {
+-                            kprintf("d2cj %d va=%llx not mapped\n", j,
++                            kfprintf("d2cj %d va=%llx not mapped\n", j,
+                                     (unsigned long long)va);
+                             break;
+                         }
+@@ -2343,7 +3257,7 @@
+                         const int ty = (int)((w4 >> 1) & 0x7f);
+                         const uint64_t next =
+                             *reinterpret_cast<uint64_t *>(p + 0x18);
+-                        kprintf("d2cj %d va=%llx ty=%d st=%x next=%llx\n", j,
++                        kfprintf("d2cj %d va=%llx ty=%d st=%x next=%llx\n", j,
+                                 (unsigned long long)va, ty,
+                                 *reinterpret_cast<uint32_t *>(p),
+                                 (unsigned long long)next);
+@@ -2355,13 +3269,13 @@
+                         for (int off = 0; off + 16 <= limit; off += 16) {
+                             const uint32_t *w =
+                                 reinterpret_cast<const uint32_t *>(p + off);
+-                            kprintf("d2cp %d %03x %08x %08x %08x %08x\n", j,
++                            kfprintf("d2cp %d %03x %08x %08x %08x %08x\n", j,
+                                     off, w[0], w[1], w[2], w[3]);
+                             for (int k = 0; k < 16; k += 8) {
+                                 const uint64_t v =
+                                     *reinterpret_cast<const uint64_t *>(p + off + k);
+                                 if (fault && v == fault)
+-                                    kprintf("d2cfa %d off=%x\n", j, off + k);
++                                    kfprintf("d2cfa %d off=%x\n", j, off + k);
+                             }
+                         }
+                         if (ty == 9) {
+@@ -2370,7 +3284,7 @@
+                             const uint64_t fbv =
+                                 *reinterpret_cast<const uint64_t *>(p + 0x28);
+                             const uint64_t fbd = fbv & ~0x3full;
+-                            kprintf("d2fb ptr=%llx v=%llx zs=%u rts=%u\n",
++                            kfprintf("d2fb ptr=%llx v=%llx zs=%u rts=%u\n",
+                                     (unsigned long long)fbd,
+                                     (unsigned long long)fbv,
+                                     (unsigned)((fbv >> 1) & 1),
+@@ -2380,7 +3294,7 @@
+                                 const uint32_t *w =
+                                     reinterpret_cast<const uint32_t *>(f);
+                                 for (int off = 0; off < 0x40; off += 16) {
+-                                    kprintf("d2fw %02x %08x %08x %08x %08x\n",
++                                    kfprintf("d2fw %02x %08x %08x %08x %08x\n",
+                                             off, w[0], w[1], w[2], w[3]);
+                                     w += 4;
+                                 }
+@@ -2392,10 +3306,10 @@
+                                 if (sp) {
+                                     const uint32_t *sw =
+                                         reinterpret_cast<const uint32_t *>(sp);
+-                                    kprintf("d2sp %08x %08x %08x %08x\n",
++                                    kfprintf("d2sp %08x %08x %08x %08x\n",
+                                             sw[0], sw[1], sw[2], sw[3]);
+                                 } else if (spl) {
+-                                    kprintf("d2sp unmapped %llx\n",
++                                    kfprintf("d2sp unmapped %llx\n",
+                                             (unsigned long long)spl);
+                                 }
+                                 uint8_t *r = client->core->dev.cpuForVa(fbd + 0x80);
+@@ -2403,7 +3317,7 @@
+                                     const uint32_t *rw =
+                                         reinterpret_cast<const uint32_t *>(r);
+                                     for (int off = 0; off < 0x80; off += 16) {
+-                                        kprintf("d2rw %02x %08x %08x %08x %08x\n",
++                                        kfprintf("d2rw %02x %08x %08x %08x %08x\n",
+                                                 off, rw[0], rw[1], rw[2], rw[3]);
+                                         rw += 4;
+                                     }
+@@ -2412,7 +3326,7 @@
+                                     *reinterpret_cast<const uint64_t *>(f + 24);
+                                 const uint64_t tiler =
+                                     *reinterpret_cast<const uint64_t *>(f + 56);
+-                                kprintf("d2fd dcds=%llx tiler=%llx\n",
++                                kfprintf("d2fd dcds=%llx tiler=%llx\n",
+                                         (unsigned long long)dcds,
+                                         (unsigned long long)tiler);
+                                 uint8_t *d = client->core->dev.cpuForVa(dcds);
+@@ -2420,18 +3334,18 @@
+                                     const uint32_t *dw =
+                                         reinterpret_cast<const uint32_t *>(d);
+                                     for (int off = 0; off < 0x80; off += 16) {
+-                                        kprintf("d2dd %02x %08x %08x %08x %08x\n",
++                                        kfprintf("d2dd %02x %08x %08x %08x %08x\n",
+                                                 off, dw[0], dw[1], dw[2], dw[3]);
+                                         dw += 4;
+                                     }
+                                 } else if (dcds) {
+-                                    kprintf("d2dd unmapped\n");
++                                    kfprintf("d2dd unmapped\n");
+                                 }
+                                 uint8_t *t = client->core->dev.cpuForVa(tiler);
+                                 if (t) {
+                                     const uint32_t *tw =
+                                         reinterpret_cast<const uint32_t *>(t);
+-                                    kprintf("d2dt %08x %08x %08x %08x %08x %08x %08x %08x\n",
++                                    kfprintf("d2dt %08x %08x %08x %08x %08x %08x %08x %08x\n",
+                                             tw[0], tw[1], tw[2], tw[3], tw[4],
+                                             tw[5], tw[6], tw[7]);
+                                     // The tiler writes the polygon list pointer back into the
+@@ -2439,7 +3353,7 @@
+                                     const uint64_t poly =
+                                         (((uint64_t)tw[1] << 32) | tw[0]) &
+                                         0xffffffffffffull;
+-                                    kprintf("d2pl %llx\n",
++                                    kfprintf("d2pl %llx\n",
+                                             (unsigned long long)poly);
+                                     uint8_t *pl = client->core->dev.cpuForVa(poly);
+                                     if (pl) {
+@@ -2447,7 +3361,7 @@
+                                             reinterpret_cast<const uint32_t *>(pl);
+                                         const uint32_t *pw = pw0;
+                                         for (int off = 0; off < 0x80; off += 16) {
+-                                            kprintf("d2pw %02x %08x %08x %08x %08x\n",
++                                            kfprintf("d2pw %02x %08x %08x %08x %08x\n",
+                                                     off, pw[0], pw[1], pw[2], pw[3]);
+                                             pw += 4;
+                                         }
+@@ -2465,7 +3379,7 @@
+                                                 nz++;
+                                             }
+                                         }
+-                                        kprintf("d2pz nz=%u of %u first=%llx\n", nz,
++                                        kfprintf("d2pz nz=%u of %u first=%llx\n", nz,
+                                                 (unsigned)(scan / 4),
+                                                 (unsigned long long)(poly + firstNz));
+                                         if (nz) {
+@@ -2482,7 +3396,7 @@
+                                                         rec0[2] = pnw[2];
+                                                         rec0[3] = pnw[3];
+                                                     }
+-                                                    kprintf("d2pn %02x %08x %08x %08x %08x\n",
++                                                    kfprintf("d2pn %02x %08x %08x %08x %08x\n",
+                                                             off, pnw[0], pnw[1], pnw[2], pnw[3]);
+                                                     pnw += 4;
+                                                 }
+@@ -2495,7 +3409,7 @@
+                                                     uint8_t *c =
+                                                         client->core->dev.cpuForVa(
+                                                             (uint64_t)cand);
+-                                                    kprintf("d2pt %d v=%08x cand=%llx map=%d\n",
++                                                    kfprintf("d2pt %d v=%08x cand=%llx map=%d\n",
+                                                             q, rec0[q],
+                                                             (unsigned long long)cand,
+                                                             c ? 1 : 0);
+@@ -2503,7 +3417,7 @@
+                                                         const uint32_t *cw =
+                                                             reinterpret_cast<const uint32_t *>(c);
+                                                         for (int off = 0; off < 0x40; off += 16) {
+-                                                            kprintf("d2pq %d %02x %08x %08x %08x %08x\n",
++                                                            kfprintf("d2pq %d %02x %08x %08x %08x %08x\n",
+                                                                     q, off, cw[0], cw[1],
+                                                                     cw[2], cw[3]);
+                                                             cw += 4;
+@@ -2521,18 +3435,18 @@
+                                     if (h) {
+                                         const uint32_t *hw =
+                                             reinterpret_cast<const uint32_t *>(h);
+-                                        kprintf("d2dh %08x %08x %08x %08x %08x %08x %08x %08x\n",
++                                        kfprintf("d2dh %08x %08x %08x %08x %08x %08x %08x %08x\n",
+                                                 hw[0], hw[1], hw[2], hw[3], hw[4],
+                                                 hw[5], hw[6], hw[7]);
+                                     } else if (heap) {
+-                                        kprintf("d2dh unmapped %llx\n",
++                                        kfprintf("d2dh unmapped %llx\n",
+                                                 (unsigned long long)heap);
+                                     }
+                                 } else if (tiler) {
+-                                    kprintf("d2dt unmapped\n");
++                                    kfprintf("d2dt unmapped\n");
+                                 }
+                             } else {
+-                                kprintf("d2fw unmapped\n");
++                                kfprintf("d2fw unmapped\n");
+                             }
+                         }
+                         va = next;
+@@ -2559,7 +3473,7 @@
+                             }
+                             va2 = *reinterpret_cast<uint64_t *>(q + 0x18);
+                         }
+-                        kprintf("d2vc n=%d last=%llx\n", nj,
++                        kfprintf("d2vc n=%d last=%llx\n", nj,
+                                 (unsigned long long)lastMvVa);
+                         if (lastMv) {
+                             const size_t rm =
+@@ -2568,7 +3482,7 @@
+                             const uint32_t *mw =
+                                 reinterpret_cast<const uint32_t *>(lastMv);
+                             for (int off = 0x80; off + 16 <= lim; off += 16) {
+-                                kprintf("d2vd %03x %08x %08x %08x %08x\n", off,
++                                kfprintf("d2vd %03x %08x %08x %08x %08x\n", off,
+                                         mw[off / 4], mw[off / 4 + 1],
+                                         mw[off / 4 + 2], mw[off / 4 + 3]);
+                             }
+@@ -2577,6 +3491,7 @@
+                 }
+                 d2subFail++;
+             }
++            firstFaultSceneEnd();
+         } else if (d2subOk < 4) {
+             kprintf("d2sub ok raw=%x jsst=%x\n", raw, jsst);
+             d2subOk++;
+@@ -2702,7 +3617,21 @@
+     char text[201];
+     memcpy(text, arguments->structureInput, size);
+     text[size] = '\0';
+-    kprintf("mali: user: %s\n", text);
++    if (client->widgetKind == 0) widgetLogStage(text);
++    if (client->widgetKind == 5) {
++        const auto stamp = (unsigned long long)jobUs();
++        if (!strncmp(text, "shim icd[0] stat", 16) || !strncmp(text, "shim icd timing", 15)) {
++            time_value_t user = {}, system = {};
++            thread_t thread = current_thread();
++            thread_read_times(thread, &user, &system, nullptr);
++            kprintf("d2cpu t=%llu pid=%d tid=%llu user=%llu sys=%llu\n", stamp, proc_pid(current_proc()),
++                (unsigned long long)thread_tid(thread), user.seconds * 1000000ULL + user.microseconds,
++                system.seconds * 1000000ULL + system.microseconds);
++        }
++        kfprintf("d2open t=%llu pid=%d mali: user: %s\n", stamp, proc_pid(current_proc()), text);
++    }
++    else
++        kfprintf("mali: user: %s\n", text);
+     return kIOReturnSuccess;
+ }
+
+@@ -2743,6 +3672,13 @@
+             return kIOReturnBadArgument;
+         }
+         *reinterpret_cast<MaliGopSwap *>(arguments->structureOutput) = swap;
++        if (swap.width == 1600 && swap.height == 2560 && swap.stride == 6400 && swap.sequence <= 0xffffffffULL) {
++            __atomic_store_n(&displayCopies, 0, __ATOMIC_RELAXED);
++            __atomic_store_n(&displayRejected, 0, __ATOMIC_RELAXED);
++            if (__atomic_exchange_n(&displayWindow, displayKey(swap.sequence), __ATOMIC_ACQ_REL))
++                __atomic_fetch_add(&displayMissed, 1, __ATOMIC_RELAXED);
++            __atomic_fetch_add(&displayWindows, 1, __ATOMIC_RELAXED);
++        }
+         return kIOReturnSuccess;
+     }
+     if (in->op == 3) {          // complete
+@@ -2756,8 +3692,29 @@
+         struct { uint64_t sequence; uint32_t status, reserved; } complete = {
+             in->arg, in->status, 0
+         };
++        uint64_t key = displayKey(complete.sequence);
++        const bool tracked = complete.sequence <= 0xffffffffULL &&
++            __atomic_compare_exchange_n(&displayWindow, &key, 0, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
++        const unsigned rejected = __atomic_load_n(&displayRejected, __ATOMIC_ACQUIRE);
++        const unsigned copies = __atomic_load_n(&displayCopies, __ATOMIC_RELAXED);
+         IOReturn rr=native_gop_handoff_call(3, client->task, &complete,
+             sizeof(complete), nullptr, 0);
++        if (complete.sequence <= 0xffffffffULL) {
++            const auto count = __atomic_load_n(&copyFailureCount, __ATOMIC_ACQUIRE);
++            for (unsigned i = 0; i < count; ++i) {
++                auto &f = copyFailures[i];
++                if (f.key != displayKey(complete.sequence)) continue;
++                const uint64_t result = ((uint64_t)complete.status << 32) | (uint32_t)rr;
++                __atomic_store_n(&f.result, result, __ATOMIC_RELAXED);
++                __atomic_store_n(&f.completed, 1, __ATOMIC_RELEASE);
++            }
++        }
++        if (tracked) {
++            if (copies != 1) __atomic_fetch_add(&displayMissed, 1, __ATOMIC_RELAXED);
++            if (rejected && !complete.status) __atomic_fetch_add(&displayReported, 1, __ATOMIC_RELAXED);
++            kfprintf("d2present seq=%llu copies=%u rejected=%u status=%u rc=%x\n",
++                (unsigned long long)complete.sequence, copies, rejected, complete.status, (unsigned)rr);
++        }
+         {
+             unsigned dbg=0;PE_parse_boot_argn("mali-dbg-swap",&dbg,sizeof(dbg));
+             static unsigned gopCr;
+@@ -2806,6 +3763,7 @@
+     };
+     // `target` is NULL on the userspace entry (callExternalMethod invokes the
+     // two-argument form); the handlers need the client object itself.
++    const uint64_t iconStart = widgetKind == 4 ? jobUs() : 0;
+     IOReturn d2Rc;
+     if (selector == 13 || selector == 14) {
+         d2Rc = IOUserClient::externalMethod(selector, arguments,
+@@ -2818,6 +3776,21 @@
+             const_cast<IOExternalMethodDispatch *>(&kMaliMethods[selector - 1]),
+             this, nullptr);
+     }
++    if (iconStart) {
++        if (auto *s = iconInterval(iconStart)) {
++            const unsigned k = selector == 5 ? 0 : selector == 13 ? 1 : 2;
++            __atomic_fetch_add(&s->elapsed[k], jobUs() - iconStart, __ATOMIC_RELAXED);
++            __atomic_fetch_add(&s->calls[k], 1, __ATOMIC_RELAXED);
++        }
++    }
++    if (widgetKind == 0 && selector < 32) {
++        __atomic_fetch_or(&widgetMethods,1u<<selector,__ATOMIC_RELAXED);
++        if (d2Rc != kIOReturnSuccess) __atomic_fetch_or(&widgetFailed,1u<<selector,__ATOMIC_RELAXED);
++    }
++    static unsigned d2SettingsCalls,d2LateErrors;
++    if(selector!=13 && !(selector==14 && d2Rc==kIOReturnTimeout) && ((widgetKind==5 && __atomic_fetch_add(&d2SettingsCalls,1,__ATOMIC_RELAXED)<48) ||
++       (d2Rc!=kIOReturnSuccess && jobUs()>=400000000 && __atomic_fetch_add(&d2LateErrors,1,__ATOMIC_RELAXED)<48)))
++        kfprintf("d2apprc t=%llu pid=%d kind=%u sel=%u rc=%x\n",(unsigned long long)jobUs(),proc_pid(current_proc()),widgetKind,selector,(unsigned)d2Rc);
+     static unsigned d2UcFailLogged;
+     if (d2Rc != kIOReturnSuccess && selector != 13 && d2UcFailLogged < 30) {
+         d2UcFailLogged++;
