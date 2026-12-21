@@ -105,6 +105,7 @@ archives = [
   "component:SoftwareAES",
   "build-software-aes-bindings.py",
   "build-mockfs-fixture.py",
+  "build-sheng-platform-power.py",
   "build-libpthread-kernel.py",
   # Owner root chain: the verified NativeVirtioBlock carries the root authorization query
   # and resolves it through ShengUfs's signed windows; build-virtio-bindings.py binds its
