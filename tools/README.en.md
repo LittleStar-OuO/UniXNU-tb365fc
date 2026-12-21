@@ -1,5 +1,7 @@
 # Hardware collection and image unpacking
 
+> Read-only scope covers only the inventory and unpacking tools below, not the partition tools under `dual_sys-tb365fc/`. Never write slot A or userdata.
+
 **中文版: [README.md](README.md)**
 
 These scripts turn the TB365FC stock firmware into the values the device and

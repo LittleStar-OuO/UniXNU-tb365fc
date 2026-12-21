@@ -1,3 +1,5 @@
+> **历史快照，不可照做。** 旧分区和槽位说明已失效。禁止刷写 Android A 槽或覆盖 userdata。参见[当前状态](../../README.md)。
+
 # HANDOVER 2026-11-09 — TB365FC GPU 探针启动 / 诊断修正
 
 接手对象：联想小新 Pad 12.1 (2025) / Lenovo TB365FC，MT6835 + Mali-G57 MC2。

@@ -1,3 +1,5 @@
+> **历史快照，不可照做。** 旧分区和槽位说明已失效。禁止刷写 Android A 槽或覆盖 userdata。参见[当前状态](../../README.md)。
+
 # TB365FC 分区与槽位台账（2026-11-29）
 
 > 取代 `PARTITION-LEDGER-2026-11-21.md`。GPT 已由官方 dual_sys 工具重分，userdata 已缩容，槽位状态已变化。

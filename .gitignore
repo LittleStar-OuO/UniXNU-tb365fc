@@ -6,3 +6,5 @@ __pycache__/
 .DS_Store
 gpu/out/
 vendor-himax-driver/hxchipset.ko
+/.cache/
+/reader/

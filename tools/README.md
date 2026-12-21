@@ -1,5 +1,7 @@
 # 硬件取证与镜像解包工具
 
+> 本文的只读说明仅适用于下列取证与解包工具，不适用于 `dual_sys-tb365fc/` 分区工具。禁止写入 A 槽或 userdata。
+
 **English edition: [README.en.md](README.en.md)**
 
 这些脚本把 TB365FC 原厂固件转化为设备/固件仓库所需的测量值。除写入本地输出目录外，
