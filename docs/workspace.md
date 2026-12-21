@@ -80,3 +80,9 @@ python3 -I scripts/build-gpu-runtime.py --runtime "$WORK/runtime" --original-tru
 ```
 
 `runtime.patch` 保留最终 Rust 差异，`panvk.patch` 只覆盖已找到的六个 JM、图像与队列源文件。载入器以处理后的 ICD 内容摘要命名；成套生成载荷和信任包，不能混用旧候选。该流程不读取 `diag*` 目录、旧 Ninja 命令或旧静态库。尚未证明与原有诊断二进制等效。启动参数和硬件验证另行管理。
+
+## 主机侧 vendor_boot v4 封装
+
+在设备仓执行 `python3 -I scripts/build-vendor-boot.py --help`。必须提供 `--uefi`、62 MiB FAT `--payload`、原厂 vendor_boot 的 `--dtb`、对应的 `--kernel`、`--trust` 和不存在的 `--output`。vendor DTB 的 SHA-256 为 `41809e82b497f13aae1111e3293892f0334f8e9873a879874b537e1337e51674`，不要用 UEFI 内嵌 DTB 或 XNU ADT 替代。
+
+工具读取 FAT 内的三项复位参数、内核、信任包及 ADT，再核对生成镜像的头部、上限和各数据段。历史封装测试不代表已从源码生成可启动的内核，也不是刷机授权。
