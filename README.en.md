@@ -21,16 +21,17 @@ Use a UniXNU build environment, Python 3.11+, sibling `UniXNU-mt6835-common` and
 Run from **the UniXNU checkout**. The record check requires no device. Run subsequent steps in a separate clean checkout to avoid replacing an active diagnostic tree.
 
 ```sh
-D=../UniXNU-tb365fc-work
+D=../UniXNU-tb365fc
 python3 scripts/porting-record.py check --device "$D"
 ./unixnu defconfig tb365fc_defconfig -D "$D"
 ./unixnu fetch -D "$D"
 ./unixnu status --json -D "$D"
 ./unixnu tree -D "$D"
-./unixnu build kernel -D "$D"
 ./unixnu build package -D "$D"
+./unixnu build firmware --uefi ../uefi-tb365fc -D "$D"
+./unixnu build kernel -D "$D"
 ```
 
-[Board configuration](board.toml) selects the [defconfig](configs/tb365fc_defconfig) and [DTS](dts/tb365fc.dts). [feeds.toml](feeds.toml) still uses a local SoC source. Review and pin the dependencies and generate `unixnu.lock` before publication. The `patches/diag*` experiments are not integrated automatically. These commands alone do not reproduce external diagnostic plugins or a deployable image.
+The [board](board.toml) uses the 21H461 profile layout from sheng. Use framework `aab2060`, firmware `c399733`, the sibling `TB365FC-ShengUfs` Git repository and the [source lock](unixnu.lock). The storage fork is local; upstream SM8550 code is not a substitute. Firmware needs the [measured MT6835 DTB](proprietary-files.txt). See [workspace notes](docs/workspace.md) for offline checks and outstanding ABI inputs. Build steps are not deployment instructions.
 
 [Porting](https://unixnu.com/porting/) · [Device repository](https://unixnu.com/porting/device-repository) · [Record format](https://unixnu.com/porting/records) · [GPU guide](https://unixnu.com/porting/gpu)

@@ -21,16 +21,17 @@
 在 **UniXNU 主仓**执行；第一条检查无需连接设备。后续命令请在独立构建目录对应的干净检出中运行，避免覆盖诊断树。
 
 ```sh
-D=../UniXNU-tb365fc-work
+D=../UniXNU-tb365fc
 python3 scripts/porting-record.py check --device "$D"
 ./unixnu defconfig tb365fc_defconfig -D "$D"
 ./unixnu fetch -D "$D"
 ./unixnu status --json -D "$D"
 ./unixnu tree -D "$D"
-./unixnu build kernel -D "$D"
 ./unixnu build package -D "$D"
+./unixnu build firmware --uefi ../uefi-tb365fc -D "$D"
+./unixnu build kernel -D "$D"
 ```
 
-[板级配置](board.toml)选择 [defconfig](configs/tb365fc_defconfig) 与 [DTS](dts/tb365fc.dts)。[feeds.toml](feeds.toml) 仍使用本地 SoC 源；发布前须审查依赖、固定提交并生成 `unixnu.lock`。`patches/diag*` 是独立实验，未自动集成；上述命令不保证重现外部诊断插件或可刷镜像。
+[配置](board.toml)按官方 sheng 的 21H461 配方分层。使用本地框架 `aab2060`、UEFI `c399733`、同级 `TB365FC-ShengUfs` Git 仓和 [锁文件](unixnu.lock)。板级存储子模块尚未发布；不要替换成 SM8550 驱动。固件需提供 [MT6835 DTB](proprietary-files.txt)。独立构建、保护检查和未闭合的 ABI 输入见[工程总览](docs/workspace.md)。以上为构建步骤，不是刷机指南。
 
 [移植流程](https://unixnu.com/zh/porting/) · [设备仓库规范](https://unixnu.com/zh/porting/device-repository) · [适配记录格式](https://unixnu.com/zh/porting/records) · [GPU 参考](https://unixnu.com/porting/gpu)
