@@ -60,3 +60,20 @@ python3 -I scripts/build-gpu-runtime.py --runtime "$RUNTIME" --original-trust "$
 ```
 
 目标必须不存在。核对输出中的 `SHA256SUMS`。严禁提交或分发 SDK、原厂固件、信任包、用户数据或私钥。历史显示和 HID 的 ABI 审核还依赖已鉴定的参考 Mach-O 与 JSON；不得跳过检查或用未知 ABI 替代。完整源码构建、带载荷封装及真机回收分开验收。
+
+## GPU 用户态：从固定 Git 对象重新构建
+
+在设备仓执行。`$METAL`、`$M2V`、`$MESA` 是包含 [inputs.json](../gpu/userspace/inputs.json) 中提交的 Git 仓，允许离线读取对象；`$MALI` 需提供相符的 `mali_uapi.h`。构建只导出固定版本，不直接编译这些仓库中未提交的改动。`$SDK` 指向 iPhoneOS 17.5 SDK，`$DRM_HEADERS` 是与 `drm-headers.json` 对应的头文件目录，`$ORIGINAL_TRUST` 为本机提供的原始 v2 信任包，`$WORK` 是新建的空目录。
+
+在 PATH 提供 Rust 1.100（含 aarch64-apple-ios）、Cargo 离线依赖、Python 3.12、LLVM 19、clang-24、Meson、Ninja、mesa_clc、vtn_bindgen2 和 panfrost_compile。交叉编译不模拟运行 iOS 目标程序。主机工具和 SDK 仍需另备。
+
+```sh
+P=gpu/userspace
+python3 -I "$P/build-metal.py" --metal "$METAL" --m2v "$M2V" --mesa "$MESA" --mali "$MALI" --sdk "$SDK" --out "$WORK/metal"
+python3 -I "$P/build-panvk.py" --mesa "$MESA" --sdk "$SDK" --drm-include "$DRM_HEADERS" --out "$WORK/panvk"
+python3 -I "$P/stage-runtime.py" --metal "$METAL" --metal-out "$WORK/metal" --panvk-out "$WORK/panvk" --sdk "$SDK" --mali "$MALI" --out "$WORK/runtime"
+python3 -I scripts/build-gpu-runtime.py --runtime "$WORK/runtime" --original-trust "$ORIGINAL_TRUST" --output "$WORK/bundles"
+(cd "$WORK/bundles" && sha256sum -c SHA256SUMS)
+```
+
+`runtime.patch` 保留最终 Rust 差异，`panvk.patch` 只覆盖已找到的六个 JM、图像与队列源文件。载入器以处理后的 ICD 内容摘要命名；成套生成载荷和信任包，不能混用旧候选。该流程不读取 `diag*` 目录、旧 Ninja 命令或旧静态库。尚未证明与原有诊断二进制等效。启动参数和硬件验证另行管理。
