@@ -1,6 +1,6 @@
 --- a/NativeBridgeMetalFrontend.mm
 +++ b/NativeBridgeMetalFrontend.mm
-@@ -311,4 +311,47 @@
+@@ -311,4 +311,44 @@
  // last commits with what each held and how long the GPU took (commit to completion).
  static uint64_t nowUs() {return clock_gettime_nsec_np(CLOCK_UPTIME_RAW)/1000;}
 +static void widgetHandoff(IOSurfaceRef surface, bool output, const uint8_t *pixels, size_t length, size_t stride,
@@ -13,9 +13,15 @@
 + const uint64_t tick=nowUs();
 + if (!output && (tick<495000000 || tick>=548000000)) return;
 + static std::atomic<unsigned> count{0};
-+ static char records[64][160];
++ char record[160];
 + const unsigned i=count.fetch_add(1,std::memory_order_relaxed);
-+ if (i>=64) return;
++ if (i>=64) {
++  if (i==64) {
++   snprintf(record,sizeof record,"wh-overflow role=%c pid=%d cap=64",role,getpid());
++   native_bridge_metal_klog_raw(record);
++  }
++  return;
++ }
 + const uint32_t fmt=IOSurfaceGetPixelFormat(surface),seed=IOSurfaceGetSeed(surface);
 + unsigned n=0,white=0,transparent=0;
 + const size_t pitch=IOSurfaceGetBytesPerRow(surface);
@@ -27,34 +33,25 @@
 +   ++n;white+=v==0xffffffffu;transparent+=(v>>24)==0;
 +  }
 + }
-+ snprintf(records[i],sizeof records[i],"wh role=%c pid=%d i=%u t=%llu id=%u seed=%u size=%zux%zu fmt=%x n=%u white=%u clear=%u",
++ snprintf(record,sizeof record,"wh role=%c pid=%d i=%u t=%llu id=%u seed=%u size=%zux%zu fmt=%x n=%u white=%u clear=%u",
 +          role,getpid(),i,(unsigned long long)tick,IOSurfaceGetID(surface),seed,w,h,fmt,n,white,transparent);
-+ if (output) {
++ native_bridge_metal_klog_raw(record);
++ if (output && !n) {
 +  char line[160];
-+  snprintf(line,sizeof line,"wh-meta pid=%d i=%u t=%llu id=%u size=%zux%zu tex=%zux%zu off=%zu row=%zu/%zu drawn=%d copy=%d",
-+           getpid(),i,(unsigned long long)tick,IOSurfaceGetID(surface),w,h,tw,th,offset,stride,pitch,drawn,copied);
++  snprintf(line,sizeof line,"wh-skip pid=%d i=%u tex=%zux%zu off=%zu row=%zu/%zu drawn=%d copy=%d",
++           getpid(),i,tw,th,offset,stride,pitch,drawn,copied);
 +  native_bridge_metal_klog_raw(line);
 + }
-+ const uint64_t due=output?550000000:580000000;
-+ const int64_t delay=tick<due ? (due-tick)*1000 : 0;
-+ dispatch_after(dispatch_time(DISPATCH_TIME_NOW,delay),dispatch_get_global_queue(QOS_CLASS_UTILITY,0),^{
-+  native_bridge_metal_klog_raw(records[i]);
-+  if (i==0) {
-+   char summary[96];
-+   snprintf(summary,sizeof summary,"wh-count role=%c pid=%d seen=%u cap=64",role,getpid(),count.load());
-+   native_bridge_metal_klog_raw(summary);
-+  }
-+ });
 +}
  struct Timed {std::atomic<uint64_t> count{0},total{0},slowest{0};
   void add(uint64_t began){const uint64_t took=nowUs()-began;count++;total+=took;uint64_t seen=slowest.load();while(took>seen && !slowest.compare_exchange_weak(seen,took)){}}};
-@@ -2763,4 +2806,5 @@
+@@ -2763,4 +2803,5 @@
    }
   }
 + if(texture && stage==2)widgetHandoff([(NBTexture *)texture surface],false,nullptr,0,0);
   if(texture && gWatchSources)[_commandBuffer watchTexture:(NBTexture *)texture];
   ENCODE([self check:nmb_encoder_set_texture(self->_handle,stage,texture?[(NBTexture *)texture handle]:nullptr,(uint32_t)index) what:"setTexture"]);
-@@ -3932,4 +3976,5 @@
+@@ -3932,4 +3973,5 @@
      }
     }
 +   widgetHandoff(t.surface,true,dst,length,row,w,h,t.offset,drawn,copied);
