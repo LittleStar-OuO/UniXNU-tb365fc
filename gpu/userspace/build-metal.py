@@ -75,7 +75,7 @@ def main():
         verify(src / 'NativeMaliMetalPlugin.mm', '9ccc64464a9f49618e9963bdf825dc87347ee57bfc274d4a1ea4a3d61df5ca26')
     if args.widget_handoff:
         subprocess.run(['git', 'apply', '--no-index', HERE / 'widget-handoff.patch'], cwd=src / 'frontend', check=True)
-        verify(src / 'frontend/NativeBridgeMetalFrontend.mm', 'effced647f5ad7b468fe82500a7d5f3573b817b9accfe4d2a4e079d52c3b8f8d')
+        verify(src / 'frontend/NativeBridgeMetalFrontend.mm', 'c91d0ce1be6fc4bfffe91d78ab59bf0fd4c55b3548ea7ec0f25210908030c847')
     (bridge / 'src').mkdir(parents=True)
     for name in ('NativeMetalBridge.rs', 'NativeMetalObjects.rs', 'scanout_convert.ll'):
         shutil.copyfile(src / 'bridge' / name, bridge / 'src' / name)

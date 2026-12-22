@@ -45,13 +45,68 @@
 +}
  struct Timed {std::atomic<uint64_t> count{0},total{0},slowest{0};
   void add(uint64_t began){const uint64_t took=nowUs()-began;count++;total+=took;uint64_t seen=slowest.load();while(took>seen && !slowest.compare_exchange_weak(seen,took)){}}};
-@@ -2763,4 +2803,5 @@
+@@ -2100,4 +2140,7 @@
+ @interface NBEncoder : NBObject {
+  @public
++ uint32_t _whSurface;
++ id<MTLBuffer> _whBuffer;
++ NSUInteger _whOffset;
+  uint32_t _fragmentFormats[16];   // the Metal pixel format of each fragment texture slot, 0 where none is bound (NATIVE_METAL_SKIP_FORMAT)
+  BOOL _skipPipeline;              // the render pipeline set now is one NATIVE_METAL_SKIP_PIPELINE leaves out
+@@ -2574,4 +2617,5 @@
+  if(buffer && ![(id)buffer isKindOfClass:[NBBuffer class]]){[_commandBuffer refuse:@"foreign buffer"];return;}
+  if(buffer)[_commandBuffer.resourceOwners addObject:buffer];
++ if(_whSurface && stage==2 && index==0){_whBuffer=buffer;_whOffset=offset;}
+  if(stage==1 && index==1){_vertexBuffer1=buffer;_vertexOffset1=offset;}
+  if(gDrawStats)[self noteState:kDSBuffer key:stage<<8|(uint32_t)index object:(__bridge const void *)buffer value:offset];
+@@ -2763,4 +2807,5 @@
    }
   }
 + if(texture && stage==2)widgetHandoff([(NBTexture *)texture surface],false,nullptr,0,0);
   if(texture && gWatchSources)[_commandBuffer watchTexture:(NBTexture *)texture];
   ENCODE([self check:nmb_encoder_set_texture(self->_handle,stage,texture?[(NBTexture *)texture handle]:nullptr,(uint32_t)index) what:"setTexture"]);
-@@ -3932,4 +3973,5 @@
+@@ -2780,4 +2825,5 @@
+ }
+ - (void)bytes:(const void *)bytes length:(NSUInteger)length index:(NSUInteger)index stage:(uint32_t)stage {
++ if(_whSurface && stage==2 && index==0){_whBuffer=nil;_whOffset=0;}
+  if(dumpMaybe(_commandBuffer))[self dumpBind:[NSData dataWithBytes:bytes length:length] index:index stage:stage];
+  if(gDrawStats)[self noteState:kDSBytes key:stage<<8|(uint32_t)index object:nullptr value:hashBytes(bytes,length)];
+@@ -2795,4 +2841,5 @@
+ - (void)waitForFence:(id<MTLFence>)fence {[self fence:fence stages:0 update:false];}
+ - (void)offset:(NSUInteger)offset index:(NSUInteger)index stage:(uint32_t)stage {
++ if(_whSurface && stage==2 && index==0)_whOffset=offset;
+  if(stage==1 && index==1)_vertexOffset1=offset;
+  id bound=_dumpBound[@(stage<<8|(uint32_t)index)];
+@@ -3065,4 +3112,22 @@
+  if([self skipDraw])return;
+  gDraws++;self.commandBuffer->encodedWork.draws++;self.targetDraws++;if(gDrawStats)[self noteDraw];
++ if(_whSurface) {
++  static std::atomic<unsigned> calls{0};
++  const unsigned seq=calls.fetch_add(1,std::memory_order_relaxed);
++  if(seq<64) {
++   const NSUInteger length=_whBuffer.length;
++   const uint8_t *base=_whBuffer && _whBuffer.storageMode==MTLStorageModeShared ? (const uint8_t *)_whBuffer.contents : nullptr;
++   const uint16_t white[4]={0x3c00,0x3c00,0x3c00,0x3c00};
++   int match=-1;
++   if(base && _whOffset<=length && length-_whOffset>=36)
++    match=!memcmp(base+_whOffset+28,white,sizeof white);
++   unsigned mask=0;
++   for(unsigned j=0;j<16;++j)if(_fragmentFormats[j])mask|=1u<<j;
++   char line[160];
++   snprintf(line,sizeof line,"wh-draw pid=%d i=%u t=%llu id=%u draw=%u count=%lu off=%lu white28=%d tex=%x",
++            getpid(),seq,(unsigned long long)nowUs(),_whSurface,_targetDraws,(unsigned long)n,(unsigned long)_whOffset,match,mask);
++   native_bridge_metal_klog_raw(line);
++  } else if(seq==64)native_bridge_metal_klog_raw("wh-draw overflow");
++ }
+  const unsigned changed=_deskChanged;_deskChanged=0;
+  const uint64_t deskTime=nowUs();
+@@ -3829,4 +3894,5 @@
+   if(first&&[(id)first isKindOfClass:[NBTexture class]]) {
+    NBTexture *t=(NBTexture *)first;
++   if(t.surface && !strcmp(getprogname(),"WidgetRenderer_Default"))encoder->_whSurface=IOSurfaceGetID(t.surface);
+    if(t.surface&&t.descriptor.width>=1024) {
+     encoder->_passC0=t.descriptor.format;
+@@ -3932,4 +3998,5 @@
      }
     }
 +   widgetHandoff(t.surface,true,dst,length,row,w,h,t.offset,drawn,copied);
