@@ -74,6 +74,8 @@ python3 -I scripts/build-gpu-runtime.py --runtime "$RUNTIME" --original-trust "$
 P=gpu/userspace
 python3 -I "$P/build-metal.py" --metal "$METAL" --m2v "$M2V" --mesa "$MESA" --mali "$MALI" --sdk "$SDK" --out "$WORK/metal"
 python3 -I "$P/build-panvk.py" --mesa "$MESA" --sdk "$SDK" --drm-include "$DRM_HEADERS" --out "$WORK/panvk"
+# Linux host: clang-19 and sanitizer runtimes
+python3 -I "$P/test-syncobj.py" "$WORK/panvk/src"
 python3 -I "$P/stage-runtime.py" --metal "$METAL" --metal-out "$WORK/metal" --panvk-out "$WORK/panvk" --sdk "$SDK" --mali "$MALI" --out "$WORK/runtime"
 python3 -I scripts/build-gpu-runtime.py --runtime "$WORK/runtime" --original-trust "$ORIGINAL_TRUST" --output "$WORK/bundles"
 (cd "$WORK/bundles" && sha256sum -c SHA256SUMS)

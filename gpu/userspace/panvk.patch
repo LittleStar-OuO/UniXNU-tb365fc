@@ -257,7 +257,18 @@
      if (kr != KERN_SUCCESS || !reply.handle) {
          native_mali_log("md ih fail addr=%llx sz=%llu kr=%x",
                          (unsigned long long)(uintptr_t)addr,
-@@ -748,14 +754,20 @@
+@@ -619,8 +625,8 @@
+
+ struct mali_syncobj {
+     bool used;
+-    bool signaled;
+-    uint64_t point;
++    _Atomic bool signaled;
++    _Atomic uint64_t point;
+     uint32_t payload;
+ };
+
+@@ -748,14 +754,24 @@
      }
  }
 
@@ -266,10 +277,15 @@
  {
 +    uint64_t start = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
      const uint32_t *in_syncs = (const uint32_t *)(uintptr_t)a->in_syncs;
++    if ((a->in_sync_count && !in_syncs) || (a->out_sync && !syncobj_of(a->out_sync)))
++        return -EINVAL;
      for (uint32_t i = 0; i < a->in_sync_count; i++) {
          struct mali_syncobj *s = syncobj_of(in_syncs[i]);
-         if (s && !s->signaled) {
+-        if (s && !s->signaled) {
 -            if (syncobj_wait_one(s, 0, 1000000000LL) != 0)
++        if (!s)
++            return -EINVAL;
++        if (!s->signaled) {
 +            if (syncobj_wait_one(s, 0, 1000000000LL) != 0) {
 +                static unsigned timeouts;
 +                if (__atomic_fetch_add(&timeouts, 1, __ATOMIC_RELAXED)<16)
@@ -279,7 +295,7 @@
          }
      }
      MaliAbiSubmitRequest req = {};
-@@ -767,8 +779,21 @@
+@@ -767,8 +783,21 @@
          req.buffers[req.buffer_count++] = bo ? bo->va : 0;
      }
      MaliAbiSubmitReply reply = {};
@@ -301,7 +317,7 @@
      {
          static unsigned mdSubLogged;
          if (kr != KERN_SUCCESS && mdSubLogged < 10) {
-@@ -788,13 +813,17 @@
+@@ -788,13 +817,17 @@
              mdSubLogged++;
          }
      }
@@ -311,15 +327,250 @@
 +    }
      struct mali_syncobj *out = syncobj_of(a->out_sync);
      if (out) {
-         out->signaled = true;
+-        out->signaled = true;
          out->point = reply.fence ? reply.fence : 1;
          out->payload = (uint32_t)reply.fence;
-     }
+-    }
 -    return kr == KERN_SUCCESS ? 0 : -EIO;
++        out->signaled = true;
++    }
 +    return 0;
  }
 
  static int mali_ioctl_get_param(struct mali_conn *c,
+@@ -824,8 +857,10 @@
+
+     unsigned nr = request & 0xff;
+     switch (nr) {
+-    case DRM_COMMAND_BASE + DRM_PANFROST_SUBMIT:
+-        return mali_ioctl_submit(c, arg) ? (errno = EIO, -1) : 0;
++    case DRM_COMMAND_BASE + DRM_PANFROST_SUBMIT: {
++        int ret = mali_ioctl_submit(c, arg);
++        return ret ? (errno = -ret, -1) : 0;
++    }
+     case DRM_COMMAND_BASE + DRM_PANFROST_CREATE_BO: {
+         struct drm_panfrost_create_bo *a = arg;
+         uint64_t handle = 0, va = 0, size = 0;
+@@ -934,11 +969,16 @@
+             memset(s, 0, sizeof(*s));
+         return 0;
+     }
+-    if (_IOC_NR(request) == SHIM_IOC_NR(DRM_IOCTL_SYNCOBJ_WAIT) ||
+-        _IOC_NR(request) == SHIM_IOC_NR(DRM_IOCTL_SYNCOBJ_TIMELINE_WAIT)) {
+-        // PanVK only waits on fence fds it has just received from a
+-        // synchronous submit, so treat waits as satisfiable and succeed.
+-        return 0;
++    if (_IOC_NR(request) == SHIM_IOC_NR(DRM_IOCTL_SYNCOBJ_WAIT)) {
++        struct drm_syncobj_wait *a = arg;
++        return drmSyncobjWait(fd, (uint32_t *)(uintptr_t)a->handles, a->count_handles,
++                              a->timeout_nsec, a->flags, &a->first_signaled);
++    }
++    if (_IOC_NR(request) == SHIM_IOC_NR(DRM_IOCTL_SYNCOBJ_TIMELINE_WAIT)) {
++        struct drm_syncobj_timeline_wait *a = arg;
++        return drmSyncobjTimelineWait(fd, (uint32_t *)(uintptr_t)a->handles,
++                                      (uint64_t *)(uintptr_t)a->points, a->count_handles,
++                                      a->timeout_nsec, a->flags, &a->first_signaled);
+     }
+     if (_IOC_NR(request) == SHIM_IOC_NR(DRM_IOCTL_SYNCOBJ_TRANSFER)) {
+         struct drm_syncobj_transfer *a = arg;
+@@ -954,53 +994,21 @@
+     }
+     if (_IOC_NR(request) == SHIM_IOC_NR(DRM_IOCTL_SYNCOBJ_QUERY)) {
+         struct drm_syncobj_timeline_array *a = arg;
+-        uint64_t *handles = (uint64_t *)(uintptr_t)a->handles;
+-        uint64_t *points = (uint64_t *)(uintptr_t)a->points;
+-        for (uint32_t i = 0; i < a->count_handles; i++) {
+-            struct mali_syncobj *s = syncobj_of((uint32_t)handles[i]);
+-            // Submits are synchronous: every counter has reached every value a
+-            // client waits for.
+-            points[i] = s ? UINT64_MAX : 0;
+-        }
+-        return 0;
++        return drmSyncobjQuery(fd, (uint32_t *)(uintptr_t)a->handles,
++                               (uint64_t *)(uintptr_t)a->points, a->count_handles);
+     }
+     if (_IOC_NR(request) == SHIM_IOC_NR(DRM_IOCTL_SYNCOBJ_RESET)) {
+         struct drm_syncobj_array *a = arg;
+-        uint64_t *handles = (uint64_t *)(uintptr_t)a->handles;
+-        for (uint32_t i = 0; i < a->count_handles; i++) {
+-            struct mali_syncobj *s = syncobj_of((uint32_t)handles[i]);
+-            if (s) {
+-                s->signaled = false;
+-                s->point = 0;
+-            }
+-        }
+-        return 0;
++        return drmSyncobjReset(fd, (uint32_t *)(uintptr_t)a->handles, a->count_handles);
+     }
+     if (_IOC_NR(request) == SHIM_IOC_NR(DRM_IOCTL_SYNCOBJ_SIGNAL)) {
+         struct drm_syncobj_array *a = arg;
+-        uint64_t *handles = (uint64_t *)(uintptr_t)a->handles;
+-        for (uint32_t i = 0; i < a->count_handles; i++) {
+-            struct mali_syncobj *s = syncobj_of((uint32_t)handles[i]);
+-            if (s) {
+-                s->signaled = true;
+-                if (!s->point)
+-                    s->point = 1;
+-            }
+-        }
+-        return 0;
++        return drmSyncobjSignal(fd, (uint32_t *)(uintptr_t)a->handles, a->count_handles);
+     }
+     if (_IOC_NR(request) == SHIM_IOC_NR(DRM_IOCTL_SYNCOBJ_TIMELINE_SIGNAL)) {
+         struct drm_syncobj_timeline_array *a = arg;
+-        uint64_t *handles = (uint64_t *)(uintptr_t)a->handles;
+-        uint64_t *points = (uint64_t *)(uintptr_t)a->points;
+-        for (uint32_t i = 0; i < a->count_handles; i++) {
+-            struct mali_syncobj *s = syncobj_of((uint32_t)handles[i]);
+-            if (s) {
+-                s->signaled = true;
+-                s->point = points ? points[i] : 0;
+-            }
+-        }
+-        return 0;
++        return drmSyncobjTimelineSignal(fd, (uint32_t *)(uintptr_t)a->handles,
++                                        (uint64_t *)(uintptr_t)a->points, a->count_handles);
+     }
+     if (_IOC_NR(request) == SHIM_IOC_NR(DRM_IOCTL_SYNCOBJ_HANDLE_TO_FD)) {
+         struct drm_syncobj_handle *a = arg;
+@@ -1191,27 +1199,53 @@
+     return 0;
+ }
+
++static int syncobj_validate(const uint32_t *handles, unsigned count)
++{
++    if (!handles || !count)
++        return errno = EINVAL, -1;
++    for (unsigned i = 0; i < count; i++) {
++        if (!syncobj_of(handles[i]))
++            return errno = EINVAL, -1;
++    }
++    return 0;
++}
++
++static int syncobj_wait_many(uint32_t *handles, const uint64_t *points,
++    unsigned count, int64_t deadline, unsigned flags, uint32_t *first)
++{
++    if (syncobj_validate(handles, count))
++        return -1;
++    const bool all = flags & DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL;
++    for (;;) {
++        unsigned ready = 0;
++        for (unsigned i = 0; i < count; i++) {
++            struct mali_syncobj *s = syncobj_of(handles[i]);
++            if (!s)
++                return errno = EINVAL, -1;
++            if (!s->signaled || (points && s->point < points[i]))
++                continue;
++            if (!all) {
++                if (first)
++                    *first = i;
++                return 0;
++            }
++            ready++;
++        }
++        if (ready == count)
++            return 0;
++        uint64_t now = clock_gettime_nsec_np(CLOCK_MONOTONIC);
++        if (deadline <= 0 || now >= (uint64_t)deadline)
++            return errno = ETIME, -1;
++        uint64_t left = (uint64_t)deadline - now;
++        usleep(left >= 1000000 ? 1000 : (unsigned)((left + 999) / 1000));
++    }
++}
++
+ int drmSyncobjWait(int fd, uint32_t *handles, unsigned count,
+     int64_t timeout_nsec, unsigned flags, uint32_t *first_signaled)
+ {
+     (void)fd;
+-    (void)flags;
+-    if (!handles || !count)
+-        return -EINVAL;
+-    for (unsigned i = 0; i < count; i++) {
+-        struct mali_syncobj *s = syncobj_of(handles[i]);
+-        if (!s)
+-            return -EINVAL;
+-        if (s->signaled) {
+-            if (first_signaled)
+-                *first_signaled = handles[i];
+-            return 0;
+-        }
+-    }
+-    int r = syncobj_wait_one(syncobj_of(handles[0]), 0, timeout_nsec);
+-    if (r == 0 && first_signaled)
+-        *first_signaled = handles[0];
+-    return r;
++    return syncobj_wait_many(handles, NULL, count, timeout_nsec, flags, first_signaled);
+ }
+
+ int drmSyncobjTimelineWait(int fd, uint32_t *handles,
+@@ -1219,24 +1253,16 @@
+     unsigned flags, uint32_t *first_signaled)
+ {
+     (void)fd;
+-    (void)timeout_nsec;
+-    (void)flags;
+-    if (!handles || !points || !count)
+-        return -EINVAL;
+-    for (unsigned i = 0; i < count; i++) {
+-        struct mali_syncobj *s = syncobj_of(handles[i]);
+-        if (s && s->signaled && s->point >= points[i]) {
+-            if (first_signaled)
+-                *first_signaled = handles[i];
+-            return 0;
+-        }
+-    }
+-    return -ETIMEDOUT;
++    if (!points)
++        return errno = EINVAL, -1;
++    return syncobj_wait_many(handles, points, count, timeout_nsec, flags, first_signaled);
+ }
+
+ int drmSyncobjReset(int fd, const uint32_t *handles, uint32_t count)
+ {
+     (void)fd;
++    if (syncobj_validate(handles, count))
++        return -1;
+     for (uint32_t i = 0; i < count; i++) {
+         struct mali_syncobj *s = syncobj_of(handles[i]);
+         if (s) {
+@@ -1250,11 +1276,13 @@
+ int drmSyncobjSignal(int fd, const uint32_t *handles, uint32_t count)
+ {
+     (void)fd;
++    if (syncobj_validate(handles, count))
++        return -1;
+     for (uint32_t i = 0; i < count; i++) {
+         struct mali_syncobj *s = syncobj_of(handles[i]);
+         if (s) {
++            s->point = 1;
+             s->signaled = true;
+-            s->point += 1;
+         }
+     }
+     return 0;
+@@ -1264,6 +1292,10 @@
+     uint64_t *points, uint32_t count)
+ {
+     (void)fd;
++    if (!points)
++        return errno = EINVAL, -1;
++    if (syncobj_validate(handles, count))
++        return -1;
+     for (uint32_t i = 0; i < count; i++) {
+         struct mali_syncobj *s = syncobj_of(handles[i]);
+         if (s && points[i] > s->point) {
+@@ -1325,6 +1357,10 @@
+     uint32_t count)
+ {
+     (void)fd;
++    if (!points)
++        return errno = EINVAL, -1;
++    if (syncobj_validate(handles, count))
++        return -1;
+     for (uint32_t i = 0; i < count; i++) {
+         struct mali_syncobj *s = syncobj_of(handles[i]);
+         points[i] = s ? s->point : 0;
 --- a/src/panfrost/vulkan/jm/panvk_vX_gpu_queue.c
 +++ b/src/panfrost/vulkan/jm/panvk_vX_gpu_queue.c
 @@ -31,7 +31,7 @@

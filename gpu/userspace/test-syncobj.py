@@ -1,0 +1,115 @@
+"""Compile the syncobj paths from an exported Mesa source tree on Linux."""
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+
+src = (Path(sys.argv[1]) / 'src/panfrost/vulkan/native_drm_darwin.c').read_text()
+
+
+def section(begin, end):
+    start = src.index(begin)
+    return src[start:src.index(end, start)]
+
+
+code = r'''
+#include <errno.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <string.h>
+#include <stdlib.h>
+#include <time.h>
+#include <unistd.h>
+#include <stdio.h>
+#include <panfrost_drm.h>
+#include "NativeMaliABI.h"
+#define SHIM_IOC_NR(x) ((x) & 255)
+#define CHECK(x) do { if (!(x)) { fprintf(stderr, "failed: %s\n", #x); return 1; } } while (0)
+static uint64_t now;
+static uint64_t clock_gettime_nsec_np(int clock) { return now; }
+static void tick(void);
+#define CLOCK_UPTIME_RAW CLOCK_MONOTONIC
+#define KERN_SUCCESS 0
+#define native_mali_log(...) ((void)0)
+#define shim_dump_jc(...) ((void)0)
+typedef int kern_return_t;
+struct mali_conn { int rejected; unsigned calls; };
+struct mali_bo { uint64_t va; };
+static struct mali_bo *bo_by_handle(uint32_t h) { return NULL; }
+static int mali_call(struct mali_conn *c, int sel, const void *input, size_t n, MaliAbiSubmitReply *r, size_t size) {
+    c->calls++;
+    if (c->rejected) return c->rejected;
+    r->fence = 42;
+    return KERN_SUCCESS;
+}
+#define usleep(n) tick()
+'''
+code += section('#define MALI_MAX_SYNCOBJ', '// ---------------------------------------------------------------------------')
+code += section('unsigned rgba_probe[4];', 'static int mali_ioctl_get_param(')
+wait_start = 'static int syncobj_validate(' if 'static int syncobj_validate(' in src else 'int drmSyncobjWait('
+code += section(wait_start, 'int drmSyncobjTransfer(')
+code += section('int drmSyncobjQuery(', 'int drmSyncobjQuery2(')
+code += 'static int dispatch(int fd, unsigned long request, void *arg) {\n'
+code += section('    if (_IOC_NR(request) == SHIM_IOC_NR(DRM_IOCTL_SYNCOBJ_WAIT)', '    if (_IOC_NR(request) == SHIM_IOC_NR(DRM_IOCTL_SYNCOBJ_HANDLE_TO_FD)')
+code += r'''
+    return -1;
+}
+static uint32_t later;
+static void tick(void) {
+    now += 1000000;
+    if (later) { drmSyncobjSignal(0, &later, 1); later = 0; }
+}
+int main(void) {
+    for (int round = 0; round < 100; ++round) {
+        memset(g_syncobjs, 0, sizeof(g_syncobjs));
+        uint32_t h[2] = {syncobj_alloc(false), syncobj_alloc(true)}, first = 77;
+        now = 5000000;
+        CHECK(drmSyncobjWait(0,h,2,0,DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL,&first) != 0 && errno == ETIME);
+        CHECK(drmSyncobjWait(0,h,2,0,0,&first) == 0 && first == 1);
+        struct drm_syncobj_array a = {.handles=(uintptr_t)h,.count_handles=2};
+        CHECK(dispatch(0,DRM_IOCTL_SYNCOBJ_RESET,&a) == 0 && !syncobj_of(h[1])->signaled);
+        later = h[1];
+        CHECK(drmSyncobjWait(0,h,2,7000000,0,&first) == 0 && first == 1 && now == 6000000);
+        struct drm_syncobj_wait w = {.handles=(uintptr_t)h,.count_handles=2,.flags=DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL,.timeout_nsec=8000000};
+        CHECK(dispatch(0,DRM_IOCTL_SYNCOBJ_WAIT,&w) == -1 && errno == ETIME && now == 8000000);
+        CHECK(dispatch(0,DRM_IOCTL_SYNCOBJ_SIGNAL,&a) == 0 && dispatch(0,DRM_IOCTL_SYNCOBJ_WAIT,&w) == 0);
+        uint64_t points[2] = {7, 0x100000000ULL};
+        struct drm_syncobj_timeline_array t = {.handles=(uintptr_t)h,.points=(uintptr_t)points,.count_handles=2};
+        CHECK(dispatch(0,DRM_IOCTL_SYNCOBJ_TIMELINE_SIGNAL,&t) == 0);
+        points[0] = points[1] = 0;
+        CHECK(dispatch(0,DRM_IOCTL_SYNCOBJ_QUERY,&t) == 0 && points[0] == 7 && points[1] == 0x100000000ULL);
+        points[0]++;
+        struct drm_syncobj_timeline_wait tw = {.handles=(uintptr_t)h,.points=(uintptr_t)points,.count_handles=2,.flags=DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL};
+        CHECK(dispatch(0,DRM_IOCTL_SYNCOBJ_TIMELINE_WAIT,&tw) == -1 && errno == ETIME);
+        tw.flags = 0;
+        CHECK(dispatch(0,DRM_IOCTL_SYNCOBJ_TIMELINE_WAIT,&tw) == 0 && tw.first_signaled == 1);
+        CHECK(drmSyncobjReset(0,h,2) == 0);
+        struct mali_conn c = {0};
+        struct drm_panfrost_submit a1 = {.in_syncs=(uintptr_t)&h[0],.in_sync_count=1,.out_sync=h[1]};
+        CHECK(mali_ioctl_submit(&c,&a1) == -ETIMEDOUT && !c.calls && !syncobj_of(h[1])->signaled);
+        CHECK(drmSyncobjSignal(0,h,1) == 0);
+        c.rejected = 1;
+        CHECK(mali_ioctl_submit(&c,&a1) == -EIO && c.calls == 1 && !syncobj_of(h[1])->signaled);
+        c.rejected = 0;
+        CHECK(mali_ioctl_submit(&c,&a1) == 0 && c.calls == 2 && syncobj_of(h[1])->point == 42);
+        CHECK(drmSyncobjReset(0,h,1) == 0);
+        struct drm_panfrost_submit a2 = {.in_syncs=(uintptr_t)&h[1],.in_sync_count=1,.out_sync=h[0]};
+        c.rejected = 1;
+        CHECK(mali_ioctl_submit(&c,&a2) == -EIO && c.calls == 3 && !syncobj_of(h[0])->signaled);
+        a2.out_sync = MALI_MAX_SYNCOBJ + 1;
+        CHECK(mali_ioctl_submit(&c,&a2) == -EINVAL && c.calls == 3);
+        h[1] = 0;
+        a2.out_sync = h[0];
+        CHECK(mali_ioctl_submit(&c,&a2) == -EINVAL && c.calls == 3);
+        CHECK(drmSyncobjWait(0,h,2,0,0,NULL) != 0 && errno == EINVAL);
+        CHECK(dispatch(0,DRM_IOCTL_SYNCOBJ_QUERY,&t) == -1 && errno == EINVAL);
+    }
+    puts("syncobj: 100 rounds passed");
+}
+'''
+with tempfile.TemporaryDirectory() as tmp:
+    exe = Path(tmp) / 'syncobj'
+    for flags in (['-O2', '-DNDEBUG'], ['-O1', '-fsanitize=address,undefined']):
+        subprocess.run(['clang-19', '-std=gnu11', *flags, '-I', Path(sys.argv[1]) / 'include/drm-uapi',
+                        '-I', Path(__file__).resolve().parents[2] / 'package', '-x', 'c', '-', '-o', exe], input=code, text=True, check=True)
+        subprocess.run([exe], check=True, timeout=10)
