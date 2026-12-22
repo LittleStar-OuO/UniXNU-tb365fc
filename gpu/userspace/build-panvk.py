@@ -17,6 +17,7 @@ def main():
         parser.add_argument('--' + name, type=Path, required=True)
     parser.add_argument('--queue-error', action='store_true', help='Trace JM and runtime VK_ERROR_UNKNOWN sites')
     parser.add_argument('--icd-sync', action='store_true', help='Keep Vulkan and JM sync objects in the same ICD')
+    parser.add_argument('--diag868-color', action='store_true', help='Replay the experimental v9 color-only access declaration')
     args = parser.parse_args()
     out = args.out.resolve()
     sdk = args.sdk.resolve(strict=True)
@@ -60,6 +61,11 @@ def main():
         }.items():
             if hashlib.sha256((src / path).read_bytes()).hexdigest() != digest:
                 raise SystemExit(f'Sync provider source mismatch: {path}')
+    if args.diag868_color:
+        subprocess.run(['git', 'apply', '--no-index', HERE / 'v9-color.patch'], cwd=src, check=True)
+        physical = src / 'src/panfrost/vulkan/panvk_vX_physical_device.c'
+        if hashlib.sha256(physical.read_bytes()).hexdigest() != '965ac2c6146fbe5bff7be19a44bfab3641521de68c564fcde0afe453f4867ae4':
+            raise SystemExit('Unexpected v9 color access source')
     cross = out / 'ios.ini'
     cross.write_text(f"""[constants]
 flags = ['--target=arm64-apple-ios17.0', '-fuse-ld=lld-19', '-isysroot', '{sdk}', '-Wl,-platform_version,ios,17.0,17.0']

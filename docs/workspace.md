@@ -114,6 +114,7 @@ python3 -I "$D/scripts/build-diagnostic.py" --framework . --out "$DIAG" --kernel
 
 ### GPU 独立窗口与日志证据
 
+- 1191 在 1190 参数上追加 `--diag868-color`，复现实验性 v9 颜色访问声明。来源为固定 MaliMetal 的 `mesa-patches/v9-jm/0006-panvk-v9-color-access.patch`。默认关闭，深度和模板能力不变；不代表有序读写已验证。
 - `build-panvk.py --icd-sync --queue-error` 构建 1190 对照：将 Mesa 的 `vk_drm_syncobj.c` 链入 ICD，并用 `llvm-nm-19` 检查关键同步符号均为本地定义。不向 Vulkan 宣告外部同步文件导入导出。不可直接复用旧加载器或信任包。
 - `build-panvk.py --queue-error` 可定位 JM 与 Vulkan 运行时返回 `VK_ERROR_UNKNOWN` 的位置。错误码快照只作辅助，不能单凭 errno 归因。必须重新生成对应加载器、插件和信任包。
 - `build-metal.py` 的 `--gop-error`（显示复制失败的 Metal 回执）、`--fetch-error`（绘制读取颜色附件被拒绝的具体原因）和 `--diag1179` 三选一，也可全部省略。诊断不改变成功判据。
