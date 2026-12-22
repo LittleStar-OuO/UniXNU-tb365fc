@@ -1,6 +1,6 @@
 #include <stddef.h>
 #undef native_mali_log
-void native_mali_log(const char *fmt, ...) {}
+void native_mali_log(const char *fmt, ...) { errno = EIO; }
 void sys_dcache_flush(void *start, size_t bytes) { abort(); }
 int native_mali_read_gpu_va(int fd, uint64_t va, void *data, uint64_t size) { abort(); }
 struct mali_draw_packed { uint32_t opaque[8]; } *g_v9LastDraw;

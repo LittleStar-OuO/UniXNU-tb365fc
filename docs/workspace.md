@@ -114,6 +114,7 @@ python3 -I "$D/scripts/build-diagnostic.py" --framework . --out "$DIAG" --kernel
 
 ### GPU 独立窗口与日志证据
 
+- `build-panvk.py --queue-error` 可定位 JM 与 Vulkan 运行时返回 `VK_ERROR_UNKNOWN` 的位置。错误码快照只作辅助，不能单凭 errno 归因。必须重新生成对应加载器、插件和信任包。
 - `build-metal.py` 的 `--gop-error`（显示复制失败的 Metal 回执）、`--fetch-error`（绘制读取颜色附件被拒绝的具体原因）和 `--diag1179` 三选一，也可全部省略。诊断不改变成功判据。
 - `build-metal.py --diag1179` 在校验 1168 源后应用 1024 点采样修正，不传该参数保留原构建。重新生成插件和 owner 包，不能只更换其中之一。
 - 板级 XNU 补丁依赖 UFS `9e24cf3`。只有 `sheng-gpu-addon=1` 时才安装；`gpu-addon-lba=2605056` 只允许读取 10 GiB `unixnu` 分区的 `[2605056,2613248)` 4 KiB 块。未指定 LBA 时保留 RAM 载荷来源。常规参数不自动启用诊断插件。`ngpu-exec=1` 需要插件安装成功并验证联合挂载可见。旧 1178 的 Data 种子不是 Android userdata，也不提交到仓库。

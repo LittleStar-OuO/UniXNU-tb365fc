@@ -15,6 +15,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ('mesa', 'sdk', 'drm-include', 'out'):
         parser.add_argument('--' + name, type=Path, required=True)
+    parser.add_argument('--queue-error', action='store_true', help='Trace JM and runtime VK_ERROR_UNKNOWN sites')
     args = parser.parse_args()
     out = args.out.resolve()
     sdk = args.sdk.resolve(strict=True)
@@ -42,6 +43,14 @@ def main():
             raise SystemExit(f'Source mismatch: {path}')
     if (src / 'src/panfrost/vulkan/NativeMaliABI.h').read_bytes() != (HERE.parents[1] / 'package/NativeMaliABI.h').read_bytes():
         raise SystemExit('Driver ABI differs from Mesa')
+    if args.queue_error:
+        subprocess.run(['git', 'apply', '--no-index', HERE / 'queue-error.patch'], cwd=src, check=True)
+        for path, digest in {
+            'src/panfrost/vulkan/jm/panvk_vX_gpu_queue.c': 'b70832b399938c42e15fb227d6512449bbd42dac0f45fa3420c035ce8c0db74c',
+            'src/vulkan/runtime/vk_log.c': 'f54c50293437b80645ba0a701bce913286db64609ccbb6de224e3443ebcea60a',
+        }.items():
+            if hashlib.sha256((src / path).read_bytes()).hexdigest() != digest:
+                raise SystemExit(f'Diagnostic source mismatch: {path}')
     cross = out / 'ios.ini'
     cross.write_text(f"""[constants]
 flags = ['--target=arm64-apple-ios17.0', '-fuse-ld=lld-19', '-isysroot', '{sdk}', '-Wl,-platform_version,ios,17.0,17.0']

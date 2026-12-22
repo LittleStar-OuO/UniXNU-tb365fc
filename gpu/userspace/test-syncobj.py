@@ -71,8 +71,11 @@ code += r'''
 enum { VK_SUCCESS = 0, VK_ERROR_DEVICE_LOST = -4, VK_ERROR_UNKNOWN = -13 };
 #include "jm-test-fixture.h"
 typedef struct panvk_gpu_queue *VkQueue;
-static int
+typedef int VkResult;
 '''
+if 'static VkResult\njm_report_error(' in queue:
+    code += queue[queue.index('static VkResult\njm_report_error('):queue.index('static VkResult\npanvk_queue_submit_batch(')]
+code += 'static int\n'
 code += queue[start:queue.index('\n}', start) + 2] + '\n'
 code += r'''
 static int dispatch(int fd, unsigned long request, void *arg) {
@@ -85,7 +88,6 @@ code += section('    if (_IOC_NR(request) == SHIM_IOC_NR(DRM_IOCTL_SYNCOBJ_WAIT)
 code += r'''
     return -1;
 }
-typedef int VkResult;
 #define pan_kmod_ioctl dispatch
 #define UNREACHABLE(msg) abort()
 '''
@@ -160,13 +162,13 @@ int main(void) {
         struct panvk_batch batch = {.event_ops = {{PANVK_EVENT_OP_RESET, &event}}};
         CHECK(panvk_signal_event_syncobjs(&queue,&batch) == VK_SUCCESS && !syncobj_of(h[1])->signaled);
         batch.event_ops[0].type = PANVK_EVENT_OP_SET;
-        CHECK(panvk_signal_event_syncobjs(&queue,&batch) == VK_ERROR_UNKNOWN && !syncobj_of(h[1])->signaled);
+        CHECK(panvk_signal_event_syncobjs(&queue,&batch) == VK_ERROR_UNKNOWN && errno == ETIME && !syncobj_of(h[1])->signaled);
         CHECK(drmSyncobjSignal(0,h,1) == 0);
         CHECK(panvk_signal_event_syncobjs(&queue,&batch) == VK_SUCCESS && syncobj_of(h[1])->signaled);
         event.syncobj = MALI_MAX_SYNCOBJ + 1;
-        CHECK(panvk_signal_event_syncobjs(&queue,&batch) == VK_ERROR_UNKNOWN);
+        CHECK(panvk_signal_event_syncobjs(&queue,&batch) == VK_ERROR_UNKNOWN && errno == EINVAL);
         batch.event_ops[0].type = PANVK_EVENT_OP_RESET;
-        CHECK(panvk_signal_event_syncobjs(&queue,&batch) == VK_ERROR_UNKNOWN);
+        CHECK(panvk_signal_event_syncobjs(&queue,&batch) == VK_ERROR_UNKNOWN && errno == EINVAL);
         CHECK(drmSyncobjReset(0,h,1) == 0);
         now = 5000000;
         CHECK(drmSyncobjWait(0,h,2,0,DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL,&first) != 0 && errno == ETIME);

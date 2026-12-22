@@ -1,0 +1,116 @@
+--- a/src/panfrost/vulkan/jm/panvk_vX_gpu_queue.c
++++ b/src/panfrost/vulkan/jm/panvk_vX_gpu_queue.c
+@@ -32,4 +32,19 @@
+ #include "pan_encoder.h"
+ #include "util/os_time.h"
++
++#include <errno.h>
++#include <unistd.h>
++
++static VkResult
++jm_report_error(const char *site)
++{
++   const int saved = errno;
++   static unsigned reports;
++   extern void native_mali_log(const char *fmt, ...);
++   if (__atomic_fetch_add(&reports, 1, __ATOMIC_RELAXED) < 64)
++      native_mali_log("jm-error pid=%d site=%s errno=%d", getpid(), site, saved);
++   errno = saved;
++   return VK_ERROR_UNKNOWN;
++}
+
+ static VkResult
+@@ -114,5 +129,5 @@
+          if (__atomic_fetch_add(&failLogs, 1, __ATOMIC_RELAXED) < 8)
+             native_mali_log("md submit fail vtc req=%x ret=%d", submit.requirements, ret);
+-         return VK_ERROR_UNKNOWN;
++         return jm_report_error("vtc-submit");
+       }
+
+@@ -229,5 +244,5 @@
+                               NULL);
+          if (ret)
+-            return VK_ERROR_UNKNOWN;
++            return jm_report_error("vtc-wait");
+
+          /* If we want to read the descriptors back, we need to invalidate the
+@@ -273,5 +288,5 @@
+          if (__atomic_fetch_add(&failLogs, 1, __ATOMIC_RELAXED) < 8)
+             native_mali_log("md submit fail frag req=%x ret=%d", submit.requirements, ret);
+-         return VK_ERROR_UNKNOWN;
++         return jm_report_error("frag-submit");
+       }
+       if (PANVK_DEBUG(TRACE) || PANVK_DEBUG(SYNC)) {
+@@ -279,5 +294,5 @@
+                               NULL);
+          if (ret)
+-            return VK_ERROR_UNKNOWN;
++            return jm_report_error("frag-wait");
+
+          /* If we want to read the descriptors back, we need to invalidate the
+@@ -311,7 +326,8 @@
+    struct panvk_device *dev = to_panvk_device(queue->vk.base.device);
+    /* Darwin JM submits complete synchronously; a pending source cannot be exported as ready. */
+-   if (drmSyncobjWait(dev->drm_fd, &queue->sync, 1, 0, 0, NULL) ||
+-       drmSyncobjSignal(dev->drm_fd, &syncobj, 1))
+-      return VK_ERROR_UNKNOWN;
++   if (drmSyncobjWait(dev->drm_fd, &queue->sync, 1, 0, 0, NULL))
++      return jm_report_error("transfer-source");
++   if (drmSyncobjSignal(dev->drm_fd, &syncobj, 1))
++      return jm_report_error("transfer-target");
+    return VK_SUCCESS;
+ }
+@@ -360,5 +376,5 @@
+
+          if (pan_kmod_ioctl(dev->drm_fd, DRM_IOCTL_SYNCOBJ_RESET, &objs))
+-            return VK_ERROR_UNKNOWN;
++            return jm_report_error("event-reset");
+          break;
+       }
+@@ -482,5 +498,5 @@
+                             os_time_get_absolute_timeout(1000000000ULL),
+                             DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL, NULL))
+-            return VK_ERROR_UNKNOWN;
++            return jm_report_error("batch-wait");
+
+          VkResult result = panvk_queue_submit_batch(queue, cmdbuf, batch, bos,
+@@ -499,5 +515,5 @@
+                       os_time_get_absolute_timeout(1000000000ULL),
+                       DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL, NULL))
+-      return VK_ERROR_UNKNOWN;
++      return jm_report_error("empty-wait");
+
+    /* Transfer the out fence to signal semaphores */
+@@ -593,4 +609,4 @@
+    int ret = drmSyncobjWait(dev->drm_fd, &queue->sync, 1, INT64_MAX,
+                             DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL, NULL);
+-   return ret ? VK_ERROR_UNKNOWN : VK_SUCCESS;
+-}
++   return ret ? jm_report_error("idle") : VK_SUCCESS;
++}
+--- a/src/vulkan/runtime/vk_log.c
++++ b/src/vulkan/runtime/vk_log.c
+@@ -34,4 +34,7 @@
+ #include "util/ralloc.h"
+ #include "util/log.h"
++#include <errno.h>
++#include <string.h>
++#include <unistd.h>
+
+ static struct vk_device *
+@@ -300,4 +303,15 @@
+             const char *format, va_list va)
+ {
++   if (error == VK_ERROR_UNKNOWN) {
++      const int saved = errno;
++      static unsigned reports;
++      extern void native_mali_log(const char *fmt, ...);
++      if (__atomic_fetch_add(&reports, 1, __ATOMIC_RELAXED) < 64) {
++         const char *base = file ? strrchr(file, '/') : NULL;
++         native_mali_log("vk-error pid=%d site=%s:%d errno=%d", getpid(),
++                         base ? base + 1 : (file ? file : "unknown"), line, saved);
++      }
++      errno = saved;
++   }
+    struct vk_object_base *object = (struct vk_object_base *)_obj;
+    struct vk_instance *instance = vk_object_to_instance(object);
