@@ -1,0 +1,19 @@
+--- a/src/vulkan/runtime/meson.build
++++ b/src/vulkan/runtime/meson.build
+@@ -58,4 +58,6 @@
+   vulkan_lite_runtime_files += files('vk_drm_syncobj.c')
+   vulkan_lite_runtime_deps += dep_libdrm
++elif host_machine.system() == 'darwin'
++  vulkan_lite_runtime_files += files('vk_drm_syncobj.c')
+ endif
+
+--- a/src/vulkan/runtime/vk_drm_syncobj.c
++++ b/src/vulkan/runtime/vk_drm_syncobj.c
+@@ -679,7 +679,3 @@
+       .reset_many = vk_drm_syncobj_reset_many,
+       .move = vk_drm_syncobj_move,
+-      .import_opaque_fd = vk_drm_syncobj_import_opaque_fd,
+-      .export_opaque_fd = vk_drm_syncobj_export_opaque_fd,
+-      .import_sync_file = vk_drm_syncobj_import_sync_file,
+-      .export_sync_file = vk_drm_syncobj_export_sync_file,
+    };

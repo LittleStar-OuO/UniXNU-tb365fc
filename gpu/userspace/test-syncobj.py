@@ -98,6 +98,20 @@ static void tick(void) {
     now += 1000000;
     if (later) { drmSyncobjSignal(0, &later, 1); later = 0; }
 }
+static int split_table_round(void) {
+    struct panvk_device dev = {0};
+    struct panvk_gpu_queue queue = {.vk.base.device = &dev, .sync = syncobj_alloc(true)};
+    struct mali_syncobj loader[MALI_MAX_SYNCOBJ] = {0};
+    uint32_t target = g_syncobj_next;
+    loader[target - 1].used = true;
+    CHECK(!syncobj_of(target));
+    CHECK(panvk_queue_transfer_sync(&queue, target) == VK_ERROR_UNKNOWN && errno == EINVAL);
+    CHECK(!loader[target - 1].signaled);
+    CHECK(syncobj_alloc(false) == target);
+    CHECK(panvk_queue_transfer_sync(&queue, target) == VK_SUCCESS);
+    CHECK(syncobj_of(target)->signaled && !loader[target - 1].signaled);
+    return 0;
+}
 static int queue_round(void) {
     struct test_bo samples = {.bo = 1};
     struct panvk_device dev = {.sample_positions = &samples};
@@ -147,6 +161,7 @@ static int queue_round(void) {
 int main(void) {
     for (int round = 0; round < 100; ++round) {
         memset(g_syncobjs, 0, sizeof(g_syncobjs));
+        CHECK(split_table_round() == 0);
         CHECK(queue_round() == 0);
         uint32_t h[2] = {syncobj_alloc(false), syncobj_alloc(true)}, first = 77;
         struct panvk_device device = {0};

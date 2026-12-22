@@ -16,6 +16,7 @@ def main():
     for name in ('mesa', 'sdk', 'drm-include', 'out'):
         parser.add_argument('--' + name, type=Path, required=True)
     parser.add_argument('--queue-error', action='store_true', help='Trace JM and runtime VK_ERROR_UNKNOWN sites')
+    parser.add_argument('--icd-sync', action='store_true', help='Keep Vulkan and JM sync objects in the same ICD')
     args = parser.parse_args()
     out = args.out.resolve()
     sdk = args.sdk.resolve(strict=True)
@@ -51,6 +52,14 @@ def main():
         }.items():
             if hashlib.sha256((src / path).read_bytes()).hexdigest() != digest:
                 raise SystemExit(f'Diagnostic source mismatch: {path}')
+    if args.icd_sync:
+        subprocess.run(['git', 'apply', '--no-index', HERE / 'icd-sync.patch'], cwd=src, check=True)
+        for path, digest in {
+            'src/vulkan/runtime/meson.build': '31d06e41eb53451ff640b9e8bf04895e8fbdaa3dd3a2029f3f44cd84a61a33b9',
+            'src/vulkan/runtime/vk_drm_syncobj.c': 'edcf0301e979096260d50d2d5234cd5274f62d9f1216cb623176d1cfc701249c',
+        }.items():
+            if hashlib.sha256((src / path).read_bytes()).hexdigest() != digest:
+                raise SystemExit(f'Sync provider source mismatch: {path}')
     cross = out / 'ios.ini'
     cross.write_text(f"""[constants]
 flags = ['--target=arm64-apple-ios17.0', '-fuse-ld=lld-19', '-isysroot', '{sdk}', '-Wl,-platform_version,ios,17.0,17.0']
@@ -82,6 +91,14 @@ cpp_args = defines
     subprocess.run(['meson', 'setup', build, src, '--cross-file', cross, '--wrap-mode=nodownload',
                     *['-D' + opt for opt in opts]], check=True)
     subprocess.run(['ninja', '-C', build, '-j', '6', 'src/panfrost/vulkan/libvulkan_panfrost.dylib'], check=True)
+
+    if args.icd_sync:
+        library = build / 'src/panfrost/vulkan/libvulkan_panfrost.dylib'
+        symbols = subprocess.check_output(['llvm-nm-19', library], text=True).splitlines()
+        for name in ('vk_drm_syncobj_get_type', 'vk_drm_syncobj_finish', 'vk_drm_syncobj_copy_payloads',
+                     'drmSyncobjCreate', 'drmSyncobjSignal', 'drmSyncobjWait', 'drmSyncobjDestroy'):
+            if [line.split()[-2] for line in symbols if line.endswith(' _' + name)] != ['t']:
+                raise SystemExit(f'Expected one local ICD definition: {name}')
 
 
 if __name__ == '__main__':
