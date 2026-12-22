@@ -643,28 +643,116 @@
 
           /* If we want to read the descriptors back, we need to invalidate the
            * whole desc pool, otherwise we might end up with stale data. */
-@@ -287,6 +301,7 @@
+@@ -287,29 +301,18 @@
        pandecode_next_frame(dev->debug.decode_ctx);
 
     batch->issued = true;
+-}
+-
+-static void
++   return VK_SUCCESS;
++}
++
++static VkResult
+ panvk_queue_transfer_sync(struct panvk_gpu_queue *queue, uint32_t syncobj)
+ {
+    struct panvk_device *dev = to_panvk_device(queue->vk.base.device);
+-   ASSERTED int ret;
+-
+-   struct drm_syncobj_handle handle = {
+-      .handle = queue->sync,
+-      .flags = DRM_SYNCOBJ_HANDLE_TO_FD_FLAGS_EXPORT_SYNC_FILE,
+-      .fd = -1,
+-   };
+-
+-   ret = pan_kmod_ioctl(dev->drm_fd, DRM_IOCTL_SYNCOBJ_HANDLE_TO_FD, &handle);
+-   assert(!ret);
+-   assert(handle.fd >= 0);
+-
+-   handle.handle = syncobj;
+-   ret = pan_kmod_ioctl(dev->drm_fd, DRM_IOCTL_SYNCOBJ_FD_TO_HANDLE, &handle);
+-   assert(!ret);
+-
+-   close(handle.fd);
++   /* Darwin JM submits complete synchronously; a pending source cannot be exported as ready. */
++   if (drmSyncobjWait(dev->drm_fd, &queue->sync, 1, 0, 0, NULL) ||
++       drmSyncobjSignal(dev->drm_fd, &syncobj, 1))
++      return VK_ERROR_UNKNOWN;
 +   return VK_SUCCESS;
  }
 
  static void
-@@ -468,8 +483,10 @@
+@@ -333,7 +336,7 @@
+    }
+ }
+
+-static void
++static VkResult
+ panvk_signal_event_syncobjs(struct panvk_gpu_queue *queue,
+                             struct panvk_batch *batch)
+ {
+@@ -342,7 +345,9 @@
+    util_dynarray_foreach(&batch->event_ops, struct panvk_cmd_event_op, op) {
+       switch (op->type) {
+       case PANVK_EVENT_OP_SET: {
+-         panvk_queue_transfer_sync(queue, op->event->syncobj);
++         VkResult result = panvk_queue_transfer_sync(queue, op->event->syncobj);
++         if (result != VK_SUCCESS)
++            return result;
+          break;
+       }
+       case PANVK_EVENT_OP_RESET: {
+@@ -352,9 +357,8 @@
+             .handles = (uint64_t)(uintptr_t)&event->syncobj,
+             .count_handles = 1};
+
+-         ASSERTED int ret = pan_kmod_ioctl(dev->drm_fd,
+-                                  DRM_IOCTL_SYNCOBJ_RESET, &objs);
+-         assert(!ret);
++         if (pan_kmod_ioctl(dev->drm_fd, DRM_IOCTL_SYNCOBJ_RESET, &objs))
++            return VK_ERROR_UNKNOWN;
+          break;
+       }
+       case PANVK_EVENT_OP_WAIT:
+@@ -364,6 +368,7 @@
+          UNREACHABLE("bad panvk_cmd_event_op type\n");
+       }
+    }
++   return VK_SUCCESS;
+ }
+
+ VkResult
+@@ -468,10 +473,14 @@
 
           panvk_add_wait_event_syncobjs(batch, in_fences, &nr_in_fences);
 
 -         panvk_queue_submit_batch(queue, cmdbuf, batch, bos, nr_bos, in_fences,
 -                                  nr_in_fences);
+-
+-         panvk_signal_event_syncobjs(queue, batch);
 +         VkResult result = panvk_queue_submit_batch(queue, cmdbuf, batch, bos,
 +                                                    nr_bos, in_fences, nr_in_fences);
 +         if (result != VK_SUCCESS)
 +            return result;
-
-          panvk_signal_event_syncobjs(queue, batch);
++
++         result = panvk_signal_event_syncobjs(queue, batch);
++         if (result != VK_SUCCESS)
++            return result;
        }
-@@ -563,10 +580,7 @@
+    }
+
+@@ -481,7 +490,9 @@
+       struct vk_drm_syncobj *syncobj =
+          vk_sync_as_drm_syncobj(submit->signals[i].sync);
+
+-      panvk_queue_transfer_sync(queue, syncobj->syncobj);
++      VkResult result = panvk_queue_transfer_sync(queue, syncobj->syncobj);
++      if (result != VK_SUCCESS)
++         return result;
+    }
+
+    return VK_SUCCESS;
+@@ -563,10 +574,7 @@
        return VK_ERROR_DEVICE_LOST;
     }
 

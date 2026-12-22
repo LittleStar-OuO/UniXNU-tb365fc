@@ -81,6 +81,18 @@ code += section('    if (_IOC_NR(request) == SHIM_IOC_NR(DRM_IOCTL_SYNCOBJ_WAIT)
 code += r'''
     return -1;
 }
+typedef int VkResult;
+#define pan_kmod_ioctl dispatch
+#define UNREACHABLE(msg) abort()
+enum { PANVK_EVENT_OP_SET, PANVK_EVENT_OP_RESET, PANVK_EVENT_OP_WAIT };
+struct panvk_event { uint32_t syncobj; };
+struct panvk_cmd_event_op { unsigned type; struct panvk_event *event; };
+struct panvk_batch { struct panvk_cmd_event_op event_ops[1]; };
+#define util_dynarray_foreach(a, type, op) for (type *op = *(a); op != *(a) + 1; ++op)
+'''
+code += queue[queue.index('static VkResult\npanvk_queue_transfer_sync('):queue.index('static void\npanvk_add_wait_event_syncobjs(')]
+code += queue[queue.index('static VkResult\npanvk_signal_event_syncobjs('):queue.index('VkResult\npanvk_per_arch(gpu_queue_submit)(')]
+code += r'''
 static uint32_t later;
 static void tick(void) {
     now += 1000000;
@@ -98,6 +110,19 @@ int main(void) {
         device.vk = false;
         queue.sync = MALI_MAX_SYNCOBJ + 1;
         CHECK(QueueWaitIdle(&queue) == VK_ERROR_UNKNOWN);
+        queue.sync = h[0];
+        struct panvk_event event = {.syncobj = h[1]};
+        struct panvk_batch batch = {.event_ops = {{PANVK_EVENT_OP_RESET, &event}}};
+        CHECK(panvk_signal_event_syncobjs(&queue,&batch) == VK_SUCCESS && !syncobj_of(h[1])->signaled);
+        batch.event_ops[0].type = PANVK_EVENT_OP_SET;
+        CHECK(panvk_signal_event_syncobjs(&queue,&batch) == VK_ERROR_UNKNOWN && !syncobj_of(h[1])->signaled);
+        CHECK(drmSyncobjSignal(0,h,1) == 0);
+        CHECK(panvk_signal_event_syncobjs(&queue,&batch) == VK_SUCCESS && syncobj_of(h[1])->signaled);
+        event.syncobj = MALI_MAX_SYNCOBJ + 1;
+        CHECK(panvk_signal_event_syncobjs(&queue,&batch) == VK_ERROR_UNKNOWN);
+        batch.event_ops[0].type = PANVK_EVENT_OP_RESET;
+        CHECK(panvk_signal_event_syncobjs(&queue,&batch) == VK_ERROR_UNKNOWN);
+        CHECK(drmSyncobjReset(0,h,1) == 0);
         now = 5000000;
         CHECK(drmSyncobjWait(0,h,2,0,DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL,&first) != 0 && errno == ETIME);
         CHECK(drmSyncobjWait(0,h,2,0,0,&first) == 0 && first == 1);

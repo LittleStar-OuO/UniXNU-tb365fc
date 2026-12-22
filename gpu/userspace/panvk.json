@@ -3,6 +3,6 @@
   "src/panfrost/vulkan/panvk_image.c": "9f59b67aeb2e914f9458ee0c0004deb52a99d81728575b9fe2f140d8b14aa0fc",
   "src/panfrost/vulkan/panvk_vX_cmd_meta.c": "d680a3d741116596f61ff933b3e7ffa5dbc6582937a882c919a272087b03c0b3",
   "src/panfrost/vulkan/native_drm_darwin.c": "ae6276fce06833d9de9620554570c7e53cc4fa55ec3ee87a9c01a44753366b65",
-  "src/panfrost/vulkan/jm/panvk_vX_gpu_queue.c": "293f284fea5c9f224d07c9745ca43331d0cddb4c9bc19da1477b7bdbce802803",
+  "src/panfrost/vulkan/jm/panvk_vX_gpu_queue.c": "cc897c953eddd894e95bb947f93ccb4a73c41e63aeae9ae2004c5a923f55003a",
   "src/vulkan/runtime/vk_queue.c": "d35ba1ceec3c5d0a7b595c9ce335cf03e78f12f0cb76ad4390b7a49f37221c50"
 }
