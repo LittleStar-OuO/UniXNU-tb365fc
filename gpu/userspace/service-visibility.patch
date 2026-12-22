@@ -1,0 +1,77 @@
+--- a/NativeMaliMetalPlugin.mm
++++ b/NativeMaliMetalPlugin.mm
+@@ -2022,4 +2022,60 @@
+ }
+
++static void reportServiceVisibility() {
++    NSFileManager *fm = NSFileManager.defaultManager;
++    for (NSString *root in @[@"/System/Library/LaunchDaemons", @"/System/Library/LaunchAgents"]) {
++        NSError *error = nil;
++        NSArray *files = [fm contentsOfDirectoryAtPath:root error:&error];
++        unsigned icons = 0, readable = 0, disabled = 0, controls = 0;
++        for (NSString *file in files) {
++            NSString *name = file.lowercaseString;
++            if ([name containsString:@"chronod"] || [name containsString:@"springboard"]) ++controls;
++            if (![name containsString:@"iconservices"] || ![name hasSuffix:@".plist"]) continue;
++            ++icons;
++            NSDictionary *job = [NSDictionary dictionaryWithContentsOfFile:[root stringByAppendingPathComponent:file]];
++            if ([job[@"Label"] isKindOfClass:NSString.class]) ++readable;
++            if ([job[@"Disabled"] boolValue]) ++disabled;
++        }
++        mlog("svc-dir %s err=%ld entries=%lu icon=%u labels=%u disabled=%u controls=%u",
++             root.lastPathComponent.UTF8String, (long)error.code, (unsigned long)files.count, icons, readable, disabled, controls);
++    }
++    Class cls = NSClassFromString(@"LSPlugInKitProxy");
++    SEL lookup = NSSelectorFromString(@"pluginKitProxyForIdentifier:");
++    SEL url = NSSelectorFromString(@"bundleURL");
++    auto query = (id(*)(id,SEL,id))objc_msgSend;
++    auto get = (id(*)(id,SEL))objc_msgSend;
++    bool available = [cls respondsToSelector:lookup];
++    int negative = available ? (query(cls, lookup, @"invalid.example.tb365fc.diag940.missing") != nil) : -1;
++    NSError *error = nil;
++    NSArray *apps = [fm contentsOfDirectoryAtPath:@"/Applications" error:&error];
++    unsigned seen = 0, checked = 0, matched = 0, unreadable = 0, denied = 0;
++    for (NSString *app in apps) @autoreleasepool {
++        if (![app hasSuffix:@".app"]) continue;
++        NSString *dir = [[@"/Applications" stringByAppendingPathComponent:app] stringByAppendingPathComponent:@"PlugIns"];
++        NSError *sub = nil;
++        NSArray *items = [fm contentsOfDirectoryAtPath:dir error:&sub];
++        if (!items && sub.code != NSFileReadNoSuchFileError) ++denied;
++        for (NSString *item in items) {
++            if (![item hasSuffix:@".appex"]) continue;
++            NSString *path = [dir stringByAppendingPathComponent:item];
++            NSDictionary *meta = [NSDictionary dictionaryWithContentsOfFile:[path stringByAppendingPathComponent:@"Info.plist"]];
++            if (!meta) { ++unreadable; continue; }
++            NSString *point = meta[@"NSExtension"][@"NSExtensionPointIdentifier"] ?: meta[@"EXAppExtensionAttributes"][@"EXExtensionPointIdentifier"];
++            if (![point isEqual:@"com.apple.widgetkit-extension"]) continue;
++            ++seen;
++            NSString *identifier = meta[@"CFBundleIdentifier"];
++            if (!available || !identifier.length || checked >= 32) continue;
++            ++checked;
++            id proxy = query(cls, lookup, identifier);
++            if (![proxy respondsToSelector:url]) continue;
++            NSURL *found = get(proxy, url);
++            if ([found isKindOfClass:NSURL.class] && found.isFileURL &&
++                [found.path.stringByStandardizingPath isEqual:path.stringByStandardizingPath]) ++matched;
++        }
++    }
++    mlog("svc-widget err=%ld appsDir=%lu denied=%u unreadable=%u seen=%u checked=%u matched=%u negative=%d",
++         (long)error.code, (unsigned long)apps.count, denied, unreadable, seen, checked, matched, negative);
++}
++
+ void *memoryThread(void *) {
+     static std::atomic<int> launch{-1};
+@@ -2028,4 +2084,13 @@
+     static std::atomic<int> second{-1},reopen{-1};
+     static std::atomic<unsigned long long> queued[10]{},answered[10]{},start[3]{},call[3]{},finish[3]{};
++    if (spring && now < 585000000000ull) {
++        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 585000000000ull-now), dispatch_get_global_queue(QOS_CLASS_UTILITY,0), ^{
++            @autoreleasepool {
++                mlog("svc-reopen start=%llu call=%llu finish=%llu result=%d", start[2].load(), call[2].load(), finish[2].load(), reopen.load());
++                @try { reportServiceVisibility(); }
++                @catch (NSException *exception) { mlog("svc-visibility exception"); }
++            }
++        });
++    }
+     if(spring && now<400000000000ull) for(unsigned j=0;j<10;++j) {
+         const uint64_t due=(400ull+10*j)*1000000000ull;

@@ -117,6 +117,7 @@ python3 -I "$D/scripts/build-diagnostic.py" --framework . --out "$DIAG" --kernel
 - 1191 在 1190 参数上追加 `--diag868-color`，复现实验性 v9 颜色访问声明。来源为固定 MaliMetal 的 `mesa-patches/v9-jm/0006-panvk-v9-color-access.patch`。默认关闭，深度和模板能力不变；不代表有序读写已验证。
 - `build-panvk.py --icd-sync --queue-error` 构建 1190 对照：将 Mesa 的 `vk_drm_syncobj.c` 链入 ICD，并用 `llvm-nm-19` 检查关键同步符号均为本地定义。不向 Vulkan 宣告外部同步文件导入导出。不可直接复用旧加载器或信任包。
 - `build-panvk.py --queue-error` 可定位 JM 与 Vulkan 运行时返回 `VK_ERROR_UNKNOWN` 的位置。错误码快照只作辅助，不能单凭 errno 归因。必须重新生成对应加载器、插件和信任包。
+- `build-metal.py --service-visibility` 保留 GOP 错误日志，在 SpringBoard 约 585 秒时采集设置重开结果、服务配置和 WidgetKit 扩展路径匹配计数，不与其他 Metal 探针参数组合。目录不可读、接口不可用或未收到日志均不得判为无服务。
 - `build-metal.py` 的 `--gop-error`（显示复制失败的 Metal 回执）、`--fetch-error`（绘制读取颜色附件被拒绝的具体原因）和 `--diag1179` 三选一，也可全部省略。诊断不改变成功判据。
 - `build-metal.py --diag1179` 在校验 1168 源后应用 1024 点采样修正，不传该参数保留原构建。重新生成插件和 owner 包，不能只更换其中之一。
 - 板级 XNU 补丁依赖 UFS `9e24cf3`。只有 `sheng-gpu-addon=1` 时才安装；`gpu-addon-lba=2605056` 只允许读取 10 GiB `unixnu` 分区的 `[2605056,2613248)` 4 KiB 块。未指定 LBA 时保留 RAM 载荷来源。常规参数不自动启用诊断插件。`ngpu-exec=1` 需要插件安装成功并验证联合挂载可见。旧 1178 的 Data 种子不是 Android userdata，也不提交到仓库。
