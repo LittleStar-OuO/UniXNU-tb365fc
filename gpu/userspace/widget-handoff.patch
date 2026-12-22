@@ -1,0 +1,54 @@
+--- a/NativeBridgeMetalFrontend.mm
++++ b/NativeBridgeMetalFrontend.mm
+@@ -311,4 +311,38 @@
+ // last commits with what each held and how long the GPU took (commit to completion).
+ static uint64_t nowUs() {return clock_gettime_nsec_np(CLOCK_UPTIME_RAW)/1000;}
++static void widgetHandoff(IOSurfaceRef surface, bool output, const uint8_t *pixels, size_t length, size_t stride) {
++ static const char role = !strcmp(getprogname(),"WidgetRenderer_Default") ? 'W' :
++                          !strcmp(getprogname(),"SpringBoard") ? 'S' : !strcmp(getprogname(),"backboardd") ? 'B' : '-';
++ if (!surface || role=='-' || output!=(role=='W')) return;
++ const size_t w=IOSurfaceGetWidth(surface),h=IOSurfaceGetHeight(surface);
++ if (!((w==256 && h==256) || (w==544 && (h==256 || h==544)))) return;
++ const uint64_t tick=nowUs();
++ if (!output && (tick<495000000 || tick>=548000000)) return;
++ static std::atomic<unsigned> count{0};
++ static char records[64][160];
++ const unsigned i=count.fetch_add(1,std::memory_order_relaxed);
++ if (i>=64) return;
++ const uint32_t fmt=IOSurfaceGetPixelFormat(surface),seed=IOSurfaceGetSeed(surface);
++ unsigned n=0,white=0,transparent=0;
++ if (output && pixels && fmt==0x42475241 && stride==IOSurfaceGetBytesPerRow(surface) &&
++     w<=stride/4 && h<=length/stride) {
++  for (size_t y=0;y<h;y+=1+(h-1)/128) for (size_t x=0;x<w;x+=1+(w-1)/128) {
++   uint32_t v;
++   memcpy(&v,pixels+y*stride+x*4,4);
++   ++n;white+=v==0xffffffffu;transparent+=(v>>24)==0;
++  }
++ }
++ snprintf(records[i],sizeof records[i],"wh role=%c pid=%d i=%u t=%llu id=%u seed=%u size=%zux%zu fmt=%x n=%u white=%u clear=%u",
++          role,getpid(),i,(unsigned long long)tick,IOSurfaceGetID(surface),seed,w,h,fmt,n,white,transparent);
++ const int64_t delay=tick<580000000 ? (580000000-tick)*1000 : 0;
++ dispatch_after(dispatch_time(DISPATCH_TIME_NOW,delay),dispatch_get_global_queue(QOS_CLASS_UTILITY,0),^{
++  native_bridge_metal_klog_raw(records[i]);
++  if (i==0) {
++   char summary[96];
++   snprintf(summary,sizeof summary,"wh-count role=%c pid=%d seen=%u cap=64",role,getpid(),count.load());
++   native_bridge_metal_klog_raw(summary);
++  }
++ });
++}
+ struct Timed {std::atomic<uint64_t> count{0},total{0},slowest{0};
+  void add(uint64_t began){const uint64_t took=nowUs()-began;count++;total+=took;uint64_t seen=slowest.load();while(took>seen && !slowest.compare_exchange_weak(seen,took)){}}};
+@@ -2763,4 +2797,5 @@
+   }
+  }
++ if(texture && stage==2)widgetHandoff([(NBTexture *)texture surface],false,nullptr,0,0);
+  if(texture && gWatchSources)[_commandBuffer watchTexture:(NBTexture *)texture];
+  ENCODE([self check:nmb_encoder_set_texture(self->_handle,stage,texture?[(NBTexture *)texture handle]:nullptr,(uint32_t)index) what:"setTexture"]);
+@@ -3932,4 +3967,6 @@
+     }
+    }
++   if(drawn && !t.offset && w==IOSurfaceGetWidth(t.surface) && h==IOSurfaceGetHeight(t.surface))
++    widgetHandoff(t.surface,true,dst,length,row);
+    const auto probeStart=nowUs();
+    // What the surface now holds, as the display will read it: whole-surface nonzero statistics a few times.

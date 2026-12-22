@@ -36,6 +36,7 @@ def main():
     for name in ('metal', 'm2v', 'mesa', 'mali', 'sdk', 'out'):
         parser.add_argument('--' + name, type=Path, required=True)
     probe = parser.add_mutually_exclusive_group()
+    probe.add_argument('--widget-handoff', action='store_true', help='Correlate widget writebacks and fragment texture bindings')
     probe.add_argument('--service-visibility', action='store_true', help='Sample service metadata after the UI sequence, retaining GOP errors')
     probe.add_argument('--fetch-error', action='store_true', help='Distinguish rejected framebuffer fetch inputs')
     probe.add_argument('--gop-error', action='store_true', help='Log Metal failure details for the first 32 failed scanout copies')
@@ -66,12 +67,15 @@ def main():
     if args.fetch_error:
         subprocess.run(['git', 'apply', '--no-index', HERE / 'fetch-error.patch'], cwd=m2v, check=True)
         verify(m2v / 'crates/metal2vulkan-runtime/src/render.rs', '1eab632e98807479610b198eee657dfcd2b470a5339d9d6e636ed1dfb794bde3')
-    if args.gop_error or args.service_visibility:
+    if args.gop_error or args.service_visibility or args.widget_handoff:
         subprocess.run(['git', 'apply', '--no-index', HERE / 'gop-error.patch'], cwd=src, check=True)
         verify(src / 'NativeMaliMetalPlugin.mm', 'e484afb64dff52d46568e5b5e9d9a6bcf74242e56f54790392a009dc214f433b')
     if args.service_visibility:
         subprocess.run(['git', 'apply', '--no-index', HERE / 'service-visibility.patch'], cwd=src, check=True)
         verify(src / 'NativeMaliMetalPlugin.mm', '9ccc64464a9f49618e9963bdf825dc87347ee57bfc274d4a1ea4a3d61df5ca26')
+    if args.widget_handoff:
+        subprocess.run(['git', 'apply', '--no-index', HERE / 'widget-handoff.patch'], cwd=src / 'frontend', check=True)
+        verify(src / 'frontend/NativeBridgeMetalFrontend.mm', '458e9d9d5dc54083d46580a048d91e429ba97f51f75d295f4617a7a793e9082b')
     (bridge / 'src').mkdir(parents=True)
     for name in ('NativeMetalBridge.rs', 'NativeMetalObjects.rs', 'scanout_convert.ll'):
         shutil.copyfile(src / 'bridge' / name, bridge / 'src' / name)
