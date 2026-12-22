@@ -35,7 +35,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ('metal', 'm2v', 'mesa', 'mali', 'sdk', 'out'):
         parser.add_argument('--' + name, type=Path, required=True)
-    parser.add_argument('--diag1179', action='store_true', help='Use the 1024-point delayed readback probe')
+    probe = parser.add_mutually_exclusive_group()
+    probe.add_argument('--gop-error', action='store_true', help='Log Metal failure details for the first 32 failed scanout copies')
+    probe.add_argument('--diag1179', action='store_true', help='Use the 1024-point delayed readback probe')
     args = parser.parse_args()
     sdk = args.sdk.resolve(strict=True)
     header = args.mali.resolve(strict=True) / 'mali_uapi.h'
@@ -59,6 +61,9 @@ def main():
         patch = HERE.parents[1] / 'patches/diag1179/sampling.patch'
         subprocess.run(['git', 'apply', '--no-index', patch], cwd=src, check=True)
         verify(src / 'NativeMaliMetalPlugin.mm', '164b6a42a9c6d17da0ccdc2934d9db900bc1c3e6fb8caebfb2891aa6cb0c8e20')
+    if args.gop_error:
+        subprocess.run(['git', 'apply', '--no-index', HERE / 'gop-error.patch'], cwd=src, check=True)
+        verify(src / 'NativeMaliMetalPlugin.mm', 'e484afb64dff52d46568e5b5e9d9a6bcf74242e56f54790392a009dc214f433b')
     (bridge / 'src').mkdir(parents=True)
     for name in ('NativeMetalBridge.rs', 'NativeMetalObjects.rs', 'scanout_convert.ll'):
         shutil.copyfile(src / 'bridge' / name, bridge / 'src' / name)

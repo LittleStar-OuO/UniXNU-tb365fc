@@ -1,0 +1,19 @@
+--- a/NativeMaliMetalPlugin.mm
++++ b/NativeMaliMetalPlugin.mm
+@@ -2607,5 +2607,15 @@
+                 [commands waitUntilCompleted];
+                 const uint64_t e3 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+-                status = commands.status == MTLCommandBufferStatusCompleted ? 0 : 2;
++                const MTLCommandBufferStatus metalStatus = commands.status;
++                status = metalStatus == MTLCommandBufferStatusCompleted ? 0 : 2;
++                if (status) {
++                    static unsigned reports;
++                    if (reports++ < 32) {
++                        NSError *failure = commands.error;
++                        mlog("gop-error pid=%d seq=%llu metal=%lu code=%ld grid=%u detail=%.96s",
++                             getpid(), (unsigned long long)swap.sequence, (unsigned long)metalStatus,
++                             (long)failure.code, (unsigned)grid, failure.localizedDescription.UTF8String ?: "unavailable");
++                    }
++                }
+                 if (!status && grid) {
+                     unsigned diff=0, bands=0, srcBlack=0, dstBlack=0;
