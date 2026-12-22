@@ -72,7 +72,7 @@ def main():
         verify(src / 'NativeMaliMetalPlugin.mm', 'e484afb64dff52d46568e5b5e9d9a6bcf74242e56f54790392a009dc214f433b')
     if args.service_visibility:
         subprocess.run(['git', 'apply', '--no-index', HERE / 'service-visibility.patch'], cwd=src, check=True)
-        verify(src / 'NativeMaliMetalPlugin.mm', '220aa88a9b1560ac024b9d44d4f88d6c86bd5837a8431fc3dc76b15a24ab778e')
+        verify(src / 'NativeMaliMetalPlugin.mm', 'c127dca80c4b4ed3e5827241b8924b50bdf17f3382b7163155cb0d854a4c8115')
     if args.widget_handoff:
         subprocess.run(['git', 'apply', '--no-index', HERE / 'widget-handoff.patch'], cwd=src / 'frontend', check=True)
         verify(src / 'frontend/NativeBridgeMetalFrontend.mm', 'c91d0ce1be6fc4bfffe91d78ab59bf0fd4c55b3548ea7ec0f25210908030c847')
