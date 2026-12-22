@@ -588,16 +588,19 @@
          points[i] = s ? s->point : 0;
 --- a/src/panfrost/vulkan/jm/panvk_vX_gpu_queue.c
 +++ b/src/panfrost/vulkan/jm/panvk_vX_gpu_queue.c
-@@ -31,7 +31,7 @@
+@@ -30,8 +30,9 @@
+ #include "drm-uapi/panfrost_drm.h"
 
  #include "pan_encoder.h"
-
+-
 -static void
++#include "util/os_time.h"
++
 +static VkResult
  panvk_queue_submit_batch(struct panvk_gpu_queue *queue,
                           struct panvk_cmd_buffer *cmdbuf,
                           struct panvk_batch *batch, uint32_t *bos,
-@@ -107,7 +107,13 @@
+@@ -107,7 +108,13 @@
        };
 
        ret = pan_kmod_ioctl(dev->drm_fd, DRM_IOCTL_PANFROST_SUBMIT, &submit);
@@ -612,7 +615,7 @@
 
        {
           /* diag676/682/683: did the MALLOC_VERTEX bin anything? The kernel's submit is synchronous, so the
-@@ -220,7 +226,8 @@
+@@ -220,7 +227,8 @@
        if (PANVK_DEBUG(TRACE) || PANVK_DEBUG(SYNC)) {
           ret = drmSyncobjWait(dev->drm_fd, &submit.out_sync, 1, INT64_MAX, 0,
                                NULL);
@@ -622,7 +625,7 @@
 
           /* If we want to read the descriptors back, we need to invalidate the
            * whole desc pool, otherwise we might end up with stale data. */
-@@ -259,11 +266,18 @@
+@@ -259,11 +267,18 @@
        }
 
        ret = pan_kmod_ioctl(dev->drm_fd, DRM_IOCTL_PANFROST_SUBMIT, &submit);
@@ -643,7 +646,7 @@
 
           /* If we want to read the descriptors back, we need to invalidate the
            * whole desc pool, otherwise we might end up with stale data. */
-@@ -287,29 +301,18 @@
+@@ -287,29 +302,18 @@
        pandecode_next_frame(dev->debug.decode_ctx);
 
     batch->issued = true;
@@ -682,7 +685,7 @@
  }
 
  static void
-@@ -333,7 +336,7 @@
+@@ -333,7 +337,7 @@
     }
  }
 
@@ -691,7 +694,7 @@
  panvk_signal_event_syncobjs(struct panvk_gpu_queue *queue,
                              struct panvk_batch *batch)
  {
-@@ -342,7 +345,9 @@
+@@ -342,7 +346,9 @@
     util_dynarray_foreach(&batch->event_ops, struct panvk_cmd_event_op, op) {
        switch (op->type) {
        case PANVK_EVENT_OP_SET: {
@@ -702,7 +705,7 @@
           break;
        }
        case PANVK_EVENT_OP_RESET: {
-@@ -352,9 +357,8 @@
+@@ -352,9 +358,8 @@
              .handles = (uint64_t)(uintptr_t)&event->syncobj,
              .count_handles = 1};
 
@@ -714,7 +717,7 @@
           break;
        }
        case PANVK_EVENT_OP_WAIT:
-@@ -364,6 +368,7 @@
+@@ -364,6 +369,7 @@
           UNREACHABLE("bad panvk_cmd_event_op type\n");
        }
     }
@@ -722,7 +725,15 @@
  }
 
  VkResult
-@@ -468,10 +473,14 @@
+@@ -395,6 +401,7 @@
+       semaphores[i + 1] = syncobj->syncobj;
+    }
+
++   bool visited_batch = false;
+    for (uint32_t j = 0; j < submit->command_buffer_count; ++j) {
+       struct panvk_cmd_buffer *cmdbuf =
+          container_of(submit->command_buffers[j], struct panvk_cmd_buffer, vk);
+@@ -468,12 +475,30 @@
 
           panvk_add_wait_event_syncobjs(batch, in_fences, &nr_in_fences);
 
@@ -730,6 +741,16 @@
 -                                  nr_in_fences);
 -
 -         panvk_signal_event_syncobjs(queue, batch);
+-      }
+-   }
++         visited_batch = true;
++         /* Without a hardware job no submit ioctl consumes these fences. */
++         if (!batch->vtc_jc.first_job && !batch->frag_jc.first_job &&
++             drmSyncobjWait(dev->drm_fd, in_fences, nr_in_fences,
++                            os_time_get_absolute_timeout(1000000000ULL),
++                            DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL, NULL))
++            return VK_ERROR_UNKNOWN;
++
 +         VkResult result = panvk_queue_submit_batch(queue, cmdbuf, batch, bos,
 +                                                    nr_bos, in_fences, nr_in_fences);
 +         if (result != VK_SUCCESS)
@@ -738,10 +759,18 @@
 +         result = panvk_signal_event_syncobjs(queue, batch);
 +         if (result != VK_SUCCESS)
 +            return result;
-       }
-    }
++      }
++   }
++
++   if (!visited_batch &&
++       drmSyncobjWait(dev->drm_fd, semaphores, nr_semaphores,
++                      os_time_get_absolute_timeout(1000000000ULL),
++                      DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL, NULL))
++      return VK_ERROR_UNKNOWN;
 
-@@ -481,7 +490,9 @@
+    /* Transfer the out fence to signal semaphores */
+    for (unsigned i = 0; i < submit->signal_count; i++) {
+@@ -481,7 +506,9 @@
        struct vk_drm_syncobj *syncobj =
           vk_sync_as_drm_syncobj(submit->signals[i].sync);
 
@@ -752,7 +781,7 @@
     }
 
     return VK_SUCCESS;
-@@ -563,10 +574,7 @@
+@@ -563,10 +590,7 @@
        return VK_ERROR_DEVICE_LOST;
     }
 

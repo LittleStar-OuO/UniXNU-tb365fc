@@ -28,6 +28,7 @@ code = r'''
 static uint64_t now;
 static uint64_t clock_gettime_nsec_np(int clock) { return now; }
 static void tick(void);
+static int64_t os_time_get_absolute_timeout(uint64_t delta) { return now + delta; }
 #define CLOCK_UPTIME_RAW CLOCK_MONOTONIC
 #define KERN_SUCCESS 0
 #define native_mali_log(...) ((void)0)
@@ -35,13 +36,14 @@ static void tick(void);
 typedef int kern_return_t;
 struct mali_conn { int conn; };
 static int rejected;
-static unsigned calls;
+static unsigned calls, fail_at;
 static size_t reply_bytes;
 #define KERN_FAILURE 5
 struct mali_bo { uint64_t va; };
 static struct mali_bo *bo_by_handle(uint32_t h) { return NULL; }
 static int IOConnectCallStructMethod(int conn, uint32_t sel, const void *input, size_t n, void *out, size_t *size) {
     calls++;
+    if (calls == fail_at) return KERN_FAILURE;
     if (rejected) return rejected;
     *size = reply_bytes;
     if (reply_bytes >= sizeof(uint64_t)) ((MaliAbiSubmitReply *)out)->fence = 42;
@@ -67,16 +69,18 @@ code += r'''
 #define vk_device_is_lost(v) (*(v))
 #define u_printf_with_ctx(...) ((void)0)
 enum { VK_SUCCESS = 0, VK_ERROR_DEVICE_LOST = -4, VK_ERROR_UNKNOWN = -13 };
-struct panvk_device { bool vk; int drm_fd; };
-struct panvk_gpu_queue {
-    struct { struct { struct panvk_device *device; } base; struct { int mode; } submit; } vk;
-    uint32_t sync;
-};
+#include "jm-test-fixture.h"
 typedef struct panvk_gpu_queue *VkQueue;
 static int
 '''
 code += queue[start:queue.index('\n}', start) + 2] + '\n'
-code += 'static int dispatch(int fd, unsigned long request, void *arg) {\n'
+code += r'''
+static int dispatch(int fd, unsigned long request, void *arg) {
+    if (request == DRM_IOCTL_PANFROST_SUBMIT) {
+        struct mali_conn conn = {0};
+        return mali_ioctl_submit(&conn, arg);
+    }
+'''
 code += section('    if (_IOC_NR(request) == SHIM_IOC_NR(DRM_IOCTL_SYNCOBJ_WAIT)', '    if (_IOC_NR(request) == SHIM_IOC_NR(DRM_IOCTL_SYNCOBJ_HANDLE_TO_FD)')
 code += r'''
     return -1;
@@ -84,23 +88,64 @@ code += r'''
 typedef int VkResult;
 #define pan_kmod_ioctl dispatch
 #define UNREACHABLE(msg) abort()
-enum { PANVK_EVENT_OP_SET, PANVK_EVENT_OP_RESET, PANVK_EVENT_OP_WAIT };
-struct panvk_event { uint32_t syncobj; };
-struct panvk_cmd_event_op { unsigned type; struct panvk_event *event; };
-struct panvk_batch { struct panvk_cmd_event_op event_ops[1]; };
-#define util_dynarray_foreach(a, type, op) for (type *op = *(a); op != *(a) + 1; ++op)
 '''
-code += queue[queue.index('static VkResult\npanvk_queue_transfer_sync('):queue.index('static void\npanvk_add_wait_event_syncobjs(')]
-code += queue[queue.index('static VkResult\npanvk_signal_event_syncobjs('):queue.index('VkResult\npanvk_per_arch(gpu_queue_submit)(')]
+code += queue[queue.index('static VkResult\npanvk_queue_submit_batch('):queue.index('VkResult\npanvk_per_arch(create_gpu_queue)(')]
 code += r'''
 static uint32_t later;
 static void tick(void) {
     now += 1000000;
     if (later) { drmSyncobjSignal(0, &later, 1); later = 0; }
 }
+static int queue_round(void) {
+    struct test_bo samples = {.bo = 1};
+    struct panvk_device dev = {.sample_positions = &samples};
+    struct panvk_gpu_queue queue = {.vk.base.device = &dev, .sync = syncobj_alloc(true)};
+    struct panvk_event event = {.syncobj = syncobj_alloc(false)};
+    struct vk_drm_syncobj done = {.syncobj = syncobj_alloc(false)};
+    struct test_sync signal = {.sync = &done};
+    struct panvk_cmd_buffer cmd = {0};
+    void *buffers[] = {&cmd.vk};
+    struct vk_queue_submit submit = {.command_buffer_count = 1, .command_buffers = buffers,
+                                     .signal_count = 1, .signals = &signal};
+    for (unsigned failure = 1; failure <= 3; ++failure) {
+        struct panvk_batch batch = {.event_ops = {{PANVK_EVENT_OP_SET, &event}},
+                                    .vtc_jc.first_job = 1, .frag_jc.first_job = 2};
+        cmd.batches = &batch;
+        calls = rejected = 0;
+        fail_at = failure;
+        reply_bytes = sizeof(MaliAbiSubmitReply);
+        bool success = failure == 3;
+        CHECK(gpu_queue_submit(&queue.vk, &submit) == (success ? VK_SUCCESS : VK_ERROR_UNKNOWN));
+        CHECK(calls == (success ? 2 : failure));
+        CHECK(batch.issued == success);
+        CHECK(syncobj_of(event.syncobj)->signaled == success);
+        CHECK(syncobj_of(done.syncobj)->signaled == success);
+    }
+    fail_at = calls = 0;
+    struct vk_drm_syncobj dependency = {.syncobj = syncobj_alloc(false)};
+    struct test_sync wait = {.sync = &dependency};
+    submit.wait_count = 1;
+    submit.waits = &wait;
+    struct panvk_batch empty = {.event_ops = {{PANVK_EVENT_OP_SET, &event}}};
+    for (unsigned mode = 0; mode < 3; ++mode) {
+        submit.command_buffer_count = mode != 0;
+        cmd.batches = mode == 2 ? &empty : NULL;
+        CHECK(drmSyncobjReset(0,&dependency.syncobj,1) == 0);
+        CHECK(drmSyncobjReset(0,&event.syncobj,1) == 0);
+        CHECK(drmSyncobjReset(0,&done.syncobj,1) == 0);
+        CHECK(gpu_queue_submit(&queue.vk, &submit) == VK_ERROR_UNKNOWN);
+        CHECK(!calls && !syncobj_of(done.syncobj)->signaled && !syncobj_of(event.syncobj)->signaled);
+        CHECK(drmSyncobjSignal(0,&dependency.syncobj,1) == 0);
+        CHECK(gpu_queue_submit(&queue.vk, &submit) == VK_SUCCESS);
+        CHECK(!calls && syncobj_of(done.syncobj)->signaled);
+        CHECK(syncobj_of(event.syncobj)->signaled == (mode == 2));
+    }
+    return 0;
+}
 int main(void) {
     for (int round = 0; round < 100; ++round) {
         memset(g_syncobjs, 0, sizeof(g_syncobjs));
+        CHECK(queue_round() == 0);
         uint32_t h[2] = {syncobj_alloc(false), syncobj_alloc(true)}, first = 77;
         struct panvk_device device = {0};
         struct panvk_gpu_queue queue = {.vk.base.device = &device, .sync = h[1]};
@@ -184,5 +229,5 @@ with tempfile.TemporaryDirectory() as tmp:
     exe = Path(tmp) / 'syncobj'
     for flags in (['-O2', '-DNDEBUG'], ['-O1', '-fsanitize=address,undefined']):
         subprocess.run(['clang-19', '-std=gnu11', *flags, '-I', Path(sys.argv[1]) / 'include/drm-uapi',
-                        '-I', Path(__file__).resolve().parents[2] / 'package', '-x', 'c', '-', '-o', exe], input=code, text=True, check=True)
+                        '-I', Path(__file__).resolve().parent, '-I', Path(__file__).resolve().parents[2] / 'package', '-x', 'c', '-', '-o', exe], input=code, text=True, check=True)
         subprocess.run([exe], check=True, timeout=10)
