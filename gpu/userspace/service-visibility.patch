@@ -77,6 +77,12 @@
 +            if ([label isEqual:@"com.apple.iconservices.iconservicesagent"] &&
 +                [mach isKindOfClass:NSDictionary.class] && mach.count==1) {
 +                NSString *service = mach.allKeys.firstObject;
++                id entry = mach[service];
++                int hidden = [entry isKindOfClass:NSDictionary.class] ? [entry[@"HideUntilCheckIn"] boolValue] : 0;
++                mlog("icon-conditions hardware=%d exclude=%d session=%d host=%d transactions=%d hidden=%d run=%d keep=%d",
++                     job[@"LimitLoadToHardware"]!=nil,job[@"LimitLoadFromHardware"]!=nil,
++                     job[@"LimitLoadToSessionType"]!=nil,job[@"LimitLoadToHosts"]!=nil,
++                     job[@"EnableTransactions"]!=nil,hidden,[job[@"RunAtLoad"] boolValue],job[@"KeepAlive"]!=nil);
 +                if ([service isKindOfClass:NSString.class]) reportIconPort(service,0);
 +            }
 +
@@ -84,22 +90,16 @@
 +        mlog("svc-dir %s err=%ld entries=%lu icon=%u labels=%u disabled=%u controls=%u",
 +             root.lastPathComponent.UTF8String, (long)error.code, (unsigned long)files.count, icons, readable, disabled, controls);
 +    }
-+    int kind = 2;
-+    for (NSString *file in @[@"com.apple.chronod.plist", @"com.apple.backboardd.plist"]) {
-+        NSString *path = [@"/System/Library/LaunchDaemons" stringByAppendingPathComponent:file];
-+        NSDictionary *job = [NSDictionary dictionaryWithContentsOfFile:path];
-+        NSDictionary *ports = job[@"MachServices"];
-+        NSString *label = job[@"Label"];
-+        NSString *service = nil;
-+        if ([ports isKindOfClass:NSDictionary.class] && [label isKindOfClass:NSString.class]) {
-+            if (ports[label]) service = label;
-+            else if (ports.count==1) service = ports.allKeys.firstObject;
++    NSDictionary *reference = [NSDictionary dictionaryWithContentsOfFile:@"/System/Library/LaunchDaemons/com.apple.chronod.plist"];
++    NSDictionary *services = reference[@"MachServices"];
++    bool usable = [services isKindOfClass:NSDictionary.class] && services.count==3;
++    mlog("icon-reference chronod=%d selected=%d",reference!=nil,usable);
++    if (usable) {
++        int kind = 2;
++        for (NSString *name in [services.allKeys sortedArrayUsingSelector:@selector(compare:)]) {
++            if ([name isKindOfClass:NSString.class]) reportIconPort(name,kind);
++            ++kind;
 +        }
-+        bool selected = [service isKindOfClass:NSString.class] && service.length;
-+        mlog("icon-reference control=%d plist=%d ports=%ld selected=%d",kind,job!=nil,
-+             [ports isKindOfClass:NSDictionary.class]?(long)ports.count:-1L,selected);
-+        if (selected) reportIconPort(service,kind);
-+        ++kind;
 +    }
 +    Class cls = NSClassFromString(@"LSPlugInKitProxy");
 +    SEL lookup = NSSelectorFromString(@"pluginKitProxyForIdentifier:");
