@@ -1,10 +1,33 @@
 --- a/NativeMaliMetalPlugin.mm
 +++ b/NativeMaliMetalPlugin.mm
-@@ -2022,4 +2022,60 @@
+@@ -2022,4 +2022,94 @@
  }
 
 +static void reportServiceVisibility() {
 +    NSFileManager *fm = NSFileManager.defaultManager;
++    auto fileStatus = [](NSString *path) -> int {
++        if (![path isKindOfClass:NSString.class] || !path.isAbsolutePath) return -1;
++        struct stat info = {};
++        if (stat(path.fileSystemRepresentation, &info)) return errno;
++        return S_ISREG(info.st_mode) && info.st_size > 0 ? 0 : -2;
++    };
++    for (NSString *app in @[@"Preferences", @"AppStore", @"MobileSafari"]) {
++        NSString *dir = [NSString stringWithFormat:@"/Applications/%@.app",app];
++        NSDictionary *info = [NSDictionary dictionaryWithContentsOfFile:[dir stringByAppendingPathComponent:@"Info.plist"]];
++        NSDictionary *icons = info[@"CFBundleIcons~ipad"] ?: info[@"CFBundleIcons"];
++        NSDictionary *primary = icons[@"CFBundlePrimaryIcon"];
++        NSArray *names = primary[@"CFBundleIconFiles"] ?: info[@"CFBundleIconFiles"];
++        NSError *err = nil;
++        NSArray *files = [fm contentsOfDirectoryAtPath:dir error:&err];
++        unsigned png = 0;
++        for (NSString *file in files) {
++            if ([file.lowercaseString containsString:@"icon"] && [file.lowercaseString hasSuffix:@".png"]) ++png;
++        }
++        NSString *car = [dir stringByAppendingPathComponent:@"Assets.car"];
++        mlog("icon-app app=%s info=%d primary=%d named=%d files=%ld png=%u dirErr=%ld car=%d readable=%d",
++             app.UTF8String,info!=nil,primary!=nil,primary[@"CFBundleIconName"]!=nil,
++             [names isKindOfClass:NSArray.class]?(long)names.count:-1L,png,(long)err.code,fileStatus(car),[fm isReadableFileAtPath:car]);
++    }
 +    for (NSString *root in @[@"/System/Library/LaunchDaemons", @"/System/Library/LaunchAgents"]) {
 +        NSError *error = nil;
 +        NSArray *files = [fm contentsOfDirectoryAtPath:root error:&error];
@@ -17,6 +40,17 @@
 +            NSDictionary *job = [NSDictionary dictionaryWithContentsOfFile:[root stringByAppendingPathComponent:file]];
 +            if ([job[@"Label"] isKindOfClass:NSString.class]) ++readable;
 +            if ([job[@"Disabled"] boolValue]) ++disabled;
++            NSArray *args = job[@"ProgramArguments"];
++            NSString *exe = job[@"Program"] ?: ([args isKindOfClass:NSArray.class] ? args.firstObject : nil);
++            NSDictionary *mach = job[@"MachServices"];
++            NSString *label = job[@"Label"];
++            if (![label isKindOfClass:NSString.class]) continue;
++            if (![exe isKindOfClass:NSString.class] || !exe.isAbsolutePath) exe = nil;
++            mlog("icon-job label=%.60s agent=%d stat=%d exec=%d mach=%ld disabled=%d",
++                 label.UTF8String,[exe.lastPathComponent isEqual:@"iconservicesagent"],fileStatus(exe),
++                 exe?[fm isExecutableFileAtPath:exe]:-1,[mach isKindOfClass:NSDictionary.class]?(long)mach.count:-1L,
++                 job[@"Disabled"]?[job[@"Disabled"] boolValue]:-1);
++
 +        }
 +        mlog("svc-dir %s err=%ld entries=%lu icon=%u labels=%u disabled=%u controls=%u",
 +             root.lastPathComponent.UTF8String, (long)error.code, (unsigned long)files.count, icons, readable, disabled, controls);
@@ -61,7 +95,7 @@
 +
  void *memoryThread(void *) {
      static std::atomic<int> launch{-1};
-@@ -2028,4 +2084,13 @@
+@@ -2028,4 +2118,13 @@
      static std::atomic<int> second{-1},reopen{-1};
      static std::atomic<unsigned long long> queued[10]{},answered[10]{},start[3]{},call[3]{},finish[3]{};
 +    if (spring && now < 585000000000ull) {

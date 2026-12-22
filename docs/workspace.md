@@ -119,6 +119,7 @@ python3 -I "$D/scripts/build-diagnostic.py" --framework . --out "$DIAG" --kernel
 - `build-panvk.py --queue-error` 可定位 JM 与 Vulkan 运行时返回 `VK_ERROR_UNKNOWN` 的位置。错误码快照只作辅助，不能单凭 errno 归因。必须重新生成对应加载器、插件和信任包。
 - 1196 的 `wh-draw` 限组件索引绘制，`white28` 为共享片元缓冲槽 0 相对偏移 28 的 Half4 白色匹配（-1 未测，0 不匹配，1 匹配）。`tex` 是片元纹理槽 0–15 非零格式掩码，不证明着色器读取。
 - `build-metal.py --widget-handoff` 以 1191 为对照，保留 GOP 错误探针。W 是组件回写路径记录（1195 即时记录，`wh-skip` 标记未采样条件），S/B 是 SpringBoard/backboardd 片元纹理绑定请求。只在 W 统计 BGRA 白色、透明样点；n=0 不代表黑屏。每进程上限 64 条，首次超限报告 `wh-overflow`。按时间、尺寸、表面编号和 seed 对照，不据绑定推断采样成功。
+- 1197 的 `--service-visibility` 增加 `icon-job` 配置与程序状态、`icon-app` 系统应用资源计数；stat/car 为 0 表示非空普通文件，-1 无路径，-2 非普通文件或空文件，正值是 errno。资源存在不证明图标交付。
 - `build-metal.py --service-visibility` 保留 GOP 错误日志，在 SpringBoard 约 585 秒时采集设置重开结果、服务配置和 WidgetKit 扩展路径匹配计数，不与其他 Metal 探针参数组合。目录不可读、接口不可用或未收到日志均不得判为无服务。
 - `build-metal.py` 的 `--gop-error`（显示复制失败的 Metal 回执）、`--fetch-error`（绘制读取颜色附件被拒绝的具体原因）和 `--diag1179` 三选一，也可全部省略。诊断不改变成功判据。
 - `build-metal.py --diag1179` 在校验 1168 源后应用 1024 点采样修正，不传该参数保留原构建。重新生成插件和 owner 包，不能只更换其中之一。
