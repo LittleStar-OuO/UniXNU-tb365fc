@@ -36,6 +36,7 @@ def main():
     for name in ('metal', 'm2v', 'mesa', 'mali', 'sdk', 'out'):
         parser.add_argument('--' + name, type=Path, required=True)
     probe = parser.add_mutually_exclusive_group()
+    probe.add_argument('--fetch-error', action='store_true', help='Distinguish rejected framebuffer fetch inputs')
     probe.add_argument('--gop-error', action='store_true', help='Log Metal failure details for the first 32 failed scanout copies')
     probe.add_argument('--diag1179', action='store_true', help='Use the 1024-point delayed readback probe')
     args = parser.parse_args()
@@ -61,6 +62,9 @@ def main():
         patch = HERE.parents[1] / 'patches/diag1179/sampling.patch'
         subprocess.run(['git', 'apply', '--no-index', patch], cwd=src, check=True)
         verify(src / 'NativeMaliMetalPlugin.mm', '164b6a42a9c6d17da0ccdc2934d9db900bc1c3e6fb8caebfb2891aa6cb0c8e20')
+    if args.fetch_error:
+        subprocess.run(['git', 'apply', '--no-index', HERE / 'fetch-error.patch'], cwd=m2v, check=True)
+        verify(m2v / 'crates/metal2vulkan-runtime/src/render.rs', '1eab632e98807479610b198eee657dfcd2b470a5339d9d6e636ed1dfb794bde3')
     if args.gop_error:
         subprocess.run(['git', 'apply', '--no-index', HERE / 'gop-error.patch'], cwd=src, check=True)
         verify(src / 'NativeMaliMetalPlugin.mm', 'e484afb64dff52d46568e5b5e9d9a6bcf74242e56f54790392a009dc214f433b')

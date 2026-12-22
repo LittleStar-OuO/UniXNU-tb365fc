@@ -1,0 +1,17 @@
+--- a/crates/metal2vulkan-runtime/src/render.rs
++++ b/crates/metal2vulkan-runtime/src/render.rs
+@@ -8335,7 +8335,11 @@
+             .get(input.color_index as usize)
+             .and_then(Option::as_ref)
+-            .filter(|_| layout.fetch_inputs)
+-            .filter(|_| input.input_attachment_index == input.color_index)
+-            .ok_or_else(|| internal("an input attachment the pass does not read"))?;
++            .ok_or_else(|| internal("fetch: missing color attachment"))?;
++        if !layout.fetch_inputs {
++            return Err(internal("fetch: pass input reads disabled"));
++        }
++        if input.input_attachment_index != input.color_index {
++            return Err(internal("fetch: input and color indices differ"));
++        }
+         let target = &color.target;
+         if !render_target::takes_input(target)? {
