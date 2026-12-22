@@ -243,7 +243,22 @@
 
  #include <IOKit/IOKitLib.h>
 
-@@ -392,8 +393,13 @@
+@@ -150,8 +151,12 @@
+     const void *in, size_t inSize, void *out, size_t outSize)
+ {
+     size_t replySize = outSize;
+-    return IOConnectCallStructMethod(c->conn, selector, in, inSize, out,
+-                                     &replySize);
++    kern_return_t kr = IOConnectCallStructMethod(c->conn, selector, in, inSize,
++                                                 out, &replySize);
++    if (kr == KERN_SUCCESS && selector == kMaliAbiMethodSubmit &&
++        replySize != sizeof(MaliAbiSubmitReply))
++        return KERN_FAILURE;
++    return kr;
+ }
+
+ static int mali_open_device(void)
+@@ -392,8 +397,13 @@
          .bytes = bytes,
      };
      MaliAbiHandle reply = {};
@@ -257,7 +272,7 @@
      if (kr != KERN_SUCCESS || !reply.handle) {
          native_mali_log("md ih fail addr=%llx sz=%llu kr=%x",
                          (unsigned long long)(uintptr_t)addr,
-@@ -619,8 +625,8 @@
+@@ -619,8 +629,8 @@
 
  struct mali_syncobj {
      bool used;
@@ -268,7 +283,7 @@
      uint32_t payload;
  };
 
-@@ -748,14 +754,24 @@
+@@ -748,14 +758,24 @@
      }
  }
 
@@ -295,7 +310,7 @@
          }
      }
      MaliAbiSubmitRequest req = {};
-@@ -767,8 +783,21 @@
+@@ -767,8 +787,21 @@
          req.buffers[req.buffer_count++] = bo ? bo->va : 0;
      }
      MaliAbiSubmitReply reply = {};
@@ -317,7 +332,7 @@
      {
          static unsigned mdSubLogged;
          if (kr != KERN_SUCCESS && mdSubLogged < 10) {
-@@ -788,13 +817,17 @@
+@@ -788,13 +821,17 @@
              mdSubLogged++;
          }
      }
@@ -338,7 +353,7 @@
  }
 
  static int mali_ioctl_get_param(struct mali_conn *c,
-@@ -824,8 +857,10 @@
+@@ -824,8 +861,10 @@
 
      unsigned nr = request & 0xff;
      switch (nr) {
@@ -351,7 +366,7 @@
      case DRM_COMMAND_BASE + DRM_PANFROST_CREATE_BO: {
          struct drm_panfrost_create_bo *a = arg;
          uint64_t handle = 0, va = 0, size = 0;
-@@ -934,11 +969,16 @@
+@@ -934,11 +973,16 @@
              memset(s, 0, sizeof(*s));
          return 0;
      }
@@ -373,7 +388,7 @@
      }
      if (_IOC_NR(request) == SHIM_IOC_NR(DRM_IOCTL_SYNCOBJ_TRANSFER)) {
          struct drm_syncobj_transfer *a = arg;
-@@ -954,53 +994,21 @@
+@@ -954,53 +998,21 @@
      }
      if (_IOC_NR(request) == SHIM_IOC_NR(DRM_IOCTL_SYNCOBJ_QUERY)) {
          struct drm_syncobj_timeline_array *a = arg;
@@ -433,7 +448,7 @@
      }
      if (_IOC_NR(request) == SHIM_IOC_NR(DRM_IOCTL_SYNCOBJ_HANDLE_TO_FD)) {
          struct drm_syncobj_handle *a = arg;
-@@ -1191,27 +1199,53 @@
+@@ -1191,27 +1203,53 @@
      return 0;
  }
 
@@ -504,7 +519,7 @@
  }
 
  int drmSyncobjTimelineWait(int fd, uint32_t *handles,
-@@ -1219,24 +1253,16 @@
+@@ -1219,24 +1257,16 @@
      unsigned flags, uint32_t *first_signaled)
  {
      (void)fd;
@@ -534,7 +549,7 @@
      for (uint32_t i = 0; i < count; i++) {
          struct mali_syncobj *s = syncobj_of(handles[i]);
          if (s) {
-@@ -1250,11 +1276,13 @@
+@@ -1250,11 +1280,13 @@
  int drmSyncobjSignal(int fd, const uint32_t *handles, uint32_t count)
  {
      (void)fd;
@@ -549,7 +564,7 @@
          }
      }
      return 0;
-@@ -1264,6 +1292,10 @@
+@@ -1264,6 +1296,10 @@
      uint64_t *points, uint32_t count)
  {
      (void)fd;
@@ -560,7 +575,7 @@
      for (uint32_t i = 0; i < count; i++) {
          struct mali_syncobj *s = syncobj_of(handles[i]);
          if (s && points[i] > s->point) {
-@@ -1325,6 +1357,10 @@
+@@ -1325,6 +1361,10 @@
      uint32_t count)
  {
      (void)fd;
@@ -597,7 +612,17 @@
 
        {
           /* diag676/682/683: did the MALLOC_VERTEX bin anything? The kernel's submit is synchronous, so the
-@@ -259,7 +265,13 @@
+@@ -220,7 +226,8 @@
+       if (PANVK_DEBUG(TRACE) || PANVK_DEBUG(SYNC)) {
+          ret = drmSyncobjWait(dev->drm_fd, &submit.out_sync, 1, INT64_MAX, 0,
+                               NULL);
+-         assert(!ret);
++         if (ret)
++            return VK_ERROR_UNKNOWN;
+
+          /* If we want to read the descriptors back, we need to invalidate the
+           * whole desc pool, otherwise we might end up with stale data. */
+@@ -259,11 +266,18 @@
        }
 
        ret = pan_kmod_ioctl(dev->drm_fd, DRM_IOCTL_PANFROST_SUBMIT, &submit);
@@ -612,7 +637,13 @@
        if (PANVK_DEBUG(TRACE) || PANVK_DEBUG(SYNC)) {
           ret = drmSyncobjWait(dev->drm_fd, &submit.out_sync, 1, INT64_MAX, 0,
                                NULL);
-@@ -287,6 +299,7 @@
+-         assert(!ret);
++         if (ret)
++            return VK_ERROR_UNKNOWN;
+
+          /* If we want to read the descriptors back, we need to invalidate the
+           * whole desc pool, otherwise we might end up with stale data. */
+@@ -287,6 +301,7 @@
        pandecode_next_frame(dev->debug.decode_ctx);
 
     batch->issued = true;
@@ -620,7 +651,7 @@
  }
 
  static void
-@@ -468,8 +481,10 @@
+@@ -468,8 +483,10 @@
 
           panvk_add_wait_event_syncobjs(batch, in_fences, &nr_in_fences);
 
@@ -633,6 +664,21 @@
 
           panvk_signal_event_syncobjs(queue, batch);
        }
+@@ -563,10 +580,7 @@
+       return VK_ERROR_DEVICE_LOST;
+    }
+
+-   ASSERTED int ret = drmSyncobjWait(dev->drm_fd, &queue->sync, 1,
+-                                     INT64_MAX, DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL,
+-                                     NULL);
+-   assert(!ret);
+-
+-   return VK_SUCCESS;
+-}
++   int ret = drmSyncobjWait(dev->drm_fd, &queue->sync, 1, INT64_MAX,
++                            DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL, NULL);
++   return ret ? VK_ERROR_UNKNOWN : VK_SUCCESS;
++}
 --- a/src/vulkan/runtime/vk_queue.c
 +++ b/src/vulkan/runtime/vk_queue.c
 @@ -706,6 +706,8 @@

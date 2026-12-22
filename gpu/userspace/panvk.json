@@ -2,7 +2,7 @@
   "src/panfrost/vulkan/jm/panvk_vX_cmd_draw.c": "d6c2055aea57b4ea025465c20bee2bc8d8296fef0926edf89b49692688cece46",
   "src/panfrost/vulkan/panvk_image.c": "9f59b67aeb2e914f9458ee0c0004deb52a99d81728575b9fe2f140d8b14aa0fc",
   "src/panfrost/vulkan/panvk_vX_cmd_meta.c": "d680a3d741116596f61ff933b3e7ffa5dbc6582937a882c919a272087b03c0b3",
-  "src/panfrost/vulkan/native_drm_darwin.c": "8da13b1e21fc74765549f62a942f82c99faf041a4ff6da52ba727a1f868e739e",
-  "src/panfrost/vulkan/jm/panvk_vX_gpu_queue.c": "38b5c887eab60216c9c5466da2353876416ce8daf38927431b970db74efd6869",
+  "src/panfrost/vulkan/native_drm_darwin.c": "ae6276fce06833d9de9620554570c7e53cc4fa55ec3ee87a9c01a44753366b65",
+  "src/panfrost/vulkan/jm/panvk_vX_gpu_queue.c": "293f284fea5c9f224d07c9745ca43331d0cddb4c9bc19da1477b7bdbce802803",
   "src/vulkan/runtime/vk_queue.c": "d35ba1ceec3c5d0a7b595c9ce335cf03e78f12f0cb76ad4390b7a49f37221c50"
 }

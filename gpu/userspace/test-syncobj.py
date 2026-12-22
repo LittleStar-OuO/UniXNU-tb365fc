@@ -33,22 +33,49 @@ static void tick(void);
 #define native_mali_log(...) ((void)0)
 #define shim_dump_jc(...) ((void)0)
 typedef int kern_return_t;
-struct mali_conn { int rejected; unsigned calls; };
+struct mali_conn { int conn; };
+static int rejected;
+static unsigned calls;
+static size_t reply_bytes;
+#define KERN_FAILURE 5
 struct mali_bo { uint64_t va; };
 static struct mali_bo *bo_by_handle(uint32_t h) { return NULL; }
-static int mali_call(struct mali_conn *c, int sel, const void *input, size_t n, MaliAbiSubmitReply *r, size_t size) {
-    c->calls++;
-    if (c->rejected) return c->rejected;
-    r->fence = 42;
+static int IOConnectCallStructMethod(int conn, uint32_t sel, const void *input, size_t n, void *out, size_t *size) {
+    calls++;
+    if (rejected) return rejected;
+    *size = reply_bytes;
+    if (reply_bytes >= sizeof(uint64_t)) ((MaliAbiSubmitReply *)out)->fence = 42;
     return KERN_SUCCESS;
 }
 #define usleep(n) tick()
 '''
+code += section('static kern_return_t mali_call(', 'static int mali_open_device(')
 code += section('#define MALI_MAX_SYNCOBJ', '// ---------------------------------------------------------------------------')
 code += section('unsigned rgba_probe[4];', 'static int mali_ioctl_get_param(')
 wait_start = 'static int syncobj_validate(' if 'static int syncobj_validate(' in src else 'int drmSyncobjWait('
 code += section(wait_start, 'int drmSyncobjTransfer(')
 code += section('int drmSyncobjQuery(', 'int drmSyncobjQuery2(')
+queue = (Path(sys.argv[1]) / 'src/panfrost/vulkan/jm/panvk_vX_gpu_queue.c').read_text()
+start = queue.index('panvk_per_arch(QueueWaitIdle)(')
+code += r'''
+#include <assert.h>
+#define ASSERTED
+#define panvk_per_arch(name) name
+#define VK_FROM_HANDLE(type, name, value) struct type *name = value
+#define VK_QUEUE_SUBMIT_MODE_THREADED 1
+#define to_panvk_device(d) (d)
+#define vk_device_is_lost(v) (*(v))
+#define u_printf_with_ctx(...) ((void)0)
+enum { VK_SUCCESS = 0, VK_ERROR_DEVICE_LOST = -4, VK_ERROR_UNKNOWN = -13 };
+struct panvk_device { bool vk; int drm_fd; };
+struct panvk_gpu_queue {
+    struct { struct { struct panvk_device *device; } base; struct { int mode; } submit; } vk;
+    uint32_t sync;
+};
+typedef struct panvk_gpu_queue *VkQueue;
+static int
+'''
+code += queue[start:queue.index('\n}', start) + 2] + '\n'
 code += 'static int dispatch(int fd, unsigned long request, void *arg) {\n'
 code += section('    if (_IOC_NR(request) == SHIM_IOC_NR(DRM_IOCTL_SYNCOBJ_WAIT)', '    if (_IOC_NR(request) == SHIM_IOC_NR(DRM_IOCTL_SYNCOBJ_HANDLE_TO_FD)')
 code += r'''
@@ -63,6 +90,14 @@ int main(void) {
     for (int round = 0; round < 100; ++round) {
         memset(g_syncobjs, 0, sizeof(g_syncobjs));
         uint32_t h[2] = {syncobj_alloc(false), syncobj_alloc(true)}, first = 77;
+        struct panvk_device device = {0};
+        struct panvk_gpu_queue queue = {.vk.base.device = &device, .sync = h[1]};
+        CHECK(QueueWaitIdle(&queue) == VK_SUCCESS);
+        device.vk = true;
+        CHECK(QueueWaitIdle(&queue) == VK_ERROR_DEVICE_LOST);
+        device.vk = false;
+        queue.sync = MALI_MAX_SYNCOBJ + 1;
+        CHECK(QueueWaitIdle(&queue) == VK_ERROR_UNKNOWN);
         now = 5000000;
         CHECK(drmSyncobjWait(0,h,2,0,DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL,&first) != 0 && errno == ETIME);
         CHECK(drmSyncobjWait(0,h,2,0,0,&first) == 0 && first == 1);
@@ -85,22 +120,35 @@ int main(void) {
         CHECK(dispatch(0,DRM_IOCTL_SYNCOBJ_TIMELINE_WAIT,&tw) == 0 && tw.first_signaled == 1);
         CHECK(drmSyncobjReset(0,h,2) == 0);
         struct mali_conn c = {0};
+        calls = rejected = 0;
+        reply_bytes = sizeof(MaliAbiSubmitReply);
         struct drm_panfrost_submit a1 = {.in_syncs=(uintptr_t)&h[0],.in_sync_count=1,.out_sync=h[1]};
-        CHECK(mali_ioctl_submit(&c,&a1) == -ETIMEDOUT && !c.calls && !syncobj_of(h[1])->signaled);
+        CHECK(mali_ioctl_submit(&c,&a1) == -ETIMEDOUT && !calls && !syncobj_of(h[1])->signaled);
         CHECK(drmSyncobjSignal(0,h,1) == 0);
-        c.rejected = 1;
-        CHECK(mali_ioctl_submit(&c,&a1) == -EIO && c.calls == 1 && !syncobj_of(h[1])->signaled);
-        c.rejected = 0;
-        CHECK(mali_ioctl_submit(&c,&a1) == 0 && c.calls == 2 && syncobj_of(h[1])->point == 42);
+        rejected = 1;
+        CHECK(mali_ioctl_submit(&c,&a1) == -EIO && calls == 1 && !syncobj_of(h[1])->signaled);
+        rejected = 0;
+        CHECK(mali_ioctl_submit(&c,&a1) == 0 && calls == 2 && syncobj_of(h[1])->point == 42);
         CHECK(drmSyncobjReset(0,h,1) == 0);
         struct drm_panfrost_submit a2 = {.in_syncs=(uintptr_t)&h[1],.in_sync_count=1,.out_sync=h[0]};
-        c.rejected = 1;
-        CHECK(mali_ioctl_submit(&c,&a2) == -EIO && c.calls == 3 && !syncobj_of(h[0])->signaled);
+        rejected = 1;
+        CHECK(mali_ioctl_submit(&c,&a2) == -EIO && calls == 3 && !syncobj_of(h[0])->signaled);
+        rejected = 0;
+        for (size_t size = 0; size < sizeof(MaliAbiSubmitReply); ++size) {
+            reply_bytes = size;
+            CHECK(mali_ioctl_submit(&c,&a2) == -EIO && !syncobj_of(h[0])->signaled);
+        }
+        reply_bytes = sizeof(MaliAbiSubmitReply);
+        rejected = -1;
+        CHECK(mali_ioctl_submit(&c,&a2) == -EIO && !syncobj_of(h[0])->signaled);
+        rejected = 0;
+        CHECK(mali_ioctl_submit(&c,&a2) == 0 && syncobj_of(h[0])->signaled);
+        unsigned submitted = calls;
         a2.out_sync = MALI_MAX_SYNCOBJ + 1;
-        CHECK(mali_ioctl_submit(&c,&a2) == -EINVAL && c.calls == 3);
+        CHECK(mali_ioctl_submit(&c,&a2) == -EINVAL && calls == submitted);
         h[1] = 0;
         a2.out_sync = h[0];
-        CHECK(mali_ioctl_submit(&c,&a2) == -EINVAL && c.calls == 3);
+        CHECK(mali_ioctl_submit(&c,&a2) == -EINVAL && calls == submitted);
         CHECK(drmSyncobjWait(0,h,2,0,0,NULL) != 0 && errno == EINVAL);
         CHECK(dispatch(0,DRM_IOCTL_SYNCOBJ_QUERY,&t) == -1 && errno == EINVAL);
     }
