@@ -1,9 +1,9 @@
 --- a/NativeMaliMetalPlugin.mm
 +++ b/NativeMaliMetalPlugin.mm
-@@ -2022,4 +2022,123 @@
+@@ -2022,4 +2022,140 @@
  }
 
-+static void reportIconPort(NSString *service) {
++static void reportIconPort(NSString *service, int kind) {
 +    using Lookup = kern_return_t (*)(mach_port_t, const char *, mach_port_t *);
 +    auto lookup = reinterpret_cast<Lookup>(dlsym(RTLD_DEFAULT, "bootstrap_look_up"));
 +    char name[128] = {};
@@ -17,12 +17,12 @@
 +        mlog("icon-port bootstrap=%d valid=%d",kr,MACH_PORT_VALID(bp));
 +        return;
 +    }
-+    for (int control=0;control<2;++control) {
++    for (int control=0;control<(kind==0?2:1);++control) {
 +        mach_port_t port = MACH_PORT_NULL;
 +        kr = lookup(bp,control?"invalid.example.tb365fc.no-icon-service":name,&port);
 +        bool valid = kr==KERN_SUCCESS && MACH_PORT_VALID(port);
 +        int released = valid ? mach_port_deallocate(mach_task_self(),port) : -1;
-+        mlog("icon-port control=%d kr=%d valid=%d release=%d",control,kr,valid,released);
++        mlog("icon-port control=%d kr=%d valid=%d release=%d",control?1:kind,kr,valid,released);
 +    }
 +    mach_port_deallocate(mach_task_self(),bp);
 +}
@@ -77,12 +77,29 @@
 +            if ([label isEqual:@"com.apple.iconservices.iconservicesagent"] &&
 +                [mach isKindOfClass:NSDictionary.class] && mach.count==1) {
 +                NSString *service = mach.allKeys.firstObject;
-+                if ([service isKindOfClass:NSString.class]) reportIconPort(service);
++                if ([service isKindOfClass:NSString.class]) reportIconPort(service,0);
 +            }
 +
 +        }
 +        mlog("svc-dir %s err=%ld entries=%lu icon=%u labels=%u disabled=%u controls=%u",
 +             root.lastPathComponent.UTF8String, (long)error.code, (unsigned long)files.count, icons, readable, disabled, controls);
++    }
++    int kind = 2;
++    for (NSString *file in @[@"com.apple.chronod.plist", @"com.apple.backboardd.plist"]) {
++        NSString *path = [@"/System/Library/LaunchDaemons" stringByAppendingPathComponent:file];
++        NSDictionary *job = [NSDictionary dictionaryWithContentsOfFile:path];
++        NSDictionary *ports = job[@"MachServices"];
++        NSString *label = job[@"Label"];
++        NSString *service = nil;
++        if ([ports isKindOfClass:NSDictionary.class] && [label isKindOfClass:NSString.class]) {
++            if (ports[label]) service = label;
++            else if (ports.count==1) service = ports.allKeys.firstObject;
++        }
++        bool selected = [service isKindOfClass:NSString.class] && service.length;
++        mlog("icon-reference control=%d plist=%d ports=%ld selected=%d",kind,job!=nil,
++             [ports isKindOfClass:NSDictionary.class]?(long)ports.count:-1L,selected);
++        if (selected) reportIconPort(service,kind);
++        ++kind;
 +    }
 +    Class cls = NSClassFromString(@"LSPlugInKitProxy");
 +    SEL lookup = NSSelectorFromString(@"pluginKitProxyForIdentifier:");
@@ -124,7 +141,7 @@
 +
  void *memoryThread(void *) {
      static std::atomic<int> launch{-1};
-@@ -2028,4 +2147,13 @@
+@@ -2028,4 +2164,13 @@
      static std::atomic<int> second{-1},reopen{-1};
      static std::atomic<unsigned long long> queued[10]{},answered[10]{},start[3]{},call[3]{},finish[3]{};
 +    if (spring && now < 585000000000ull) {
