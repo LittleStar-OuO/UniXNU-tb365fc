@@ -131,7 +131,7 @@
 +				group = "chronod";
 +			} else if (!strcmp(job, "com.apple.backboardd.plist")) {
 +				group = "backboardd";
-+			} else if (strstr(job, "iconservices") && strstr(job, ".plist")) {
++			} else if (strnstr(job, "iconservices", strlen(job)) && strnstr(job, ".plist", strlen(job))) {
 +				group = "iconservicesagent";
 +			}
 +			vnode_putname(job);
