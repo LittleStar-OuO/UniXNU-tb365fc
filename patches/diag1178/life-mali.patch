@@ -1,6 +1,6 @@
 --- a/NativeMali.cpp
 +++ b/NativeMali.cpp
-@@ -2104,8 +2104,41 @@
+@@ -2104,8 +2104,46 @@
      if (t < 405000000ULL || t >= 435000000ULL) return nullptr;
      return &iconIntervals[(t - 405000000ULL) / 2000000ULL];
  }
@@ -22,7 +22,12 @@
 +    e.stamp = jobUs(); e.pid = pid; e.event = event; e.status = status; e.reason = reason; e.code = code;
 +    __atomic_store_n(&e.ready, 1u, __ATOMIC_RELEASE);
 +}
++extern "C" { unsigned tb365fc_init_opens[3]; }
 +static void reportLife(unsigned sec) {
++    const unsigned plists = __atomic_load_n(&tb365fc_init_opens[2], __ATOMIC_RELAXED);
++    const unsigned named = __atomic_load_n(&tb365fc_init_opens[1], __ATOMIC_RELAXED);
++    const unsigned regular = __atomic_load_n(&tb365fc_init_opens[0], __ATOMIC_RELAXED);
++    kprintf("d2init-open sec=%u regular=%u named=%u plist=%u\n", sec, regular, named, plists);
 +    for (unsigned k = 0; k < 6; ++k) {
 +        const unsigned n = __atomic_load_n(&lifeCounts[k], __ATOMIC_RELAXED);
 +        unsigned saved = 0;

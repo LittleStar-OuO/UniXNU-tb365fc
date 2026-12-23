@@ -118,25 +118,40 @@
 
 --- a/bsd/vfs/vfs_syscalls.c
 +++ b/bsd/vfs/vfs_syscalls.c
-@@ -4837,4 +4837,22 @@
+@@ -4837,4 +4837,37 @@
  #endif /* CONFIG_SECLUDED_MEMORY */
 
 -	vnode_put(vp);
-+	if (proc_getpid(p) == 1 && vnode_vtype(vp) == VREG) {
++	if (vnode_vtype(vp) == VREG) {
 +		extern void tb365fc_life(const char *, int, unsigned, int, unsigned, uint64_t);
++		extern unsigned tb365fc_init_opens[3];
++		const int opener = proc_getpid(p);
 +		const char *job = vnode_getname(vp);
++		if (opener == 1) {
++			__atomic_fetch_add(&tb365fc_init_opens[0], 1u, __ATOMIC_RELAXED);
++		}
 +		if (job) {
 +			const char *group = NULL;
-+			if (!strcmp(job, "com.apple.chronod.plist")) {
-+				group = "chronod";
-+			} else if (!strcmp(job, "com.apple.backboardd.plist")) {
-+				group = "backboardd";
-+			} else if (strnstr(job, "iconservices", strlen(job)) && strnstr(job, ".plist", strlen(job))) {
-+				group = "iconservicesagent";
++			const size_t len = strlen(job);
++			const bool plist = len >= 6 && !strcmp(job + len - 6, ".plist");
++			if (opener == 1) {
++				__atomic_fetch_add(&tb365fc_init_opens[1], 1u, __ATOMIC_RELAXED);
++				if (plist) {
++					__atomic_fetch_add(&tb365fc_init_opens[2], 1u, __ATOMIC_RELAXED);
++				}
++			}
++			if (plist) {
++				if (!strcmp(job, "com.apple.chronod.plist")) {
++					group = "chronod";
++				} else if (!strcmp(job, "com.apple.backboardd.plist")) {
++					group = "backboardd";
++				} else if (strnstr(job, "iconservices", len)) {
++					group = "iconservicesagent";
++				}
 +			}
 +			vnode_putname(job);
 +			if (group) {
-+				tb365fc_life(group, 1, 5, 0, 0, 0);
++				tb365fc_life(group, opener, 5, 0, 0, 0);
 +			}
 +		}
 +	}

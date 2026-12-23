@@ -110,7 +110,7 @@ python3 -I "$D/scripts/build-vendor-boot.py" --uefi "$UEFI" --dtb "$VENDOR_DTB" 
 python3 -I "$D/scripts/build-diagnostic.py" --framework . --out "$DIAG" --kernelcache "$KERNELCACHE" --abi "$ABI_INPUTS" -j 4
 ```
 
-`build-diagnostic.py --process-life` 仅在隔离诊断树记录执行和退出阶段。`d2life` 的 k=0–5 依次为设置、SpringBoard、backboardd、WidgetRenderer、chronod、图标服务；event=1 是执行通知点，2 是退出点。每组最多 8 条，按 `d2life-count` 区分溢出与缺记录。1202 对设置、chronod、iconservicesagent 三个精确文件名增加 event=3（路径复制成功、尚未查找文件）和 4（映像激活返回，status 为十六进制返回码）。不保存路径。路径复制前的错误和未到达该函数的请求不可见，零条不等同未请求。1203 的 event=5 表示 PID 1 在 open1 成功路径上打开普通文件，k=2/4 为 backboardd/chronod 的 plist 文件名，k=5 为文件名含 iconservices 和 .plist。不证明所在目录、读取内容或服务已注册；该事件与同组其他事件共享 8 条上限。
+`build-diagnostic.py --process-life` 仅在隔离诊断树记录执行和退出阶段。`d2life` 的 k=0–5 依次为设置、SpringBoard、backboardd、WidgetRenderer、chronod、图标服务；event=1 是执行通知点，2 是退出点。每组最多 8 条，按 `d2life-count` 区分溢出与缺记录。1202 对设置、chronod、iconservicesagent 三个精确文件名增加 event=3（路径复制成功、尚未查找文件）和 4（映像激活返回，status 为十六进制返回码）。不保存路径。路径复制前的错误和未到达该函数的请求不可见，零条不等同未请求。1203 的 event=5 表示 PID 1 在 open1 成功路径上打开普通文件，k=2/4 为 backboardd/chronod 的 plist 文件名，k=5 为文件名含 iconservices 和 .plist。不证明所在目录、读取内容或服务已注册；该事件与同组其他事件共享 8 条上限。1204 将 event=5 扩展到所有打开者，pid 为打开者而非服务进程，图标组要求 .plist 后缀。d2init-open 只统计 PID 1 的普通文件、取得名称及 plist 次数，三个计数独立采样。
 
 `prepare-diagnostic.py` 保留原 1178 快照，仅用于历史对照。`build-diagnostic.py` 在 `cli.prepare` 后校验 1178 源摘要，再应用 `counter-darwin.patch` 并校验修正后的 ArmCpu.cpp 与 ABI，物化 ArmCpu、GopFramebuffer 和板级包，再调用标准 build 和 prelink。输出为 `$DIAG/tb365fc/ipados-17.7.11-21H461/tb365fc/kernel/kernel.macho`。不要在此目录重新组树。仅做离线封装时另建输出目录，用 `--kernel` 指向该文件，逐行传 `--kernel-arg=...`，逐字核对 `payload.json` 的参数与 `patches/diag1178/kernel-args.txt` 的空格连接结果。该实验含 SPI 600，不是默认配置。
 
