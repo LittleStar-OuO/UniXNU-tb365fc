@@ -1,6 +1,73 @@
 --- a/bsd/kern/kern_exec.c
 +++ b/bsd/kern/kern_exec.c
-@@ -4702,6 +4702,7 @@
+@@ -2213,10 +2213,12 @@
+ {
+-	struct nameidata *ndp = NULL;
+-	const char *excpath;
+-	int error;
+-	int resid;
+-	int once = 1;   /* save SGUID-ness for interpreted files */
+-	int i;
+-	int itercount = 0;
+-	proc_t p = vfs_context_proc(imgp->ip_vfs_context);
++	struct nameidata *ndp = NULL;
++	const char *excpath;
++	int error;
++	int resid;
++	int once = 1;   /* save SGUID-ness for interpreted files */
++	int i;
++	int itercount = 0;
++	const char *life_name = NULL;
++	int life_pid = 0;
++	proc_t p = vfs_context_proc(imgp->ip_vfs_context);
+
+@@ -2240,4 +2242,21 @@
+
+-	/* Use excpath, which contains the copyin-ed exec path */
+-	DTRACE_PROC1(exec, uintptr_t, excpath);
++	/* Use excpath, which contains the copyin-ed exec path */
++	DTRACE_PROC1(exec, uintptr_t, excpath);
++	const char *leaf = excpath;
++	for (const char *c = excpath; *c; ++c) {
++		if (*c == '/') {
++			leaf = c + 1;
++		}
++	}
++	if (!strcmp(leaf, "iconservicesagent")) {
++		life_name = "iconservicesagent";
++	} else if (!strcmp(leaf, "chronod")) {
++		life_name = "chronod";
++	} else if (!strcmp(leaf, "Preferences")) {
++		life_name = "Preferences";
++	}
++	if (life_name) {
++		life_pid = proc_getpid(p);
++		tb365fc_life(life_name, life_pid, 3, 0, 0, 0);
++	}
+
+@@ -2385,10 +2404,13 @@
+
+-bad_notrans:
+-	if (imgp->ip_strings) {
+-		execargs_free(imgp);
+-	}
+-	if (imgp->ip_ndp) {
+-		nameidone(imgp->ip_ndp);
+-	}
+-	kfree_type(struct nameidata, ndp);
++bad_notrans:
++	if (life_name) {
++		tb365fc_life(life_name, life_pid, 4, error, 0, 0);
++	}
++	if (imgp->ip_strings) {
++		execargs_free(imgp);
++	}
++	if (imgp->ip_ndp) {
++		nameidone(imgp->ip_ndp);
++	}
++	kfree_type(struct nameidata, ndp);
+
+@@ -4702,6 +4724,7 @@
 
 -	/* flag exec has occurred, notify only if it has not failed due to FP Key error */
 -	if (!error && ((p->p_lflag & P_LTERM_DECRYPTFAIL) == 0)) {
@@ -12,7 +79,7 @@
 +		proc_knote(p, NOTE_EXEC);
 +	}
 
-@@ -5307,6 +5308,7 @@
+@@ -5307,6 +5330,7 @@
 
 -	/* flag exec has occurred, notify only if it has not failed due to FP Key error */
 -	if (exec_done && ((p->p_lflag & P_LTERM_DECRYPTFAIL) == 0)) {
