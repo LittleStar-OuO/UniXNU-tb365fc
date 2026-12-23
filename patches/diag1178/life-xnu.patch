@@ -118,7 +118,7 @@
 
 --- a/bsd/vfs/vfs_syscalls.c
 +++ b/bsd/vfs/vfs_syscalls.c
-@@ -4837,4 +4837,37 @@
+@@ -4837,4 +4837,59 @@
  #endif /* CONFIG_SECLUDED_MEMORY */
 
 -	vnode_put(vp);
@@ -151,7 +151,29 @@
 +			}
 +			vnode_putname(job);
 +			if (group) {
-+				tb365fc_life(group, opener, 5, 0, 0, 0);
++				vnode_t parent = NULLVP;
++				const char *leaf = NULL;
++				vnode_getparent_and_name(vp, &parent, &leaf);
++				unsigned directory = 0;
++				if (parent) {
++					const char *dir = vnode_getname(parent);
++					if (dir) {
++						directory = !strcmp(dir, "LaunchDaemons") ? 1 : !strcmp(dir, "Preferences") ? 2 :
++							!strcmp(dir, "LaunchAgents") ? 3 : 4;
++						vnode_putname(dir);
++					}
++					vnode_put(parent);
++				}
++				unsigned exact = 0;
++				if (leaf) {
++					exact = !strcmp(leaf, "com.apple.iconservices.iconservicesagent.plist") ? 1 : 2;
++					vnode_putname(leaf);
++				}
++				const char *who = proc_best_name(p);
++				unsigned actor = !strcmp(who, "launchd") ? 1 : !strcmp(who, "cfprefsd") ? 2 :
++					!strcmp(who, "runningboardd") ? 3 : !strcmp(who, "SpringBoard") ? 4 :
++					!strcmp(who, "lsd") ? 5 : !strcmp(who, "xpcproxy") ? 6 : 0;
++				tb365fc_life(group, opener, 5, exact, directory, actor);
 +			}
 +		}
 +	}
