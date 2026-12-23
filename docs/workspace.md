@@ -114,6 +114,8 @@ python3 -I "$D/scripts/build-diagnostic.py" --framework . --out "$DIAG" --kernel
 
 1207 起每组容量为 16，解析时使用相应上限。`d2iconmem` 在 405–435 秒的原有进程采样点报告图标进程 footprint 与 limit 原始字节值。仅 event=6 表示图标进程的内存限额回调，status 位 0/1/2 依次为 warning/active/fatal，ns 为限额右移 20 位后低 32 位，code 为十六进制 footprint 字节数。二者均非 GPU 独占用量。
 
+1208 的 `d2iconledger` 按 due 和 pid 对应 `d2iconmem`。参照 XNU `osfmk/kern/task.c:1177`，按字节比较 `in-alt+comp-ac+io+pur+pc+pt` 与 footprint，保留差额。字段依次读取，并非原子快照；IOKit 映射不一定全部来自 Mali。
+
 1206 图标对照：`python3 -I scripts/prepare-icon-seed.py ORIGINAL.dbr ICON.dbr` 仅接受已核验的诊断种子，要求输出不存在。将新副本作为 `--data-ramdisk`，不得原地改写。新副本 SHA-256 为 `429a3fb63786073cdbbecaf43a9fd04a4465429b5bfecff8fc465f26bd5a80df`。通过 APFS 复读 `/db/com.apple.xpc.launchd/disabled.plist`，只去掉图标服务禁用项，其余七项与空迁移标记保留。仅用于 iPadOS 内存盘，不涉及 Android userdata。
 
 `prepare-diagnostic.py` 保留原 1178 快照，仅用于历史对照。`build-diagnostic.py` 在 `cli.prepare` 后校验 1178 源摘要，再应用 `counter-darwin.patch` 并校验修正后的 ArmCpu.cpp 与 ABI，物化 ArmCpu、GopFramebuffer 和板级包，再调用标准 build 和 prelink。输出为 `$DIAG/tb365fc/ipados-17.7.11-21H461/tb365fc/kernel/kernel.macho`。不要在此目录重新组树。仅做离线封装时另建输出目录，用 `--kernel` 指向该文件，逐行传 `--kernel-arg=...`，逐字核对 `payload.json` 的参数与 `patches/diag1178/kernel-args.txt` 的空格连接结果。该实验含 SPI 600，不是默认配置。

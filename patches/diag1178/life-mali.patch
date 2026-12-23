@@ -1,26 +1,47 @@
 --- a/NativeMali.cpp
 +++ b/NativeMali.cpp
-@@ -1944,3 +1944,5 @@
+@@ -1944,3 +1944,13 @@
  extern "C" struct recount_times_mach recount_task_times(task_t);
 -struct LaunchSample { uint64_t stamp, user, system; int pid; };
 +extern "C" uint64_t get_task_phys_footprint(task_t);
 +extern "C" uint64_t get_task_phys_footprint_limit(task_t);
-+struct LaunchSample { uint64_t stamp, user, system, footprint, limit; int pid; };
++extern "C" uint64_t get_task_internal(task_t);
++extern "C" uint64_t get_task_alternate_accounting(task_t);
++extern "C" uint64_t get_task_internal_compressed(task_t);
++extern "C" uint64_t get_task_alternate_accounting_compressed(task_t);
++extern "C" uint64_t get_task_iokit_mapped(task_t);
++extern "C" uint64_t get_task_purgeable_nonvolatile(task_t);
++extern "C" uint64_t get_task_purgeable_nonvolatile_compressed(task_t);
++extern "C" uint64_t get_task_page_table(task_t);
++struct LaunchSample { uint64_t stamp, user, system, footprint, limit, ledger[8]; int pid; };
  static int sampleLaunch(proc_t proc, void *context) {
-@@ -1963,2 +1965,6 @@
+@@ -1963,2 +1973,14 @@
      sample.stamp = jobUs();
 +    if (kind == 5) {
 +        sample.footprint = get_task_phys_footprint(task);
 +        sample.limit = get_task_phys_footprint_limit(task);
++        sample.ledger[0] = get_task_internal(task);
++        sample.ledger[1] = get_task_alternate_accounting(task);
++        sample.ledger[2] = get_task_internal_compressed(task);
++        sample.ledger[3] = get_task_alternate_accounting_compressed(task);
++        sample.ledger[4] = get_task_iokit_mapped(task);
++        sample.ledger[5] = get_task_purgeable_nonvolatile(task);
++        sample.ledger[6] = get_task_purgeable_nonvolatile_compressed(task);
++        sample.ledger[7] = get_task_page_table(task);
 +    }
      absolutetime_to_nanoseconds(times.rtm_user, &sample.user);
-@@ -1991,2 +1997,5 @@
+@@ -1991,2 +2013,10 @@
              const auto &s = samples[i][k];
-+            if (k == 5 && s.pid > 0)
++            if (k == 5 && s.pid > 0) {
 +                kprintf("d2iconmem due=%u pid=%d footprint=%llu limit=%llu\n", 405 + 2 * i, s.pid,
 +                    (unsigned long long)s.footprint, (unsigned long long)s.limit);
++                kprintf("d2iconledger due=%u pid=%d in=%llu alt=%llu comp=%llu ac=%llu io=%llu pur=%llu pc=%llu pt=%llu\n",
++                    405 + 2 * i, s.pid, (unsigned long long)s.ledger[0], (unsigned long long)s.ledger[1],
++                    (unsigned long long)s.ledger[2], (unsigned long long)s.ledger[3], (unsigned long long)s.ledger[4],
++                    (unsigned long long)s.ledger[5], (unsigned long long)s.ledger[6], (unsigned long long)s.ledger[7]);
++            }
              kprintf("d2launch due=%u group=%u t=%llu pid=%d user=%llu sys=%llu\n", 405 + 2 * i, k,
-@@ -2104,8 +2113,46 @@
+@@ -2104,8 +2134,46 @@
      if (t < 405000000ULL || t >= 435000000ULL) return nullptr;
      return &iconIntervals[(t - 405000000ULL) / 2000000ULL];
  }
