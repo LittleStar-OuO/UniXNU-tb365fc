@@ -179,6 +179,21 @@
 +	}
 +	vnode_put(vp);
 
+--- a/bsd/kern/kern_memorystatus.c
++++ b/bsd/kern/kern_memorystatus.c
+@@ -4295,4 +4295,11 @@
+
+-	proc_t p = current_proc();
++	proc_t p = current_proc();
++	if (!strncmp(proc_best_name(p), "iconservicesag", 14)) {
++		extern void tb365fc_life(const char *, int, unsigned, int, unsigned, uint64_t);
++		const int flags = !!warning | (!!memlimit_is_active << 1) | (!!memlimit_is_fatal << 2);
++		tb365fc_life("iconservicesagent", proc_getpid(p), 6, flags,
++			(unsigned)(get_task_phys_footprint_limit(current_task()) >> 20),
++			get_task_phys_footprint(current_task()));
++	}
+
+ #if VM_PRESSURE_EVENTS
 --- a/bsd/kern/kern_exec.c
 +++ b/bsd/kern/kern_exec.c
 @@ -1,4 +1,5 @@

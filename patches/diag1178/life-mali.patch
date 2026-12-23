@@ -1,6 +1,26 @@
 --- a/NativeMali.cpp
 +++ b/NativeMali.cpp
-@@ -2104,8 +2104,46 @@
+@@ -1944,3 +1944,5 @@
+ extern "C" struct recount_times_mach recount_task_times(task_t);
+-struct LaunchSample { uint64_t stamp, user, system; int pid; };
++extern "C" uint64_t get_task_phys_footprint(task_t);
++extern "C" uint64_t get_task_phys_footprint_limit(task_t);
++struct LaunchSample { uint64_t stamp, user, system, footprint, limit; int pid; };
+ static int sampleLaunch(proc_t proc, void *context) {
+@@ -1963,2 +1965,6 @@
+     sample.stamp = jobUs();
++    if (kind == 5) {
++        sample.footprint = get_task_phys_footprint(task);
++        sample.limit = get_task_phys_footprint_limit(task);
++    }
+     absolutetime_to_nanoseconds(times.rtm_user, &sample.user);
+@@ -1991,2 +1997,5 @@
+             const auto &s = samples[i][k];
++            if (k == 5 && s.pid > 0)
++                kprintf("d2iconmem due=%u pid=%d footprint=%llu limit=%llu\n", 405 + 2 * i, s.pid,
++                    (unsigned long long)s.footprint, (unsigned long long)s.limit);
+             kprintf("d2launch due=%u group=%u t=%llu pid=%d user=%llu sys=%llu\n", 405 + 2 * i, k,
+@@ -2104,8 +2113,46 @@
      if (t < 405000000ULL || t >= 435000000ULL) return nullptr;
      return &iconIntervals[(t - 405000000ULL) / 2000000ULL];
  }
@@ -9,7 +29,7 @@
 +    int pid, status;
 +    unsigned event, reason, ready;
 +};
-+static LifeEvent lifeEvents[6][8];
++static LifeEvent lifeEvents[6][16];
 +static unsigned lifeCounts[6];
 +extern "C" void tb365fc_life(const char *name, int pid, unsigned event, int status, unsigned reason, uint64_t code) {
 +    const int kind = !strcmp(name, "Preferences") ? 0 : !strcmp(name, "SpringBoard") ? 1 :
@@ -17,7 +37,7 @@
 +        !strcmp(name, "chronod") ? 4 : !strncmp(name, "iconservicesag", 14) ? 5 : -1;
 +    if (kind < 0) return;
 +    const unsigned index = __atomic_fetch_add(&lifeCounts[kind], 1u, __ATOMIC_RELAXED);
-+    if (index >= 8) return;
++    if (index >= 16) return;
 +    auto &e = lifeEvents[kind][index];
 +    e.stamp = jobUs(); e.pid = pid; e.event = event; e.status = status; e.reason = reason; e.code = code;
 +    __atomic_store_n(&e.ready, 1u, __ATOMIC_RELEASE);
@@ -31,14 +51,14 @@
 +    for (unsigned k = 0; k < 6; ++k) {
 +        const unsigned n = __atomic_load_n(&lifeCounts[k], __ATOMIC_RELAXED);
 +        unsigned saved = 0;
-+        for (unsigned i = 0; i < n && i < 8; ++i) {
++        for (unsigned i = 0; i < n && i < 16; ++i) {
 +            const auto &e = lifeEvents[k][i];
 +            if (!__atomic_load_n(&e.ready, __ATOMIC_ACQUIRE)) continue;
 +            ++saved;
 +            kprintf("d2life sec=%u k=%u i=%u t=%llu pid=%d event=%u status=%x ns=%u code=%llx\n",
 +                sec,k,i,(unsigned long long)e.stamp,e.pid,e.event,(unsigned)e.status,e.reason,(unsigned long long)e.code);
 +        }
-+        kprintf("d2life-count sec=%u k=%u seen=%u saved=%u overflow=%u\n",sec,k,n,saved,n>8?n-8:0);
++        kprintf("d2life-count sec=%u k=%u seen=%u saved=%u overflow=%u\n",sec,k,n,saved,n>16?n-16:0);
 +    }
 +}
  extern "C" unsigned tb365fc_reset_remaining();
