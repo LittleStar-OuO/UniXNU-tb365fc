@@ -116,6 +116,8 @@ python3 -I "$D/scripts/build-diagnostic.py" --framework . --out "$DIAG" --kernel
 
 1208 的 `d2iconledger` 按 due 和 pid 对应 `d2iconmem`。参照 XNU `osfmk/kern/task.c:1177`，按字节比较 `in-alt+comp-ac+io+pur+pc+pt` 与 footprint，保留差额。字段依次读取，并非原子快照；IOKit 映射不一定全部来自 Mali。
 
+1209 每组容量为 64。图标客户端 event=7 为分配成功，8 为描述符交付，9 为释放请求。pid 为当前调用进程，ns 为十进制句柄，code 为十六进制字节数（释放请求填 0）。不能将交付等同用户态映射成功，也不能将释放请求等同解除映射；按 PID 和句柄区分复用。
+
 1206 图标对照：`python3 -I scripts/prepare-icon-seed.py ORIGINAL.dbr ICON.dbr` 仅接受已核验的诊断种子，要求输出不存在。将新副本作为 `--data-ramdisk`，不得原地改写。新副本 SHA-256 为 `429a3fb63786073cdbbecaf43a9fd04a4465429b5bfecff8fc465f26bd5a80df`。通过 APFS 复读 `/db/com.apple.xpc.launchd/disabled.plist`，只去掉图标服务禁用项，其余七项与空迁移标记保留。仅用于 iPadOS 内存盘，不涉及 Android userdata。
 
 `prepare-diagnostic.py` 保留原 1178 快照，仅用于历史对照。`build-diagnostic.py` 在 `cli.prepare` 后校验 1178 源摘要，再应用 `counter-darwin.patch` 并校验修正后的 ArmCpu.cpp 与 ABI，物化 ArmCpu、GopFramebuffer 和板级包，再调用标准 build 和 prelink。输出为 `$DIAG/tb365fc/ipados-17.7.11-21H461/tb365fc/kernel/kernel.macho`。不要在此目录重新组树。仅做离线封装时另建输出目录，用 `--kernel` 指向该文件，逐行传 `--kernel-arg=...`，逐字核对 `payload.json` 的参数与 `patches/diag1178/kernel-args.txt` 的空格连接结果。该实验含 SPI 600，不是默认配置。

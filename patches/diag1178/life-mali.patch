@@ -50,7 +50,7 @@
 +    int pid, status;
 +    unsigned event, reason, ready;
 +};
-+static LifeEvent lifeEvents[6][16];
++static LifeEvent lifeEvents[6][64];
 +static unsigned lifeCounts[6];
 +extern "C" void tb365fc_life(const char *name, int pid, unsigned event, int status, unsigned reason, uint64_t code) {
 +    const int kind = !strcmp(name, "Preferences") ? 0 : !strcmp(name, "SpringBoard") ? 1 :
@@ -58,7 +58,7 @@
 +        !strcmp(name, "chronod") ? 4 : !strncmp(name, "iconservicesag", 14) ? 5 : -1;
 +    if (kind < 0) return;
 +    const unsigned index = __atomic_fetch_add(&lifeCounts[kind], 1u, __ATOMIC_RELAXED);
-+    if (index >= 16) return;
++    if (index >= 64) return;
 +    auto &e = lifeEvents[kind][index];
 +    e.stamp = jobUs(); e.pid = pid; e.event = event; e.status = status; e.reason = reason; e.code = code;
 +    __atomic_store_n(&e.ready, 1u, __ATOMIC_RELEASE);
@@ -72,14 +72,14 @@
 +    for (unsigned k = 0; k < 6; ++k) {
 +        const unsigned n = __atomic_load_n(&lifeCounts[k], __ATOMIC_RELAXED);
 +        unsigned saved = 0;
-+        for (unsigned i = 0; i < n && i < 16; ++i) {
++        for (unsigned i = 0; i < n && i < 64; ++i) {
 +            const auto &e = lifeEvents[k][i];
 +            if (!__atomic_load_n(&e.ready, __ATOMIC_ACQUIRE)) continue;
 +            ++saved;
 +            kprintf("d2life sec=%u k=%u i=%u t=%llu pid=%d event=%u status=%x ns=%u code=%llx\n",
 +                sec,k,i,(unsigned long long)e.stamp,e.pid,e.event,(unsigned)e.status,e.reason,(unsigned long long)e.code);
 +        }
-+        kprintf("d2life-count sec=%u k=%u seen=%u saved=%u overflow=%u\n",sec,k,n,saved,n>16?n-16:0);
++        kprintf("d2life-count sec=%u k=%u seen=%u saved=%u overflow=%u\n",sec,k,n,saved,n>64?n-64:0);
 +    }
 +}
  extern "C" unsigned tb365fc_reset_remaining();
@@ -88,3 +88,18 @@
      if(sec>=560) {
          const auto saved = __atomic_load_n(&copyFailureCount, __ATOMIC_ACQUIRE);
          for (unsigned i = 0; i < saved; ++i) {
+@@ -2424,2 +2492,4 @@
+     desc->retain();
++    if (widgetKind == 4)
++        tb365fc_life("iconservicesagent", proc_pid(current_proc()), 8, 0, type, desc->getLength());
+     *memory = desc;
+@@ -2484,2 +2554,4 @@
+     const MaliBo &bo = client->core->dev.bo[handle];
++    if (client->widgetKind == 4)
++        tb365fc_life("iconservicesagent", proc_pid(current_proc()), 7, 0, handle + 1, bo.mem.len);
+     out->handle = static_cast<uint64_t>(handle + 1);
+@@ -2526,2 +2598,4 @@
+     maliCoreLock();
++    if (client->widgetKind == 4)
++        tb365fc_life("iconservicesagent", proc_pid(current_proc()), 9, 0, static_cast<unsigned>(in->handle), 0);
+     client->core->dev.boFree(static_cast<int>(in->handle - 1));

@@ -55,7 +55,7 @@ def main():
         mali = tree / 'kits/tb365fc/NativeMali.cpp'
         subprocess.run(['patch', '--batch', '--forward', '--fuzz=0', mali, '-i',
                         diagnostics / 'life-mali.patch'], check=True)
-        if hashlib.sha256(mali.read_bytes()).hexdigest() != 'b4c353ab4f3b428bd3eb88c04ad841087b5563441fe8ad8a66559a5cdf7a91d1':
+        if hashlib.sha256(mali.read_bytes()).hexdigest() != '1203e79b7bfabea9e3eaf016c8a673da0839ebd73efc53c929c8cd214ce64369':
             parser.error('unexpected lifecycle probe source')
         ctx.board['kernel']['patch_series'].append(str(diagnostics / 'life.series'))
     kernel.build(ctx, modules)
