@@ -116,6 +116,32 @@
 +	    p->p_exit_reason ? p->p_exit_reason->osr_namespace : 0,
 +	    p->p_exit_reason ? p->p_exit_reason->osr_code : 0);
 
+--- a/bsd/vfs/vfs_syscalls.c
++++ b/bsd/vfs/vfs_syscalls.c
+@@ -4837,4 +4837,22 @@
+ #endif /* CONFIG_SECLUDED_MEMORY */
+
+-	vnode_put(vp);
++	if (proc_getpid(p) == 1 && vnode_vtype(vp) == VREG) {
++		extern void tb365fc_life(const char *, int, unsigned, int, unsigned, uint64_t);
++		const char *job = vnode_getname(vp);
++		if (job) {
++			const char *group = NULL;
++			if (!strcmp(job, "com.apple.chronod.plist")) {
++				group = "chronod";
++			} else if (!strcmp(job, "com.apple.backboardd.plist")) {
++				group = "backboardd";
++			} else if (strstr(job, "iconservices") && strstr(job, ".plist")) {
++				group = "iconservicesagent";
++			}
++			vnode_putname(job);
++			if (group) {
++				tb365fc_life(group, 1, 5, 0, 0, 0);
++			}
++		}
++	}
++	vnode_put(vp);
+
 --- a/bsd/kern/kern_exec.c
 +++ b/bsd/kern/kern_exec.c
 @@ -1,4 +1,5 @@
