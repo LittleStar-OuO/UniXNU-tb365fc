@@ -1,0 +1,59 @@
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -4702,6 +4702,7 @@
+
+-	/* flag exec has occurred, notify only if it has not failed due to FP Key error */
+-	if (!error && ((p->p_lflag & P_LTERM_DECRYPTFAIL) == 0)) {
+-		proc_knote(p, NOTE_EXEC);
+-	}
++	/* flag exec has occurred, notify only if it has not failed due to FP Key error */
++	if (!error && ((p->p_lflag & P_LTERM_DECRYPTFAIL) == 0)) {
++		tb365fc_life(p->p_name, proc_getpid(p), 1, 0, 0, 0);
++		proc_knote(p, NOTE_EXEC);
++	}
+
+@@ -5307,6 +5308,7 @@
+
+-	/* flag exec has occurred, notify only if it has not failed due to FP Key error */
+-	if (exec_done && ((p->p_lflag & P_LTERM_DECRYPTFAIL) == 0)) {
+-		proc_knote(p, NOTE_EXEC);
+-	}
++	/* flag exec has occurred, notify only if it has not failed due to FP Key error */
++	if (exec_done && ((p->p_lflag & P_LTERM_DECRYPTFAIL) == 0)) {
++		tb365fc_life(p->p_name, proc_getpid(p), 1, 0, 0, 0);
++		proc_knote(p, NOTE_EXEC);
++	}
+
+--- a/bsd/kern/kern_exit.c
++++ b/bsd/kern/kern_exit.c
+@@ -1,4 +1,5 @@
+ #include <kern/boot_progress.h>
++extern void tb365fc_life(const char *, int, unsigned, int, unsigned, uint64_t);
+ /*
+  * Copyright (c) 2000-2016 Apple Inc. All rights reserved.
+  *
+@@ -1898,7 +1899,10 @@
+-	task_t task = proc_task(p);
+-
+-
+-	boot_progress_exit(proc_getpid(p),p->p_name,rv,
+-	    p->p_exit_reason ? p->p_exit_reason->osr_namespace : 0,
+-	    p->p_exit_reason ? p->p_exit_reason->osr_code : 0);
++	task_t task = proc_task(p);
++
++
++	tb365fc_life(p->p_name, proc_getpid(p), 2, rv,
++	    p->p_exit_reason ? p->p_exit_reason->osr_namespace : 0,
++	    p->p_exit_reason ? p->p_exit_reason->osr_code : 0);
++	boot_progress_exit(proc_getpid(p),p->p_name,rv,
++	    p->p_exit_reason ? p->p_exit_reason->osr_namespace : 0,
++	    p->p_exit_reason ? p->p_exit_reason->osr_code : 0);
+
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -1,4 +1,5 @@
+ #include <kern/boot_progress.h>
++extern void tb365fc_life(const char *, int, unsigned, int, unsigned, uint64_t);
+ /*
+  * Copyright (c) 2000-2020 Apple Inc. All rights reserved.
+  *

@@ -14,6 +14,7 @@ def main():
     for name in ('framework', 'out', 'kernelcache', 'abi'):
         parser.add_argument('--' + name, type=Path, required=True)
     parser.add_argument('-j', type=int, required=True)
+    parser.add_argument('--process-life', action='store_true', help='Retain bounded exec and exit records for six UI service groups')
     args = parser.parse_args()
     framework = args.framework.resolve(strict=True)
     out = args.out.resolve(strict=True)
@@ -49,6 +50,14 @@ def main():
         link.unlink()
         (overlay / name).rename(link)
     (overlay / 'scripts/build-arm-driver.py').replace(tree / 'scripts/build-arm-driver.py')
+    if args.process_life:
+        diagnostics = BOARD / 'patches/diag1178'
+        mali = tree / 'kits/tb365fc/NativeMali.cpp'
+        subprocess.run(['patch', '--batch', '--forward', '--fuzz=0', mali, '-i',
+                        diagnostics / 'life-mali.patch'], check=True)
+        if hashlib.sha256(mali.read_bytes()).hexdigest() != '0d77bf7d389447b372d19be390436a01ec0a920bff05117272e0ca9320316864':
+            parser.error('unexpected lifecycle probe source')
+        ctx.board['kernel']['patch_series'].append(str(diagnostics / 'life.series'))
     kernel.build(ctx, modules)
     kernel.prelink(ctx)
     subprocess.run([sys.executable, '-I', BOARD / 'scripts/audit-diagnostic-kernel.py', '--tree', tree], check=True)

@@ -1,0 +1,44 @@
+--- a/NativeMali.cpp
++++ b/NativeMali.cpp
+@@ -2104,8 +2104,41 @@
+     if (t < 405000000ULL || t >= 435000000ULL) return nullptr;
+     return &iconIntervals[(t - 405000000ULL) / 2000000ULL];
+ }
++struct LifeEvent {
++    uint64_t stamp, code;
++    int pid, status;
++    unsigned event, reason, ready;
++};
++static LifeEvent lifeEvents[6][8];
++static unsigned lifeCounts[6];
++extern "C" void tb365fc_life(const char *name, int pid, unsigned event, int status, unsigned reason, uint64_t code) {
++    const int kind = !strcmp(name, "Preferences") ? 0 : !strcmp(name, "SpringBoard") ? 1 :
++        !strcmp(name, "backboardd") ? 2 : !strncmp(name, "WidgetRenderer", 14) ? 3 :
++        !strcmp(name, "chronod") ? 4 : !strncmp(name, "iconservicesag", 14) ? 5 : -1;
++    if (kind < 0) return;
++    const unsigned index = __atomic_fetch_add(&lifeCounts[kind], 1u, __ATOMIC_RELAXED);
++    if (index >= 8) return;
++    auto &e = lifeEvents[kind][index];
++    e.stamp = jobUs(); e.pid = pid; e.event = event; e.status = status; e.reason = reason; e.code = code;
++    __atomic_store_n(&e.ready, 1u, __ATOMIC_RELEASE);
++}
++static void reportLife(unsigned sec) {
++    for (unsigned k = 0; k < 6; ++k) {
++        const unsigned n = __atomic_load_n(&lifeCounts[k], __ATOMIC_RELAXED);
++        unsigned saved = 0;
++        for (unsigned i = 0; i < n && i < 8; ++i) {
++            const auto &e = lifeEvents[k][i];
++            if (!__atomic_load_n(&e.ready, __ATOMIC_ACQUIRE)) continue;
++            ++saved;
++            kprintf("d2life sec=%u k=%u i=%u t=%llu pid=%d event=%u status=%x ns=%u code=%llx\n",
++                sec,k,i,(unsigned long long)e.stamp,e.pid,e.event,(unsigned)e.status,e.reason,(unsigned long long)e.code);
++        }
++        kprintf("d2life-count sec=%u k=%u seen=%u saved=%u overflow=%u\n",sec,k,n,saved,n>8?n-8:0);
++    }
++}
+ extern "C" unsigned tb365fc_reset_remaining();
+ extern "C" void reportWidgetGpu(unsigned sec) {
++    if (sec >= 560) reportLife(sec);
+     if(sec>=560) {
+         const auto saved = __atomic_load_n(&copyFailureCount, __ATOMIC_ACQUIRE);
+         for (unsigned i = 0; i < saved; ++i) {
