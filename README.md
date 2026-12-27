@@ -8,7 +8,7 @@
 
 ## 验证范围
 
-历史诊断构建已进入 SpringBoard，观察到 Mali 硬件作业和 GOP 显示复制。纹理读回仍有 CPU 参与。触摸、画面一致性、应用交互与稳定性尚未验收。第 1176 轮需要手动回收，diag1178 约 42 秒即返回 fastboot，没有新 XNU 日志。**自动复位尚未验证通过。**
+最后完成真机回收的是 1208：2171 个硬件作业未报失败，含图标服务 325 个；桌面两处图标已恢复，但五个组件仍白，图标服务会因非活跃内存限额退出。1209 仅离线构建及预检，未刷入。三层复位保护保留，不能保证全核死锁回收。**项目暂停，先读[恢复步骤](docs/workspace.md#resume)。**
 
 - [GPU 计划与验收标准](GPU适配推进计划与验收标准.md)定义通过条件；[推进日志](推进日志.md)记录逐轮证据和更正。
 - [历史交接与分区记录](docs/history/README.md)仅供溯源，不是操作指南。
@@ -33,6 +33,6 @@ python3 -I "$D/scripts/stage-abi-reference.py" --tree out/tb365fc/ipados-17.7.11
 ./unixnu build kernel -D "$D" --kernelcache "$KERNELCACHE"
 ```
 
-[配置](board.toml)按官方 sheng 的 21H461 配方分层。使用本地框架 `ea7ae06`、UEFI `c399733`、同级 `TB365FC-ShengUfs` Git 仓和 [锁文件](unixnu.lock)。板级存储子模块尚未发布；不要替换成 SM8550 驱动。固件需提供 [MT6835 DTB](proprietary-files.txt)。独立构建、保护检查和未闭合的 ABI 输入见[工程总览](docs/workspace.md)。以上为构建步骤，不是刷机指南。
+[配置](board.toml)按官方 sheng 的 21H461 配方分层。框架使用 `tb365fc-port` 分支，UFS、DarwinBoot 与 GopFramebuffer 使用锁定 gitlink，请按恢复步骤取回。固件需另备 [MT6835 DTB](proprietary-files.txt)。以上为构建步骤，不是刷机指南。
 
 [移植流程](https://unixnu.com/zh/porting/) · [设备仓库规范](https://unixnu.com/zh/porting/device-repository) · [适配记录格式](https://unixnu.com/zh/porting/records) · [GPU 参考](https://unixnu.com/porting/gpu)

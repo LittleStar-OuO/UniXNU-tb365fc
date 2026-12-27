@@ -10,3 +10,8 @@
 # Unified diff context adds a space before XNU tabs and blank lines.
 patches/xnu/tb365fc-mali-addon-window.patch whitespace=-space-before-tab,-blank-at-eol
 patches/xnu/tb365fc-early-boot.patch whitespace=-space-before-tab,-blank-at-eol
+
+# Byte-exact upstream headers and concatenated git diffs have locked hashes.
+gpu/userspace/recovery/drm/*.h -text whitespace=-trailing-space,-space-before-tab,cr-at-eol
+gpu/userspace/recovery/*.patch -text whitespace=-trailing-space,-space-before-tab
+gpu/userspace/recovery/Mali/*.h -text whitespace=-trailing-space,-space-before-tab

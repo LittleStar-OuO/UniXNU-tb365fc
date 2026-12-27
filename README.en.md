@@ -8,7 +8,7 @@ Experimental UniXNU device repository for the Lenovo Xiaoxin Pad 12.1 (2025), TB
 
 ## Verification scope
 
-Earlier diagnostic builds reached SpringBoard and demonstrated Mali hardware jobs and GOP display copies. Texture readback still involves the CPU. Touch, frame consistency, application interaction and stability remain unqualified. Round 1176 required manual recovery. Diag1178 returned to fastboot after about 42 seconds without a new XNU log. **Automatic recovery is not verified.**
+1208 was the last hardware run: 2,171 jobs including 325 icon jobs without reported GPU failures. Two sampled icons recovered. Five widgets remain white; the icon service exceeded its inactive memory limit. 1209 was built offline only. Automatic return was observed, not guaranteed against a complete lockup. **Paused: see [recovery notes](docs/workspace.md#resume).**
 
 - [GPU acceptance criteria](GPU适配推进计划与验收标准.md) and [experiment log](推进日志.md) track measurements and corrections in Chinese.
 - [Historical handovers and partition records](docs/history/README.md) are evidence, not instructions.
@@ -33,6 +33,6 @@ python3 -I "$D/scripts/stage-abi-reference.py" --tree out/tb365fc/ipados-17.7.11
 ./unixnu build kernel -D "$D" --kernelcache "$KERNELCACHE"
 ```
 
-The [board](board.toml) uses the 21H461 profile layout from sheng. Use framework `ea7ae06`, firmware `c399733`, the sibling `TB365FC-ShengUfs` Git repository and the [source lock](unixnu.lock). The storage fork is local; upstream SM8550 code is not a substitute. Firmware needs the [measured MT6835 DTB](proprietary-files.txt). See [workspace notes](docs/workspace.md) for offline checks and outstanding ABI inputs. Build steps are not deployment instructions.
+The [board](board.toml) uses the 21H461 profile layout from sheng. Use the `tb365fc-port` branches with pinned submodules. The [MT6835 DTB](proprietary-files.txt) and private inputs are separate. Build steps are not deployment instructions.
 
 [Porting](https://unixnu.com/porting/) · [Device repository](https://unixnu.com/porting/device-repository) · [Record format](https://unixnu.com/porting/records) · [GPU guide](https://unixnu.com/porting/gpu)

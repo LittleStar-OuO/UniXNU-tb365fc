@@ -64,7 +64,7 @@ cd /mnt/e/workspace/Repository/UniXNU/out/tb365fc/test-bootloop-20261029
 ```
 
 ### 4.3 烧写
-- 设备手动重启进 fastboot（USB 序列号 GSN01234，slot a）
+- 设备手动重启进 fastboot（USB 序列号 <DEVICE_SERIAL>，slot a）
 - `./flash-diagNNN.sh`（带 sha256 守卫，只会烧 vendor_boot_a）
 - `fastboot reboot`
 - 约 6–8 分钟后用 Iriun Webcam 通过 ffmpeg dshow 拍照，旋转 90° 读取持久摘要行（TSP0/TSP1/... /TSP ff/TSP f2 等）

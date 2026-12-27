@@ -1,0 +1,555 @@
+{
+  "MaliMetal": {
+    "base": "ed4d549635fe993e3a24c85a63727399521c3ef6",
+    "sha256": "ef0684f33faa27122eef4dee763ffc51a6a6394e8439012ef1ccca0de4b3ef40",
+    "steps": [
+      {
+        "oid": "8d8d8a4b48c7a4ba98879efec61f7f8db789a205",
+        "commit": "tree 53927ccb99cd9a45e6af2eb8cd94f644fad21151\nparent ed4d549635fe993e3a24c85a63727399521c3ef6\nauthor LittleStar-OuO <LittleStar-OuO@users.noreply.github.com> 1796511283 +0800\ncommitter LittleStar-OuO <LittleStar-OuO@users.noreply.github.com> 1796511283 +0800\n\nmetal-plugin: diag env for the tb365fc bring-up (MESA_LOG_FILE forward, PAN_I_WANT_A_BROKEN_VULKAN_DRIVER)\n",
+        "length": 4977
+      },
+      {
+        "oid": "c5759552199274fbb1d92f562ddb88e1ed45e1e4",
+        "commit": "tree 6c8b61306ce275049614bccc20259e0abec50c75\nparent 8d8d8a4b48c7a4ba98879efec61f7f8db789a205\nauthor LittleStar-OuO <LittleStar-OuO@users.noreply.github.com> 1796990902 +0800\ncommitter LittleStar-OuO <LittleStar-OuO@users.noreply.github.com> 1796990902 +0800\n\nmetal-plugin: make the tb365fc render server reach the panel (iPadOS 17.7.11, Mali-G57 MC2)\n\nThe port booted to a black panel although every GPU job succeeded. Working\nthrough it on the device (diag613-659), the causes turned out to be, in order:\n\n- The frontend's own cache helper read CTR_EL0, which this kernel traps at EL0:\n  the resulting SIGILL ended the render server ~100 draws into a session. The\n  line size is now a fixed 64 bytes (the smallest of the board's cores).\n- A surface imported as a copy never handed its picture back: the runtime gives\n  a texture whose Metal row pitch differs from the device's linear image a shadow\n  image, and reading the import buffer answers with the pre-render contents.\n  The write-back now goes through the runtime's own getBytes, the only path that\n  copies a shadow back.\n- The render server asked for a 10-bit extended-range framebuffer ('&w4a', 8 bytes\n  a texel) that the display backend rejects, so nearly every swap was refused.\n  Clearing QuartzCore's deep-framebuffer byte at device open lost that race\n  depending on the boot; it now happens when the bundle loads, and the display\n  surfaces come up plain BGRA (diag624 onwards: dswap rej=0).\n- No-copy buffers were answered with nil once the runtime refused a host-memory\n  import, which silently dropped CoreAnimation's decoded images.\n- The per-commit sweep that flushed every touched surface whole was measured and\n  found not to be the cost; it is off.\n\nVerified end to end on the panel: a forced clear reaches the screen (diag630\ngreen, diag631 blue, agreed by the kernel's scanout sample and the console\nwrite-back), and diag658-659 show the iPadOS home screen - wallpaper, dock and\napp icons with their labels, status bar - drawn through this stack.\n\nStill open, and recorded here so the next session does not rediscover it:\nclient processes (SpringBoard, the poster extensions) are refused a device, so\nwidgets stay blank; the render server stalls later in a session (shim STUCK);\nand commit-to-complete is ~570 ms because every surface still copies in and out\nof a shadow image.\n\nAlso kept, because three separate conclusions were chased and then retracted\nwhen the measurement itself proved wrong: state logs must print after the\nassignment, sampling must never read past a mapping's length, and a photograph\nof a dark screen proves nothing on its own.\n",
+        "length": 113154
+      },
+      {
+        "oid": "230279b5b4b063eba138daa05c6ba3e272e87e39",
+        "commit": "tree 80e0543345430711bbf3859806caabe07d80fe2c\nparent c5759552199274fbb1d92f562ddb88e1ed45e1e4\nauthor LittleStar-OuO <LittleStar-OuO@users.noreply.github.com> 1797009507 +0800\ncommitter LittleStar-OuO <LittleStar-OuO@users.noreply.github.com> 1797009507 +0800\n\ndiag655-669: rule out the pass, the write-back and the flush; box in the sampling\n\nThe board's render server has had a device since diag662 (the case 9 and stat\nfixes live in the mesa tree); what has stayed black is the picture the draws\nwrite. These are the probes and switches the diagnosis needed, left in place\nwith their boot-arg gates:\n\n- mali-red-clear=1 forces the display passes to load-clear opaque red and keep\n  every draw. With the draws skipped (mali-skip-draws=1,1,9999) the red lands\n  in the surface's own pages, so the clear, the write-back and the surface\n  texture are sound and the draws are what write black (diag667).\n- kSurfaceFlush is back on: the off state (diag645) was never shown to be\n  correct, only fast, and the run whose clear reached the surface had it on.\n  diag665 showed it is not what the black depends on either.\n- the write-back's pre-read samples the IOSurface's pages (after dc civac)\n  before any copy-back, which showed the render-to-surface chain does carry\n  the draws' output (diag666).\n- the per-draw texture dump reads the middle band, where a wallpaper's visible\n  picture is, and prints y: the BGR10_XR wallpaper holds a mid-grey there even\n  though the draws sample it to black (diag668).\n- narrowXR maps BGR10_XR to BGRA8 for the diag669 A/B: if the wallpaper then\n  shows up, the device's sampling of the runtime's R32_UINT extended-range\n  representation is the empty one.\n",
+        "length": 7145
+      },
+      {
+        "oid": "cae6ecaf0e641995bef4559c18128d1a70621d11",
+        "commit": "tree fac1d7506d931acebac4720ab96979427b2d4e4c\nparent 230279b5b4b063eba138daa05c6ba3e272e87e39\nauthor LittleStar-OuO <LittleStar-OuO@users.noreply.github.com> 1797010266 +0800\ncommitter LittleStar-OuO <LittleStar-OuO@users.noreply.github.com> 1797010266 +0800\n\ndiag670: run the bridge's own self-test from a boot arg to judge the runtime+PanVK rendering by itself\n",
+        "length": 1510
+      },
+      {
+        "oid": "0498587ed3cfb7eaf581610eaa0c75e51d5bead5",
+        "commit": "tree ffa4a7f83919c8dbcba3bedbc2e1e148971cc636\nparent cae6ecaf0e641995bef4559c18128d1a70621d11\nauthor LittleStar-OuO <LittleStar-OuO@users.noreply.github.com> 1797011075 +0800\ncommitter LittleStar-OuO <LittleStar-OuO@users.noreply.github.com> 1797011075 +0800\n\ndiag671: the self-test's cache goes to the user Library; backboardd cannot write /private/var/tmp\n",
+        "length": 1044
+      },
+      {
+        "oid": "639bd45a1cfc8e917ae679651afc8aa0e7f29f64",
+        "commit": "tree dcf5d16e17e6d94078f0084b77a93bc39d43c5c0\nparent 0498587ed3cfb7eaf581610eaa0c75e51d5bead5\nauthor LittleStar-OuO <LittleStar-OuO@users.noreply.github.com> 1797011908 +0800\ncommitter LittleStar-OuO <LittleStar-OuO@users.noreply.github.com> 1797011908 +0800\n\ndiag672: the self-test's cache dir mirrors the device-open path (Library/Caches/com.apple.<progname>)\n",
+        "length": 1668
+      },
+      {
+        "oid": "d9dad04f170f9e9911198e4ac098e6397606c5af",
+        "commit": "tree 0a8657e8589e783d44855339405d4252c814a426\nparent 639bd45a1cfc8e917ae679651afc8aa0e7f29f64\nauthor LittleStar-OuO <LittleStar-OuO@users.noreply.github.com> 1797013600 +0800\ncommitter LittleStar-OuO <LittleStar-OuO@users.noreply.github.com> 1797013600 +0800\n\ndiag673: the self-test's render step prints its quad and clear texels, which of the 16 are wrong\n",
+        "length": 1294
+      },
+      {
+        "oid": "11133e8e0fd9586edf7fe90d76ba9c7165d3567c",
+        "commit": "tree e66e80d807e2558248ebc159dab8591d97a3da4b\nparent d9dad04f170f9e9911198e4ac098e6397606c5af\nauthor LittleStar-OuO <LittleStar-OuO@users.noreply.github.com> 1797014868 +0800\ncommitter LittleStar-OuO <LittleStar-OuO@users.noreply.github.com> 1797014868 +0800\n\ndiag674: the self-test's texel values go straight to the kernel log (stderr is not forwarded at bundle load)\n",
+        "length": 1027
+      },
+      {
+        "oid": "ced1a820429c2189fcfbf7b6f51e7b97ff68f9b4",
+        "commit": "tree 68a76734fd46ea10532ad22406449e540c6e59ff\nparent 11133e8e0fd9586edf7fe90d76ba9c7165d3567c\nauthor LittleStar-OuO <LittleStar-OuO@users.noreply.github.com> 1797033930 +0800\ncommitter LittleStar-OuO <LittleStar-OuO@users.noreply.github.com> 1797033930 +0800\n\ndiag675: never run the self-test at bundle load - its GPU fault stopped the auto-bcb reset for five hours (diag674)\n",
+        "length": 1966
+      },
+      {
+        "oid": "7bb33a6cc18708e28e52cb0e209a1b41efcd6cb4",
+        "commit": "tree d503c22f5693c950acb71d57b578e996d8cf4e29\nparent ced1a820429c2189fcfbf7b6f51e7b97ff68f9b4\nauthor LittleStar-OuO <LittleStar-OuO@users.noreply.github.com> 1797039532 +0800\ncommitter LittleStar-OuO <LittleStar-OuO@users.noreply.github.com> 1797039532 +0800\n\ndiag681: combine mali-panvk-debug with the forced startup flag instead of clobbering it (the trace never reached the driver)\n",
+        "length": 1236
+      },
+      {
+        "oid": "94290fe6d4533c25c25c0547ce59a0a7d7065bae",
+        "commit": "tree 616c4853a5e1ceee37ca8170f5eba168511c2121\nparent 7bb33a6cc18708e28e52cb0e209a1b41efcd6cb4\nauthor LittleStar-OuO <LittleStar-OuO@users.noreply.github.com> 1797042267 +0800\ncommitter LittleStar-OuO <LittleStar-OuO@users.noreply.github.com> 1797042267 +0800\n\ndiag682: revert the diag669 format experiment and drop the diag666 pre probe\n\nBoth served their purpose: the f500->BGRA8 A/B showed no benefit, and the\nper-surface readback proved the clear lands in the surface's pages. The\npre probe also flushed the dcache 400 times a session, so it goes too.\nkSurfaceFlush stays on - the diag631 configuration that rendered.\n",
+        "length": 2690
+      },
+      {
+        "oid": "703f28136ac3bb7345b4f815c6048b84ba6599ce",
+        "commit": "tree 8960b38975ba75e2916a1c97c392e7b38f808a1e\nparent 94290fe6d4533c25c25c0547ce59a0a7d7065bae\nauthor LittleStar-OuO <LittleStar-OuO@users.noreply.github.com> 1797160598 +0800\ncommitter LittleStar-OuO <LittleStar-OuO@users.noreply.github.com> 1797160598 +0800\n\ndiag740: disable CA's generic uber pipeline and detached display planes\n\ndiag739 showed CA's generic composite (fixed_frag_lph_cph with every\nfc_image_function/fc_color_inputs switch on) sampling the real J120.HEIC\nwallpaper but writing opaque black into the display surface, while each\nfull-screen pass clears to black. mapple's VMLayer.m hit the same on\nTeraScale: the generic uber pipeline is huge and slow, and CA's small\nspecialized pipelines are what it should use instead. Disable it through\nCA's own debug option (CAGetDebugOptionEnvVariableName -> CASetDebugOption,\nCA_DISABLE_GENERIC_SHADERS) plus CA_DISABLE_DETACHED (static content handed\nto the display as a separate plane is not composited by the GOP scanout).\nSet both as env vars too, and retry the debug-option API in a thread because\nQuartzCore may not be mapped at constructor time.\n\nCo-Authored-By: LittleStar-OuO <LittleStar-OuO@users.noreply.github.com>\n",
+        "length": 5283
+      },
+      {
+        "oid": "af6e0bbac8111b45cf9b88a1e27cdef98b20fde1",
+        "commit": "tree 616c4853a5e1ceee37ca8170f5eba168511c2121\nparent 703f28136ac3bb7345b4f815c6048b84ba6599ce\nauthor LittleStar-OuO <LittleStar-OuO@users.noreply.github.com> 1797161534 +0800\ncommitter LittleStar-OuO <LittleStar-OuO@users.noreply.github.com> 1797161534 +0800\n\nRevert \"diag740: disable CA's generic uber pipeline and detached display planes\"\n\nThis reverts commit 703f28136ac3bb7345b4f815c6048b84ba6599ce.\n",
+        "length": 5283
+      },
+      {
+        "oid": "15d8c897b7de3db69dfe8e24a23d67b8307c811e",
+        "commit": "tree 6d51e992cbcd9ddc3f3d1d1602aa0d708ea9f04e\nparent af6e0bbac8111b45cf9b88a1e27cdef98b20fde1\nauthor LittleStar-OuO <LittleStar-OuO@users.noreply.github.com> 1797162973 +0800\ncommitter LittleStar-OuO <LittleStar-OuO@users.noreply.github.com> 1797162973 +0800\n\ndiag741: add NATIVE_METAL_NO_HOST_IMPORT diagnostic toggle\n\ndiag658 rendered the wallpaper (dscan bright=15724) with surfaces copied;\ndiag737+ copies surfaces via host import and the two-plane YCbCr wallpaper\n(J120.HEIC, 420f) is black. This env/marker toggle forces the pre-diag737\ncopy path so an A/B can tell whether host import broke the YCbCr surface.\nRead once at load; the marker /private/var/ngpu/debug/no-host-import exists\nbecause the render server's env is set before this bundle loads.\n\nCo-Authored-By: LittleStar-OuO <LittleStar-OuO@users.noreply.github.com>\n",
+        "length": 1864
+      },
+      {
+        "oid": "e4640f4c6d1437549a7da4a4d769f03ed2ceadf9",
+        "commit": "tree 5786c7c8bbf6175bad6e34af71f013071f95c912\nparent 15d8c897b7de3db69dfe8e24a23d67b8307c811e\nauthor LittleStar-OuO <LittleStar-OuO@users.noreply.github.com> 1797178913 +0800\ncommitter LittleStar-OuO <LittleStar-OuO@users.noreply.github.com> 1797178913 +0800\n\ndiag748: mali-dump-converted boot-arg sets M2V_DUMP_CONVERTED (diagnostic)\n\nCo-Authored-By: LittleStar-OuO <LittleStar-OuO@users.noreply.github.com>\n",
+        "length": 1295
+      },
+      {
+        "oid": "95a2f39d2f47f999a79adfa9b469109e97de8613",
+        "commit": "tree 10cec0b80c587dfd7939852bb3a09838f2cd0100\nparent e4640f4c6d1437549a7da4a4d769f03ed2ceadf9\nauthor LittleStar-OuO <LittleStar-OuO@users.noreply.github.com> 1797180090 +0800\ncommitter LittleStar-OuO <LittleStar-OuO@users.noreply.github.com> 1797180090 +0800\n\ndiag749: read the ycbcr converted image at 8-byte texel in the samp-tex probe (diag748 misread it as 4B)\n\nCo-Authored-By: LittleStar-OuO <LittleStar-OuO@users.noreply.github.com>\n",
+        "length": 2280
+      },
+      {
+        "oid": "5afe4d5eba89600bb5f049c3deeee3fc0b8b08aa",
+        "commit": "tree e63362bf8e8507389d205dec8916942e398d0768\nparent 95a2f39d2f47f999a79adfa9b469109e97de8613\nauthor LittleStar-OuO <LittleStar-OuO@users.noreply.github.com> 1797190087 +0800\ncommitter LittleStar-OuO <LittleStar-OuO@users.noreply.github.com> 1797190087 +0800\n\ndiag751: mali-linear-storage boot-arg sets M2V_LINEAR_STORAGE\n\nCo-Authored-By: LittleStar-OuO <LittleStar-OuO@users.noreply.github.com>\n",
+        "length": 1293
+      },
+      {
+        "oid": "a87ea88cfb16bbea8eca23f69cb55e9bee897008",
+        "commit": "tree 67a6147b817fa17ec0e87de0dbf108c188970b49\nparent 5afe4d5eba89600bb5f049c3deeee3fc0b8b08aa\nauthor LittleStar-OuO <LittleStar-OuO@users.noreply.github.com> 1797218439 +0800\ncommitter LittleStar-OuO <LittleStar-OuO@users.noreply.github.com> 1797218439 +0800\n\ndiag752: mali-convert-clear boot-arg sets M2V_CONVERT_CLEAR\n\nCo-Authored-By: LittleStar-OuO <LittleStar-OuO@users.noreply.github.com>\n",
+        "length": 1262
+      },
+      {
+        "oid": "ea4007db8d8346b0f4cbcf4c668c899773062fdb",
+        "commit": "tree 3a71feabb286c1a4621b51ecb1334739dd52647d\nparent a87ea88cfb16bbea8eca23f69cb55e9bee897008\nauthor LittleStar-OuO <LittleStar-OuO@users.noreply.github.com> 1797219799 +0800\ncommitter LittleStar-OuO <LittleStar-OuO@users.noreply.github.com> 1797219799 +0800\n\ndiag753: mali-convert-clear passes value (1|2)\n\nCo-Authored-By: LittleStar-OuO <LittleStar-OuO@users.noreply.github.com>\n",
+        "length": 1711
+      },
+      {
+        "oid": "10af14192b5bbd23e164f5efd77745db7ca2b8f8",
+        "commit": "tree 207c84d6302cecb403050edad1f00fb2c2226436\nparent ea4007db8d8346b0f4cbcf4c668c899773062fdb\nauthor LittleStar-OuO <LittleStar-OuO@users.noreply.github.com> 1797221489 +0800\ncommitter LittleStar-OuO <LittleStar-OuO@users.noreply.github.com> 1797221489 +0800\n\ndiag754: mali-nodisplaysync boot-arg forces CAMetalLayer displaySync off + >=3 drawables (mapple VMLayer fix for no-vblank stall)\n\nCo-Authored-By: LittleStar-OuO <LittleStar-OuO@users.noreply.github.com>\n",
+        "length": 3540
+      },
+      {
+        "oid": "43a11f0efdebbae383f866260a197ba5aedf763f",
+        "commit": "tree 6971a3b7a670bcbfdd30626301b09aae0d36fb8c\nparent 10af14192b5bbd23e164f5efd77745db7ca2b8f8\nauthor LittleStar-OuO <LittleStar-OuO@users.noreply.github.com> 1797224030 +0800\ncommitter LittleStar-OuO <LittleStar-OuO@users.noreply.github.com> 1797224030 +0800\n\ndiag756: mali-ca-noframetiming boot-arg sets CADisableFrameTiming (CA not gated on the missing vsync tick)\n\nCo-Authored-By: LittleStar-OuO <LittleStar-OuO@users.noreply.github.com>\n",
+        "length": 1341
+      },
+      {
+        "oid": "48ca37564642570474e3fbbf071e7192068fa595",
+        "commit": "tree 300eda35414ba6963a601e65b0660d2dd80eebcb\nparent 43a11f0efdebbae383f866260a197ba5aedf763f\nauthor LittleStar-OuO <LittleStar-OuO@users.noreply.github.com> 1797278419 +0800\ncommitter LittleStar-OuO <LittleStar-OuO@users.noreply.github.com> 1797278419 +0800\n\ndiag782: embedded minimal v9 draw+readback self-test (vkDrawSelfTest, spawned from openDevice; verdict via ICD native_mali_log as 'probe gfx: in=.. out=.. other=.. failed=..'); carries diag769 red-clear-layers frontend change\n",
+        "length": 26074
+      },
+      {
+        "oid": "94d4750fdb3f4a35f90d32e85f370c7f63f72e9e",
+        "commit": "tree e1a60591e50d4ea866276e200823ce83d5a835be\nparent 48ca37564642570474e3fbbf071e7192068fa595\nauthor LittleStar-OuO <LittleStar-OuO@users.noreply.github.com> 1797279450 +0800\ncommitter LittleStar-OuO <LittleStar-OuO@users.noreply.github.com> 1797279450 +0800\n\ndiag783: self-test uses the shim's vkGetInstanceProcAddr (gIcdHandle is the 91KB shim), native_mali_log via RTLD_DEFAULT fallback\n",
+        "length": 1368
+      },
+      {
+        "oid": "debeddb95add762332179c8e6dc546991256dd05",
+        "commit": "tree 716360e4be4ebf10f713cd2e86b4f1877bb5c51f\nparent 94d4750fdb3f4a35f90d32e85f370c7f63f72e9e\nauthor LittleStar-OuO <LittleStar-OuO@users.noreply.github.com> 1797280497 +0800\ncommitter LittleStar-OuO <LittleStar-OuO@users.noreply.github.com> 1797280497 +0800\n\ndiag784: add textured-triangle self-test (vkSampleSelfTest: 64x64 RGBA8 texture sampled via combined image sampler; green inside triangle, blue clear)\n",
+        "length": 30320
+      },
+      {
+        "oid": "eb8e350463d7b27bf721043fec23b1cdce4d8dea",
+        "commit": "tree a090d7a0ad016098a454533cca01b73009f0d66b\nparent debeddb95add762332179c8e6dc546991256dd05\nauthor LittleStar-OuO <LittleStar-OuO@users.noreply.github.com> 1797281519 +0800\ncommitter LittleStar-OuO <LittleStar-OuO@users.noreply.github.com> 1797281519 +0800\n\ndiag785: vkSampleSelfTest reuses the draw test's device/queue (a second instance in the process enumerates no physical device)\n",
+        "length": 4058
+      },
+      {
+        "oid": "f0913468585034c16857e2f06ecaba96044c0a41",
+        "commit": "tree 07a0023353fc28f68eb8331787aa11a8958d8f15\nparent eb8e350463d7b27bf721043fec23b1cdce4d8dea\nauthor LittleStar-OuO <LittleStar-OuO@users.noreply.github.com> 1797282559 +0800\ncommitter LittleStar-OuO <LittleStar-OuO@users.noreply.github.com> 1797282559 +0800\n\ndiag786: sample test texture made LINEAR-tiled (the CA layers/wallpaper are host-imported linear/buffer-backed images)\n",
+        "length": 908
+      },
+      {
+        "oid": "687b3ff979fbd51385a5e743f083eb978be80f6a",
+        "commit": "tree dcf270183d5d5d8b25001feba14fd2d4a5ef2c1f\nparent f0913468585034c16857e2f06ecaba96044c0a41\nauthor LittleStar-OuO <LittleStar-OuO@users.noreply.github.com> 1797283614 +0800\ncommitter LittleStar-OuO <LittleStar-OuO@users.noreply.github.com> 1797283614 +0800\n\ndiag787: add host-imported (VK_EXT_external_memory_host) green texture sampling test\n",
+        "length": 8917
+      },
+      {
+        "oid": "6dfac2294779bdb18486a37d5f907eccba5c687f",
+        "commit": "tree 6ad2eef09e5b2ab8abadc06cb91f16b81c8ddea0\nparent 687b3ff979fbd51385a5e743f083eb978be80f6a\nauthor LittleStar-OuO <LittleStar-OuO@users.noreply.github.com> 1797293674 +0800\ncommitter LittleStar-OuO <LittleStar-OuO@users.noreply.github.com> 1797293674 +0800\n\ndiag788: host-props via instance proc addr (gGetHostProps from gipa(instance)), log the extension-enabled createInstance result and the fn pointer\n",
+        "length": 2775
+      },
+      {
+        "oid": "50bbf998c9f1ab28fb5120ff698487017d8f08bc",
+        "commit": "tree 57c31a182e8f96164e8daed63e2c03add3551721\nparent 6dfac2294779bdb18486a37d5f907eccba5c687f\nauthor LittleStar-OuO <LittleStar-OuO@users.noreply.github.com> 1797294726 +0800\ncommitter LittleStar-OuO <LittleStar-OuO@users.noreply.github.com> 1797294726 +0800\n\ndiag789: self-test pipelines blend (src-alpha/one-minus-src-alpha), the CA draws that fault are the blending ones\n",
+        "length": 1922
+      },
+      {
+        "oid": "9ccba665adfceb918d666b242864f36b09a959fb",
+        "commit": "tree f7070b08bedd9d9dd85798c380f12ee436ef7df3\nparent 50bbf998c9f1ab28fb5120ff698487017d8f08bc\nauthor LittleStar-OuO <LittleStar-OuO@users.noreply.github.com> 1797295853 +0800\ncommitter LittleStar-OuO <LittleStar-OuO@users.noreply.github.com> 1797295853 +0800\n\ndiag790: draw self-test target is 1600x2560 (CA composite size) with a 64x64 sampled-pixel verdict\n",
+        "length": 2513
+      },
+      {
+        "oid": "dca5f42574d5fab2a25901eaa20d841b0115073c",
+        "commit": "tree a5b9e57e0bf741cc3e7f61682218ca68f4d30390\nparent 9ccba665adfceb918d666b242864f36b09a959fb\nauthor LittleStar-OuO <LittleStar-OuO@users.noreply.github.com> 1797296882 +0800\ncommitter LittleStar-OuO <LittleStar-OuO@users.noreply.github.com> 1797296882 +0800\n\ndiag791: correct the large-target verdict to the x/W + y/H < 1 half-plane with an edge band (diag790's gx+gy test was wrong for 1600x2560)\n",
+        "length": 1895
+      },
+      {
+        "oid": "5c7f59cee57d9941bae3f62b0410b5ab870866d7",
+        "commit": "tree 8fa886654a4adb3622660f3043592856bb992b7d\nparent dca5f42574d5fab2a25901eaa20d841b0115073c\nauthor LittleStar-OuO <LittleStar-OuO@users.noreply.github.com> 1797297924 +0800\ncommitter LittleStar-OuO <LittleStar-OuO@users.noreply.github.com> 1797297924 +0800\n\ndiag792: tex self-test render pass gets a second color attachment (DONT_CARE load/store, never written) like the CA composite's c1\n",
+        "length": 3577
+      },
+      {
+        "oid": "c3bc6d366005961ae1d540cd9ea2d91f1588b39f",
+        "commit": "tree eddc03d2b4fad0beaf90629a8a4b08269ce2f524\nparent 5c7f59cee57d9941bae3f62b0410b5ab870866d7\nauthor LittleStar-OuO <LittleStar-OuO@users.noreply.github.com> 1797298942 +0800\ncommitter LittleStar-OuO <LittleStar-OuO@users.noreply.github.com> 1797298942 +0800\n\ndiag793: tex self-test issues 15 draws in one pass (the CA composite pass has draws=15)\n",
+        "length": 856
+      },
+      {
+        "oid": "992d162c7d6ed56e03d5acf5d4ae6ea32dc70a57",
+        "commit": "tree 7b14cc6725c7485ae3ca9729fbd71db7a1f0d9ec\nparent c3bc6d366005961ae1d540cd9ea2d91f1588b39f\nauthor LittleStar-OuO <LittleStar-OuO@users.noreply.github.com> 1797299968 +0800\ncommitter LittleStar-OuO <LittleStar-OuO@users.noreply.github.com> 1797299968 +0800\n\ndiag794: tex/host self-tests use a 600x600 (non-power-of-two) texture like the CA image-client-storage layer\n",
+        "length": 767
+      },
+      {
+        "oid": "148af723c857418fef6548f422a0ab0b646214d2",
+        "commit": "tree dbb578123e846f9ab7e945c269fcd7d0a3f8304a\nparent 992d162c7d6ed56e03d5acf5d4ae6ea32dc70a57\nauthor LittleStar-OuO <LittleStar-OuO@users.noreply.github.com> 1797301013 +0800\ncommitter LittleStar-OuO <LittleStar-OuO@users.noreply.github.com> 1797301013 +0800\n\ndiag795: log up to 8 wrong host-import pixels (position + value) to see whether they are edge or scattered\n",
+        "length": 1657
+      },
+      {
+        "oid": "c8fcbb84f9e8b7b86f9984ca0408fd18897124a9",
+        "commit": "tree 72381fe170c141c1a681a22cc86e702bf2298560\nparent 148af723c857418fef6548f422a0ab0b646214d2\nauthor LittleStar-OuO <LittleStar-OuO@users.noreply.github.com> 1797305860 +0800\ncommitter LittleStar-OuO <LittleStar-OuO@users.noreply.github.com> 1797305860 +0800\n\ndiag799: widen the self-test edge band to 2 pixels (the 21 'wrong' host pixels were the rasterized diagonal, not texture content)\n",
+        "length": 1594
+      },
+      {
+        "oid": "bd6b31aa09f1e20aae4ac87b570d5af0176490d6",
+        "commit": "tree 43e44e243af69c7833432864256c1fcd91ae64ae\nparent c8fcbb84f9e8b7b86f9984ca0408fd18897124a9\nauthor LittleStar-OuO <LittleStar-OuO@users.noreply.github.com> 1797337483 +0800\ncommitter LittleStar-OuO <LittleStar-OuO@users.noreply.github.com> 1797337483 +0800\n\ndiag808: add a compute->storage-image self-test (texelFetch a host-filled texture, imageStore, readback) to isolate the YCbCr convert's RGB=0 between its plane reads and its storage write\n",
+        "length": 22104
+      },
+      {
+        "oid": "5b0a65b8fcfe634df9831e76dcee09776adc80e3",
+        "commit": "tree e9e73ea5c369c2a39c3df0e44fa58e0615141e9d\nparent bd6b31aa09f1e20aae4ac87b570d5af0176490d6\nauthor LittleStar-OuO <LittleStar-OuO@users.noreply.github.com> 1797337684 +0800\ncommitter LittleStar-OuO <LittleStar-OuO@users.noreply.github.com> 1797337684 +0800\n\ndiag809: add a storage-buffer->storage-image self-test (the YCbCr convert reads storage buffers, not textures, and its alpha=ff/RGB=0 points at the buffer reads)\n",
+        "length": 21553
+      },
+      {
+        "oid": "f252229e12a19d787a50397a886dac1e6026864f",
+        "commit": "tree e376374f178cd3d7e0099c1aa80786c7f3078bc1\nparent 5b0a65b8fcfe634df9831e76dcee09776adc80e3\nauthor LittleStar-OuO <LittleStar-OuO@users.noreply.github.com> 1797341501 +0800\ncommitter LittleStar-OuO <LittleStar-OuO@users.noreply.github.com> 1797341501 +0800\n\ndiag811: flush the host-mapped fill in the storage-buffer self-test (the memory is non-coherent here; without the flush the GPU reads stale zeros) - settles whether compb's zero is a test artifact or a real SSBO problem\n",
+        "length": 16423
+      },
+      {
+        "oid": "44aa3c041648b864499a13a13c213670421d58a3",
+        "commit": "tree 57a40aa0a8ae07e0f6f5a85d7e11f6ca8a177d10\nparent f252229e12a19d787a50397a886dac1e6026864f\nauthor LittleStar-OuO <LittleStar-OuO@users.noreply.github.com> 1797344657 +0800\ncommitter LittleStar-OuO <LittleStar-OuO@users.noreply.github.com> 1797344657 +0800\n\ndiag812: bracket SSBO submits and flush while mapped\n\nReversing probe order moved the VA-zero execute fault to the update probe in two processes. Type 0 lacks HOST_VISIBLE, so these runs cannot establish host cache behavior.\n",
+        "length": 4740
+      },
+      {
+        "oid": "e570b4efb4bc29256e55b6245755542d009bb38b",
+        "commit": "tree 251211becdc94e8120ce3ec4363ca397b47cffd1\nparent 44aa3c041648b864499a13a13c213670421d58a3\nauthor LittleStar-OuO <LittleStar-OuO@users.noreply.github.com> 1797345603 +0800\ncommitter LittleStar-OuO <LittleStar-OuO@users.noreply.github.com> 1797345603 +0800\n\ndiag813: require coherent host-visible memory for mapped probe buffers\n\nBoth captured mapped SSBO probes passed on type 1. Both update probes still hit VA-zero execute faults before reporting fence completion.\n",
+        "length": 5211
+      },
+      {
+        "oid": "9546f045723479eb5e47b555d61b2b78f5270cf1",
+        "commit": "tree 560d3f0502c73264620f930d7abd2d1fba261219\nparent e570b4efb4bc29256e55b6245755542d009bb38b\nauthor LittleStar-OuO <LittleStar-OuO@users.noreply.github.com> 1797348316 +0800\ncommitter LittleStar-OuO <LittleStar-OuO@users.noreply.github.com> 1797348316 +0800\n\ndiag815: isolate embedded Vulkan probes from system GPU workloads\n\nFour processes reported the probes off; two fragment bus faults remained. The opt-in host test now uses queried image layout and a distinct color, compiled but not yet run.\n",
+        "length": 9251
+      },
+      {
+        "oid": "2f079a77c83eb7edd494b02d083d15a5a1f0c1c1",
+        "commit": "tree 4a6b4acbfe799ef452d0f3f927736f5effd6c85d\nparent 9546f045723479eb5e47b555d61b2b78f5270cf1\nauthor LittleStar-OuO <LittleStar-OuO@users.noreply.github.com> 1797353742 +0800\ncommitter LittleStar-OuO <LittleStar-OuO@users.noreply.github.com> 1797353742 +0800\n\ndiag821: correlate sampled layer readback with backing and commit\n\nAll six 600x600 reads had 41011 colored pixels outside the first 64 rows. No sampled backing was a lazy copy. Include the earlier plain attachment trace used in this build.\n",
+        "length": 6125
+      },
+      {
+        "oid": "0e77facd14e40b8724a8f402aeaf922a3f63646e",
+        "commit": "tree b7c8bf9807068974c3859bc83c9888d44d286bc6\nparent 2f079a77c83eb7edd494b02d083d15a5a1f0c1c1\nauthor LittleStar-OuO <LittleStar-OuO@users.noreply.github.com> 1797358244 +0800\ncommitter LittleStar-OuO <LittleStar-OuO@users.noreply.github.com> 1797358244 +0800\n\ndiag826: isolate buffer-backed sampling with an opt-in independent image\n\nSeven matching fragment jobs completed instead of faulting, but all sampled outputs were zero. This is a diagnostic control, not a rendering fix.\n",
+        "length": 2789
+      },
+      {
+        "oid": "e437517043ebfe8acedf60c26a00cc9159a58d1c",
+        "commit": "tree 3ee8dfdd11ae72f61e59220b73d6f34ed032bb31\nparent 0e77facd14e40b8724a8f402aeaf922a3f63646e\nauthor LittleStar-OuO <LittleStar-OuO@users.noreply.github.com> 1797375770 +0800\ncommitter LittleStar-OuO <LittleStar-OuO@users.noreply.github.com> 1797375770 +0800\n\ndiag829: isolate buffer-backed texture pitch and allocation length\n\nAll six matching jobs completed with ordinary storage at the original 2400-byte pitch and 1441792-byte length. Output samples remain black.\n",
+        "length": 4241
+      },
+      {
+        "oid": "ace7df51683a33c161133e031037d296c3c4ca33",
+        "commit": "tree f0f06ce45ecdb2a6d3acd4a28207ac4927126144\nparent e437517043ebfe8acedf60c26a00cc9159a58d1c\nauthor LittleStar-OuO <LittleStar-OuO@users.noreply.github.com> 1797376685 +0800\ncommitter LittleStar-OuO <LittleStar-OuO@users.noreply.github.com> 1797376685 +0800\n\ndiag830: distinguish texture recreation from changing buffer storage\n\nAll six same-buffer rebinds reproduced the fragment failures. Fresh ordinary buffers with matching pitch and length completed in diag829.\n",
+        "length": 3294
+      },
+      {
+        "oid": "6bd0e84384164e9c7db7d7f2f6287e0af484df2e",
+        "commit": "tree c8e8ab28f767fa7597d55899aedba30947cad5b1\nparent ace7df51683a33c161133e031037d296c3c4ca33\nauthor LittleStar-OuO <LittleStar-OuO@users.noreply.github.com> 1797377706 +0800\ncommitter LittleStar-OuO <LittleStar-OuO@users.noreply.github.com> 1797377706 +0800\n\ndiag831: compare fresh imported pages against ordinary buffer storage\n\nAll six replacements were accepted and the matching fragment jobs failed. Original client pages are not required to reproduce this failure.\n",
+        "length": 3150
+      },
+      {
+        "oid": "d11926595ce10c3aa80e1c7852fa9c51a2011a5a",
+        "commit": "tree 5f47f8d243f11e5d09762f0b303e2fcd268a29fd\nparent 6bd0e84384164e9c7db7d7f2f6287e0af484df2e\nauthor LittleStar-OuO <LittleStar-OuO@users.noreply.github.com> 1797380507 +0800\ncommitter LittleStar-OuO <LittleStar-OuO@users.noreply.github.com> 1797380507 +0800\n\ndiag833: isolate no-copy pitch at fixed capacity\n\nAt 1507328 bytes the 2400 pitch failed six matching jobs; 2432 completed all seven. Scanout remains black.\n",
+        "length": 3985
+      },
+      {
+        "oid": "45b9345c93a90db53823be015d1939f28880845c",
+        "commit": "tree f46570a6cea0b2f326d70f69c1bb0ea512f150f6\nparent d11926595ce10c3aa80e1c7852fa9c51a2011a5a\nauthor LittleStar-OuO <LittleStar-OuO@users.noreply.github.com> 1797381561 +0800\ncommitter LittleStar-OuO <LittleStar-OuO@users.noreply.github.com> 1797381561 +0800\n\ndiag834: reject unsupported explicit linear pitches for host images\n\nUse Panfrost's per-format alignment so the runtime can select its shadow path. Six original layer jobs completed without repacking; black scanout remains.\n",
+        "length": 1432
+      },
+      {
+        "oid": "f5bcd0914ab83e6b5788b698114e5c40674aeceb",
+        "commit": "tree 089d9dceca0819c554ebffbac5a1276c32bf2b88\nparent 45b9345c93a90db53823be015d1939f28880845c\nauthor LittleStar-OuO <LittleStar-OuO@users.noreply.github.com> 1797385972 +0800\ncommitter LittleStar-OuO <LittleStar-OuO@users.noreply.github.com> 1797385972 +0800\n\ndiag839: trace an opaque test texture through the original CA draws\n\nEarly screen jobs showed 24/256 colored samples and four scanouts matched the expected layer area. This is not normal desktop output.\n",
+        "length": 2272
+      },
+      {
+        "oid": "7ea3e207ddfc74030af31a98248b01f18076acae",
+        "commit": "tree cf4f1de35b8ef24928c29b41476ffdf1d44ee65d\nparent f5bcd0914ab83e6b5788b698114e5c40674aeceb\nauthor LittleStar-OuO <LittleStar-OuO@users.noreply.github.com> 1797391244 +0800\ncommitter LittleStar-OuO <LittleStar-OuO@users.noreply.github.com> 1797391244 +0800\n\ndiag841c: test CA spatial sampling with four distinct opaque quadrants\n\nAll seven input checks matched. Four scanout hashes matched a uniformly red rectangle instead of four quadrants.\n",
+        "length": 3385
+      },
+      {
+        "oid": "9a7e91b95f4ccac99488f1aa47bc7d4fa0b1da83",
+        "commit": "tree 4df121f8a74bbea0364238372703ee531fc9e8eb\nparent 7ea3e207ddfc74030af31a98248b01f18076acae\nauthor LittleStar-OuO <LittleStar-OuO@users.noreply.github.com> 1797392204 +0800\ncommitter LittleStar-OuO <LittleStar-OuO@users.noreply.github.com> 1797392204 +0800\n\ndiag842: distinguish origin texel sampling with a coordinate gradient\n\nFive early readbacks at five positions and four scan hashes matched a solid rectangle of the unique origin color.\n",
+        "length": 3310
+      },
+      {
+        "oid": "68e1ee0c0148f8477cab0abcf616a7777c1c704c",
+        "commit": "tree 4cfb57470f48338ebb5fa993ce6ac9dcca7279a5\nparent 9a7e91b95f4ccac99488f1aa47bc7d4fa0b1da83\nauthor LittleStar-OuO <LittleStar-OuO@users.noreply.github.com> 1797396201 +0800\ncommitter LittleStar-OuO <LittleStar-OuO@users.noreply.github.com> 1797396201 +0800\n\ndiag846: distinguish vertex buffer consumption from UV response by shifting geometry\n",
+        "length": 6873
+      },
+      {
+        "oid": "b5fe2752197b163ef177261474e9b0e9c6a29dc6",
+        "commit": "tree e0590cbc9ad6bd1dee957fb8a8aacde174f6febe\nparent 68e1ee0c0148f8477cab0abcf616a7777c1c704c\nauthor LittleStar-OuO <LittleStar-OuO@users.noreply.github.com> 1797400592 +0800\ncommitter LittleStar-OuO <LittleStar-OuO@users.noreply.github.com> 1797400592 +0800\n\ndiag850: restore Valhall JM texture coordinates with fragment varying descriptors\n\nMatch the compiled vertex layout and reserve LD_VAR attributes before the sampler and dynamic buffers. Verify with five gradient samples and the scanout hash on TB365FC.\n",
+        "length": 9085
+      },
+      {
+        "oid": "c7a24fa72c64df909dca68d50b4c0053e6cdaa45",
+        "commit": "tree 1d99067e10b3da2bba7ce5bff4de078a954713e6\nparent b5fe2752197b163ef177261474e9b0e9c6a29dc6\nauthor LittleStar-OuO <LittleStar-OuO@users.noreply.github.com> 1797420430 +0800\ncommitter LittleStar-OuO <LittleStar-OuO@users.noreply.github.com> 1797420430 +0800\n\ndiag868: archive the v9 JM color-only rasterization order patch for the tested Mesa tree\n",
+        "length": 1107
+      },
+      {
+        "oid": "be71c9c0a9ff9620601883d48a58112660ce3f52",
+        "commit": "tree c3d98d06b3867180492825badc0f83424b8e2d0d\nparent c7a24fa72c64df909dca68d50b4c0053e6cdaa45\nauthor LittleStar-OuO <LittleStar-OuO@users.noreply.github.com> 1797421504 +0800\ncommitter LittleStar-OuO <LittleStar-OuO@users.noreply.github.com> 1797421504 +0800\n\nPreserve framebuffer fetch for programmable blending on color-ordered PanVK\n\nKeep EDR narrowing independent of destination reads and retain attachment formats before releasing the pipeline descriptor. The diagnostic frontend passed dual-surface scanout on TB365FC; the stripped-down change was cross-compiled separately.\n",
+        "length": 2704
+      },
+      {
+        "oid": "e0ef9a862d42d548a179ddd8459505d2cd0343ae",
+        "commit": "tree d19ef254e88135bee4c856bf922dc2cb3c9eed4a\nparent be71c9c0a9ff9620601883d48a58112660ce3f52\nauthor LittleStar-OuO <LittleStar-OuO@users.noreply.github.com> 1797422391 +0800\ncommitter LittleStar-OuO <LittleStar-OuO@users.noreply.github.com> 1797422391 +0800\n\ndiag870: protect ordered and preserved color attachments from forward pixel kill on v9 JM\n",
+        "length": 2437
+      },
+      {
+        "oid": "be527ead564fe8b14a8e3cb4247e7e5cfaf07f6e",
+        "commit": "tree 18e70ed8a41b9ed40b0e9680d06a3f502761b3b6\nparent e0ef9a862d42d548a179ddd8459505d2cd0343ae\nauthor LittleStar-OuO <LittleStar-OuO@users.noreply.github.com> 1797431543 +0800\ncommitter LittleStar-OuO <LittleStar-OuO@users.noreply.github.com> 1797431543 +0800\n\nAvoid AFBC graphics uploads for optimal R8 transfer destinations on Valhall v9 JM\n\nKeep explicit modifiers intact. The compute copy control restored all 144 sampled mask rows on TB365FC; this narrower layout rule has been cross-compiled.\n",
+        "length": 971
+      },
+      {
+        "oid": "5ec74ab3cab093dcfe3a0c5b8eb2b2485872ced6",
+        "commit": "tree 5ae465923f3ed26eac4c5b26cfe1bdebc1b4f883\nparent be527ead564fe8b14a8e3cb4247e7e5cfaf07f6e\nauthor LittleStar-OuO <LittleStar-OuO@users.noreply.github.com> 1797435304 +0800\ncommitter LittleStar-OuO <LittleStar-OuO@users.noreply.github.com> 1797435304 +0800\n\nAvoid truncated BGRA8 uploads on Valhall v9 JM alongside R8 masks\n",
+        "length": 1032
+      },
+      {
+        "oid": "dcec9a77dcf896e7817ced65df34241afc218cbc",
+        "commit": "tree 0cb1f38eb211155a8b7d18c4b231f052318dc1df\nparent 5ec74ab3cab093dcfe3a0c5b8eb2b2485872ced6\nauthor LittleStar-OuO <LittleStar-OuO@users.noreply.github.com> 1797482236 +0800\ncommitter LittleStar-OuO <LittleStar-OuO@users.noreply.github.com> 1797482236 +0800\n\nAvoid staging tightly packed single-image buffer readbacks\n\nCompare 21 full display reads against the row layout on TB365FC with no differing rows. Retain row packing for pitched or multi-image reads.\n",
+        "length": 1521
+      },
+      {
+        "oid": "faafc6aa9cdc7b7ab5f14a13c045f076b3326216",
+        "commit": "tree cb5b82e4288a04cedc51f6803e41fd07b92e55ac\nparent dcec9a77dcf896e7817ced65df34241afc218cbc\nauthor LittleStar-OuO <LittleStar-OuO@users.noreply.github.com> 1797510014 +0800\ncommitter LittleStar-OuO <LittleStar-OuO@users.noreply.github.com> 1797510014 +0800\n\nAvoid truncated RGBA8 icon uploads on Valhall v9 JM\n",
+        "length": 1054
+      },
+      {
+        "oid": "96765a652f0b7a1fa734358e0c395cc0d5ef8e86",
+        "commit": "tree dcbeaa60f6e3157fb65786072f33f72889f86d2c\nparent faafc6aa9cdc7b7ab5f14a13c045f076b3326216\nauthor LittleStar-OuO <LittleStar-OuO@users.noreply.github.com> 1797552375 +0800\ncommitter LittleStar-OuO <LittleStar-OuO@users.noreply.github.com> 1797552375 +0800\n\nMatch WidgetRenderer_Default during Mali Metal device discovery\n",
+        "length": 1240
+      }
+    ]
+  },
+  "mesa-git": {
+    "base": "85fda3b36405bcaea8bffc64aa4f2651dc90770d",
+    "sha256": "91b176b4912c2237e5fe06c941a29b79b42e6b480fd147ead2b8ccdf1834ed24",
+    "steps": [
+      {
+        "oid": "b595f1c92ed5ad0059c27af8796336ab304f1396",
+        "commit": "tree 37b02ee9360d763811ad1d7889ff56b1ed68f05a\nparent 85fda3b36405bcaea8bffc64aa4f2651dc90770d\nauthor LittleStar-OuO <LittleStar-OuO@users.noreply.github.com> 1796991458 +0800\ncommitter LittleStar-OuO <LittleStar-OuO@users.noreply.github.com> 1796991458 +0800\n\npanvk: build and run the v9 driver on Darwin/XNU for a Mali-G57 MC2\n\nThe board's GPU is reached through an XNU kernel driver rather than a DRM node,\nso PanVK needs a host that has no libdrm, no syncobj and no dma-fence, and a\ndevice that must be found without enumerating PCI or /dev/dri.\n\n- native_drm_darwin.c: the libdrm stand-in. It opens the accelerator's user\n  client, answers the version query as \"panfrost\" so the driver accepts the\n  node, backs syncobjs with kernel fences, and hands BO handles to the driver.\n- NativeMaliABI.h: the shared contract with the kernel driver (BO table, submit\n  request and reply, host-page import), kept in step with mali_uapi.h.\n- Host-pointer import (VK_EXT_external_memory_host) for buffers, so a client's\n  own pages can back a BO.\n- Apple entrypoints and the Darwin build wiring, plus the v9 job-chain and\n  precompiled-shader paths the board needs.\n- cache_ops_aarch64: a fixed line size on Darwin, where reading CTR_EL0 at EL0\n  traps.\n\nOne deliberate omission, recorded because it cost a day: advertising host\nallocation support for *images* makes Metal's runtime alias a client's IOSurface\ninstead of copying through a shadow image - and on this hardware the writes then\nnever reach the surface, so a render pass that clears and draws leaves the\nbuffer untouched. The query is left reporting no support, which keeps the\ncopy-in/copy-out path that is known to reach the panel.\n",
+        "length": 157183
+      },
+      {
+        "oid": "578f58d86a45fe20705c22a29759a5ea8f8b6fbe",
+        "commit": "tree 48d9136b175d6c49b7df10a0c69ebcbd774a2dcb\nparent b595f1c92ed5ad0059c27af8796336ab304f1396\nauthor LittleStar-OuO <LittleStar-OuO@users.noreply.github.com> 1796993978 +0800\ncommitter LittleStar-OuO <LittleStar-OuO@users.noreply.github.com> 1796993978 +0800\n\npanvk: drop the synthetic render dev_t; the shim already answers stat()\n\ndiag658 replaced get_drm_device_ids()'s failure path with a constant synthetic\nrdev, on the assumption that the libdrm stand-in's /dev/dri/renderD128 cannot be\nstat'ed. It can: native_stat() in native_drm_darwin.c answers stat for any\n/dev/dri/* path, returns success, and gives each node its own st_rdev. Upstream's\ncode therefore needs no change here.\n\nThe constant made every node collapse onto one device id, and from diag658 on\nevery client process except the render server failed to create a device:\n`device refused: device: NoDevice` 27 times per run, 15 of them iconservicesagent\n- which is what drew app icons and widgets as blank white blocks on an otherwise\ncorrect home screen. diag641-656 show zero refusals.\n\nRestored upstream; the only port change this file still needs is\nPER_ARCH_FUNCS(9) for the board's v9 entrypoints.\n",
+        "length": 2203
+      },
+      {
+        "oid": "9f173a0da81c1ef4e10aa67809cf15c2934485c4",
+        "commit": "tree eeae7e07241a4753e6e839569ddb6abd9dd6f7dc\nparent 578f58d86a45fe20705c22a29759a5ea8f8b6fbe\nauthor LittleStar-OuO <LittleStar-OuO@users.noreply.github.com> 1796998245 +0800\ncommitter LittleStar-OuO <LittleStar-OuO@users.noreply.github.com> 1796998245 +0800\n\npanvk: accept arch 9 in the physical device's arch switch\n\nThe board's Mali-G57 MC2 is JM architecture 9. The arch switch in\npanvk_physical_device_init_kbase listed only 6/7/14 and 10/12/13, so arch 9\nfell through to default and the physical device was refused with\nVK_ERROR_INCOMPATIBLE_DRIVER. That reached Metal as `device: NoDevice` for\nbackboardd - the render server never got a device, which is why no\n`status:` telemetry was emitted from diag657 on and the desktop picture\nhad to come from somewhere other than the GPU.\n\nThis line was part of the v9 port that a `git checkout` of this file during\ndiag657 destroyed; the PER_ARCH_FUNCS(9) declaration was restored then but\nthis switch case was missed, so every run since has been building a v9 ICD\nthat refuses its own arch.\n",
+        "length": 518
+      },
+      {
+        "oid": "0505c207a1c2c48ce256f21db983ad8d70bd162e",
+        "commit": "tree 21ef623344088cbe1f0e9fb1b0f47ad5284a2b6f\nparent 9f173a0da81c1ef4e10aa67809cf15c2934485c4\nauthor LittleStar-OuO <LittleStar-OuO@users.noreply.github.com> 1797002225 +0800\ncommitter LittleStar-OuO <LittleStar-OuO@users.noreply.github.com> 1797002225 +0800\n\npanvk: tolerate the pseudo render node's stat failure instead of losing the device\n\nThe libdrm stand-in reports /dev/dri/renderD128 as a pseudo node, and the\nICD's stat() resolves to libSystem rather than the stand-in's native_stat:\ndiag656's in-driver probe printed `pv stat /dev/dri/renderD128 rc=-1 errno=2`\nin a session whose device creation succeeded, so the stat always fails here.\nUpstream turns that into VK_ERROR_INITIALIZATION_FAILED, which loses the\nphysical device and reaches Metal as `device refused: Vulkan(-3)`.\n\nLeave the ids at 0 on failure, as the working 656 build did. A non-zero\nsynthetic rdev (diag658) is not an alternative: every client process lost\nits device with it while the render server kept working.\n",
+        "length": 2518
+      },
+      {
+        "oid": "d39ae4968faef2165bc1ea3b0bea9b19668c942c",
+        "commit": "tree 52aa8afca0f92749de11c97ae9d7dbdd4d14d79d\nparent 0505c207a1c2c48ce256f21db983ad8d70bd162e\nauthor LittleStar-OuO <LittleStar-OuO@users.noreply.github.com> 1797018154 +0800\ncommitter LittleStar-OuO <LittleStar-OuO@users.noreply.github.com> 1797018154 +0800\n\npanvk/v9: log the MALLOC_VERTEX job's render-target mask beside the shader's written outputs and the attachment map\n",
+        "length": 1861
+      },
+      {
+        "oid": "d01e9aec52edbb8ad2264f5ced0435a77cd8d6b3",
+        "commit": "tree 18dc29e7b78cff046f8b2f7f82b3a586c07f487c\nparent d39ae4968faef2165bc1ea3b0bea9b19668c942c\nauthor LittleStar-OuO <LittleStar-OuO@users.noreply.github.com> 1797025784 +0800\ncommitter LittleStar-OuO <LittleStar-OuO@users.noreply.github.com> 1797025784 +0800\n\npanvk/v9: log the batch-close fragment job's gate (fb desc, first_tiler, load/store) beside the v9 rtmask line\n",
+        "length": 1522
+      },
+      {
+        "oid": "ca911ae2bef1dabb49b96020be13435dc33255cb",
+        "commit": "tree d6a77974c1693488e8aeb6c6a60991506c5f8e8f\nparent d01e9aec52edbb8ad2264f5ced0435a77cd8d6b3\nauthor LittleStar-OuO <LittleStar-OuO@users.noreply.github.com> 1797034821 +0800\ncommitter LittleStar-OuO <LittleStar-OuO@users.noreply.github.com> 1797034821 +0800\n\npanvk/v9: after the tiler chain, log the tiler heap's first words - whether the geometry reached the tiler at all\n",
+        "length": 1528
+      },
+      {
+        "oid": "9caafce11ead125c39a12cec628156161ffcfc29",
+        "commit": "tree c45844246b223e6aa5104aa12dc91fc64a67d142\nparent ca911ae2bef1dabb49b96020be13435dc33255cb\nauthor LittleStar-OuO <LittleStar-OuO@users.noreply.github.com> 1797035796 +0800\ncommitter LittleStar-OuO <LittleStar-OuO@users.noreply.github.com> 1797035796 +0800\n\npanvk/v9: log the vertex stage's own numbers (no_psiz offset, secondary split, varying layout, SPDs)\n",
+        "length": 1854
+      },
+      {
+        "oid": "1a4564654af936c0ea78e1e0b5f906a7e60762f8",
+        "commit": "tree b8780d5a5a3573f4f97be6f125438a67c470413a\nparent 9caafce11ead125c39a12cec628156161ffcfc29\nauthor LittleStar-OuO <LittleStar-OuO@users.noreply.github.com> 1797036729 +0800\ncommitter LittleStar-OuO <LittleStar-OuO@users.noreply.github.com> 1797036729 +0800\n\npanvk/v9: log whether the vertex buffers are bound (address/size) beside the attribute masks\n",
+        "length": 1488
+      },
+      {
+        "oid": "b396af4c4aba06398cf9db94e2d5d785ef2ff858",
+        "commit": "tree 2e91606fd59f90aef0e8ec015a7fe21f81b43891\nparent 1a4564654af936c0ea78e1e0b5f906a7e60762f8\nauthor LittleStar-OuO <LittleStar-OuO@users.noreply.github.com> 1797037587 +0800\ncommitter LittleStar-OuO <LittleStar-OuO@users.noreply.github.com> 1797037587 +0800\n\npanvk/v9: log the pipeline's vertex stride and first attributes beside the bound buffers\n",
+        "length": 1483
+      },
+      {
+        "oid": "8107ff129d530aea0049f572ec7a146b11e54a02",
+        "commit": "tree 2d5c028ac08d1b2482855ad9cbd2e1d55e08b25b\nparent b396af4c4aba06398cf9db94e2d5d785ef2ff858\nauthor LittleStar-OuO <LittleStar-OuO@users.noreply.github.com> 1797037663 +0800\ncommitter LittleStar-OuO <LittleStar-OuO@users.noreply.github.com> 1797037663 +0800\n\npanvk/v9: fix the vertex binding field name (input_rate); the stride/attribute log builds\n",
+        "length": 966
+      },
+      {
+        "oid": "fa8dc8d7d4202226a12bf5ae80ffadfa6889b9c2",
+        "commit": "tree dba0f9f34a7e7d4d75ecaef0afc72be144069774\nparent 8107ff129d530aea0049f572ec7a146b11e54a02\nauthor LittleStar-OuO <LittleStar-OuO@users.noreply.github.com> 1797042267 +0800\ncommitter LittleStar-OuO <LittleStar-OuO@users.noreply.github.com> 1797042267 +0800\n\ndiag682: map the tiler heap on the host and read it back after the vtc submit\n\nThe v9 draw path packs every MALLOC_VERTEX field identically to the\nupstream reference (zenithblue jm-v9 002), so the remaining unknown is\nwhether the tiler writes any tile list. NO_MMAP left addr.host NULL and\nthe probe never ran; the shim's mmap() maps real BOs through\nIOConnectMapMemory64 (sample_positions already works this way).\n",
+        "length": 3892
+      },
+      {
+        "oid": "4cc2df877d906112d0bf426150829ad894d24807",
+        "commit": "tree de3047f70c48a4bed53e5258b51ead6f992cca89\nparent fa8dc8d7d4202226a12bf5ae80ffadfa6889b9c2\nauthor LittleStar-OuO <LittleStar-OuO@users.noreply.github.com> 1797043308 +0800\ncommitter LittleStar-OuO <LittleStar-OuO@users.noreply.github.com> 1797043308 +0800\n\ndiag683: scan the tiler heap and print the fragment job's window and render target\n\ndiag682 showed the tiler's bottom/top moving while the heap's first words\nstay 0xff00ff00 (uninitialized DRAM here), so the tile data - if any - is\nnot at the heap base. Scan the first 128 KiB for non-fill words, and\nprint the fragment job's tile window and the first RT address to tell a\nbound/address problem apart from an empty tile list.\n",
+        "length": 5672
+      },
+      {
+        "oid": "fa8c85676b0b8a931258a2cfbccbca765a5e4967",
+        "commit": "tree c8b0a1b67719bb1b0dc47c4c1283c4192eba844f\nparent 4cc2df877d906112d0bf426150829ad894d24807\nauthor LittleStar-OuO <LittleStar-OuO@users.noreply.github.com> 1797045852 +0800\ncommitter LittleStar-OuO <LittleStar-OuO@users.noreply.github.com> 1797045852 +0800\n\ndiag684: scan both ends of the tiler heap, print the RT writeback base and the VS dynamic buffers\n\nThe top pointer moves down from the chunk end, so the tile data sits at\nthe top of the heap - the diag683 scan of the bottom 128 KiB could never\nsee it. Also print writeback_buffer.base (words 8-9 of the v9 RT\ndescriptor) and the dynamic buffers the compiled VS pulls vertices\nthrough.\n",
+        "length": 5902
+      },
+      {
+        "oid": "ec66185537da74f2c0760cde2daba1d72e78b25d",
+        "commit": "tree d2e6a03a2741ee2d6b40e20a80f420f3bb6086aa\nparent fa8c85676b0b8a931258a2cfbccbca765a5e4967\nauthor LittleStar-OuO <LittleStar-OuO@users.noreply.github.com> 1797046897 +0800\ncommitter LittleStar-OuO <LittleStar-OuO@users.noreply.github.com> 1797046897 +0800\n\ndiag685: print the VS push uniforms and its IDVS/FAU/TLS state\n\ndiag684 proved the tiler never writes tile data, so no triangle reaches\nit: the fragment side (bounds, RT address, clear) is fine. The vertex\nstage's push uniforms (viewport sysvals at words 8-13) and the IDVS\nflags are what is left.\n",
+        "length": 1810
+      },
+      {
+        "oid": "391c921ac6d9ad90e6c947372bd525d018c83054",
+        "commit": "tree ba80cf3c98f6e0ac8c91e183713c9b8e43ed6294\nparent ec66185537da74f2c0760cde2daba1d72e78b25d\nauthor LittleStar-OuO <LittleStar-OuO@users.noreply.github.com> 1797047771 +0800\ncommitter LittleStar-OuO <LittleStar-OuO@users.noreply.github.com> 1797047771 +0800\n\ndiag686: read the VS vertex buffer's bytes through a shim GPU-VA helper\n\ndiag685 cleared the vertex stage's configuration: idvs=1, POSITION\nwritten, fau=5 with sane float push constants. What remains is the\nvertex data itself, so copy the bound 96-byte UINT4 buffer into host\nmemory and print it.\n",
+        "length": 3802
+      },
+      {
+        "oid": "7521cc08693f1d2a2a8d51e3af0b4140fc250150",
+        "commit": "tree 7f8d92b175564e49d0514235e011d96ea1355f1c\nparent 391c921ac6d9ad90e6c947372bd525d018c83054\nauthor LittleStar-OuO <LittleStar-OuO@users.noreply.github.com> 1797048610 +0800\ncommitter LittleStar-OuO <LittleStar-OuO@users.noreply.github.com> 1797048610 +0800\n\ndiag687: log the culling state and scissor, and force culling off as an A/B\n\ndiag686 showed the vertex buffer holds real quad coordinates (0, 1.0).\nEverything the job packs is right, so the triangles are likely removed\nbetween the VS and the tiler: a flipped winding under back-face culling,\nor a zero-area scissor. The log keeps the real state; the draw then runs\nwith culling off.\n",
+        "length": 2638
+      },
+      {
+        "oid": "e28705e904bd1f75c2285a0b0391ee7ef88a42e4",
+        "commit": "tree a7c439dc389c42facaf3301b15e925f724f43c07\nparent 7521cc08693f1d2a2a8d51e3af0b4140fc250150\nauthor LittleStar-OuO <LittleStar-OuO@users.noreply.github.com> 1797049440 +0800\ncommitter LittleStar-OuO <LittleStar-OuO@users.noreply.github.com> 1797049440 +0800\n\ndiag688: read the position shader's descriptor and the first bytes of its code\n\ndiag687 cleared culling (off already) and the scissor (valid rectangle).\nThe one thing never verified is whether the tiler actually executes the\nposition shader: print the SPD (stage word, binary address) and the\ncode's first bytes through the shim reader.\n",
+        "length": 3511
+      },
+      {
+        "oid": "6c242bc64c7ecabc75f2f4431735d18c57ce80a5",
+        "commit": "tree 83ffebe54cfa9d26c29f87882a0987836c46a074\nparent e28705e904bd1f75c2285a0b0391ee7ef88a42e4\nauthor LittleStar-OuO <LittleStar-OuO@users.noreply.github.com> 1797050719 +0800\ncommitter LittleStar-OuO <LittleStar-OuO@users.noreply.github.com> 1797050719 +0800\n\ndiag689: dump the VS descriptor sets' first two descriptors\n\ndiag688 proved the position shader's SPD and code are valid (stage word\nwith VERTEX, readable Mali ISA). The vertex data reaches the VS through\nthe ordinary descriptor sets, so print their first buffer descriptors -\na zero address there starves the position stage.\n",
+        "length": 1697
+      },
+      {
+        "oid": "f7031d12225be7169cd22f5f23e1fd644672d3f0",
+        "commit": "tree 7a9b75f04c54b315b007fc01f0093a3eb787fca6\nparent 6c242bc64c7ecabc75f2f4431735d18c57ce80a5\nauthor LittleStar-OuO <LittleStar-OuO@users.noreply.github.com> 1797051590 +0800\ncommitter LittleStar-OuO <LittleStar-OuO@users.noreply.github.com> 1797051590 +0800\n\ndiag690: disassemble the position shader in the draw path\n\ndiag689 showed both descriptor sets present and filled (a 1.4 MB\nbuffer at 0x1688, the other at 0x869080). Everything the driver can\nverify is right, so dump the Mali ISA of the five-instruction position\nshader and read what it computes from the vertex input.\n",
+        "length": 1949
+      },
+      {
+        "oid": "202077530e26428ed23884ad086f9063eed25df0",
+        "commit": "tree f435e3436b3e99ce315291f92cec368ba50ce9d3\nparent f7031d12225be7169cd22f5f23e1fd644672d3f0\nauthor LittleStar-OuO <LittleStar-OuO@users.noreply.github.com> 1797052429 +0800\ncommitter LittleStar-OuO <LittleStar-OuO@users.noreply.github.com> 1797052429 +0800\n\ndiag691: cap the tiler heap's top at the first 2 MiB chunk (upstream jm-v9 023)\n\nThe firmware rewrote our top from base+size (0x600000) to chunk-end minus\n0x100 and reserved chunks without ever binning anything. The upstream\npatch for this GPU family initializes top to the first 2 MiB step and\nlets GROW_ON_GPF extend it; try the same.\n",
+        "length": 1130
+      },
+      {
+        "oid": "3e3c7c00b449b7840afd5a9b3feea2c316feeb0c",
+        "commit": "tree a098515cd9e487da2e7657daf2bfaeab076ada8a\nparent 202077530e26428ed23884ad086f9063eed25df0\nauthor LittleStar-OuO <LittleStar-OuO@users.noreply.github.com> 1797053315 +0800\ncommitter LittleStar-OuO <LittleStar-OuO@users.noreply.github.com> 1797053315 +0800\n\ndiag692: zero the tiler heap's polygon-list area once before the first submit\n\nThe TILER_CONTEXT's polygon_list pointer is written back by the tiler\n(0x3fff80, the heap top), but that area still holds uninitialized DRAM:\nnothing ever initializes it, unlike upstream where the kernel prepares\nthe empty-tile entries. Zero the top 8 KiB once per process and see\nwhether the tiler then fills real tile entries.\n",
+        "length": 1614
+      },
+      {
+        "oid": "c4063983470eb98ff47abc96afde453d68607eef",
+        "commit": "tree 387b5d8b3c1bc9d54d80db5413ed99d4bac287ba\nparent 3e3c7c00b449b7840afd5a9b3feea2c316feeb0c\nauthor LittleStar-OuO <LittleStar-OuO@users.noreply.github.com> 1797055819 +0800\ncommitter LittleStar-OuO <LittleStar-OuO@users.noreply.github.com> 1797055819 +0800\n\ndiag694: grow the tiler heap to the shim's 8 MiB real-memory ceiling\n\nThe reference driver runs 128-512 MiB growable tiler heaps and its log\nshows OUT_OF_MEMORY (0x60) below 128 MiB; our fixed 4 MiB may starve the\n8-level hierarchy before the tiler bins anything. 8 MiB is the largest\nreal-backed BO the shim's window allows. The heap scan now looks at the\ntop-2MiB chunk tail where the tile data would sit.\n",
+        "length": 3513
+      },
+      {
+        "oid": "f2becf8214b2638d4b50f8ec2498315cb01c15ee",
+        "commit": "tree a614974c1f073a4934d603be3167b9f9515ff360\nparent c4063983470eb98ff47abc96afde453d68607eef\nauthor LittleStar-OuO <LittleStar-OuO@users.noreply.github.com> 1797057287 +0800\ncommitter LittleStar-OuO <LittleStar-OuO@users.noreply.github.com> 1797057287 +0800\n\ndiag695: force hierarchy_mask 0 (flat tiler hierarchy) as an A/B\n\n8 MiB did not change anything either. The one tiler-context field never\nvaried is the 8-level hierarchy mask; flatten it to test whether the\nhierarchical walk is what fails on this firmware.\n",
+        "length": 1000
+      },
+      {
+        "oid": "ad175d0f4aff105f160c8981ccfe4007914330e1",
+        "commit": "tree 19df6f487ef0f6b35c6a4b4f71e78a52f0bc3f2c\nparent f2becf8214b2638d4b50f8ec2498315cb01c15ee\nauthor LittleStar-OuO <LittleStar-OuO@users.noreply.github.com> 1797061575 +0800\ncommitter LittleStar-OuO <LittleStar-OuO@users.noreply.github.com> 1797061575 +0800\n\ndiag697: probe the DRAW.vertex_array write-back after the malloc-vertex submit\n\n007 says the GPU hands back the vertex-array pointer (packet consumed,\npointer set) once it has allocated the array for the VS. Reading that\nfield after submit tells directly whether the GPU ever reached the\nVS: packet=1 + zero pointer means the VS never ran.\n",
+        "length": 2847
+      },
+      {
+        "oid": "94f8d6ce6065cc4e3bf2cff8f836e1cda751fa0a",
+        "commit": "tree f507c9c6b0b9c3f1ad50b66ddb6d3005992ec1b5\nparent ad175d0f4aff105f160c8981ccfe4007914330e1\nauthor LittleStar-OuO <LittleStar-OuO@users.noreply.github.com> 1797063547 +0800\ncommitter LittleStar-OuO <LittleStar-OuO@users.noreply.github.com> 1797063547 +0800\n\ndiag698: resubmit the first vtc chain once (upstream 002's cold-start retry)\n\ndiag697 proved the GPU never reaches the VS: the DRAW.vertex_array packet\nbit stays set and the pointer stays zero after the malloc-vertex submit.\n002's warmup path exists because the cold GPU power domain can swallow the\nfirst vertex/tiler chain with a false done; resubmit it once and watch\nwhether the GPU then hands out the vertex array.\n",
+        "length": 2157
+      },
+      {
+        "oid": "3e540ededa7fc8b1de0426941d53815dcfd03eba",
+        "commit": "tree 0557b1defb8b0dd005b9cde0c06a88ad094a0750\nparent 94f8d6ce6065cc4e3bf2cff8f836e1cda751fa0a\nauthor LittleStar-OuO <LittleStar-OuO@users.noreply.github.com> 1797069693 +0800\ncommitter LittleStar-OuO <LittleStar-OuO@users.noreply.github.com> 1797069693 +0800\n\ndiag700: read the GPU-returned vertex array through the shim mapping\n\ndiag699 (flush reduction off) corrected the earlier conclusion: 6 of 14\ndraws DID get a non-zero vertex-array pointer back (w2=00210001/00211001,\npointer 0x210000/0x211000), so the GPU does run the VS on those draws.\nRead the array the GPU handed back via a fresh shim mapping (no CPU cache)\nto see the VS's actual output packets.\n",
+        "length": 1923
+      },
+      {
+        "oid": "35d5286b2cb82ba6b228916d2ccc96823f2e93cf",
+        "commit": "tree 4b31a5634b2e2d1cb055cfda96f46352ab39e427\nparent 3e540ededa7fc8b1de0426941d53815dcfd03eba\nauthor LittleStar-OuO <LittleStar-OuO@users.noreply.github.com> 1797070572 +0800\ncommitter LittleStar-OuO <LittleStar-OuO@users.noreply.github.com> 1797070572 +0800\n\ndiag701: fix the diagnostic GPU-VA reader - containing-range lookup and DC CIVAC\n\ndiag700 could not read the vertex array at 0x210000: the reader matched\nBO bases exactly, but the MALLOC_VERTEX arrays live at tiler-heap base +\n0x10000. Use a containing-range search, and invalidate (DC CIVAC) the\nlines before the copy - libSystem's sys_dcache_flush only cleans, which\nis why earlier heap scans read uninitialized DRAM after the GPU wrote.\n",
+        "length": 2554
+      },
+      {
+        "oid": "758d596d2556318d907d1c4ab44e9848c9e57159",
+        "commit": "tree 07736c8acb1022be44342aedf5b9b0949fac28f5\nparent 35d5286b2cb82ba6b228916d2ccc96823f2e93cf\nauthor LittleStar-OuO <LittleStar-OuO@users.noreply.github.com> 1797090824 +0800\ncommitter LittleStar-OuO <LittleStar-OuO@users.noreply.github.com> 1797090824 +0800\n\ndiag714: count magic/ff/zero/other over the heap after the draw\n\nThe kernel now fills the whole BO with 0xDEADBEEF; scan the heap after\nsubmit and count how much the GPU left as magic (untouched) vs turned\ninto ff00ff00 (tiler-written) vs zero vs other. Tells whether ff00ff00 is\nreal tiler output or uninitialized DRAM.\n",
+        "length": 3704
+      },
+      {
+        "oid": "38ef8a448f2cf04f2b081669e3317ae73b82159f",
+        "commit": "tree f8bdd6c58b437a9ecc0ad69e2e4494951a0b8ab6\nparent 758d596d2556318d907d1c4ab44e9848c9e57159\nauthor LittleStar-OuO <LittleStar-OuO@users.noreply.github.com> 1797092295 +0800\ncommitter LittleStar-OuO <LittleStar-OuO@users.noreply.github.com> 1797092295 +0800\n\ndiag715: remove diag698's vtc resubmit - it faulted and scribbled the heap\n\ndiag714 proved the first vtc submit does reach the GPU (it rewrote the\nwhole heap from the magic fill), and the resubmit then faulted (d2sub\nfail ch=10258) and could scribble the tiler heap. The retry was both\nunnecessary and harmful.\n",
+        "length": 2454
+      },
+      {
+        "oid": "b0db172306118695d573ba9eb5fec7b74e39d661",
+        "commit": "tree bbbfcdc347ff31bfd080ee91e01ead3bbec9a158\nparent 38ef8a448f2cf04f2b081669e3317ae73b82159f\nauthor LittleStar-OuO <LittleStar-OuO@users.noreply.github.com> 1797126762 +0800\ncommitter LittleStar-OuO <LittleStar-OuO@users.noreply.github.com> 1797126762 +0800\n\ndiag725: archive the diag695 hierarchy_mask revert that the packaged ICD already carries\n",
+        "length": 1152
+      },
+      {
+        "oid": "ab51a3ad7e66280edf67f92e7df937a3cba9a6b5",
+        "commit": "tree 226bf6d9f92cd5811c585d217cf640970d45eee7\nparent b0db172306118695d573ba9eb5fec7b74e39d661\nauthor LittleStar-OuO <LittleStar-OuO@users.noreply.github.com> 1797132331 +0800\ncommitter LittleStar-OuO <LittleStar-OuO@users.noreply.github.com> 1797132331 +0800\n\ndiag729: tiler heap 8 MiB -> 4 MiB (8 MiB mmap intermittently ENOMEM on this board)\n",
+        "length": 1571
+      },
+      {
+        "oid": "645b63c6fe3f10bc1e81bb36f2ff8ee78bfe54cc",
+        "commit": "tree 6ca19d9005259595027082bc9240520fa1fc91a6\nparent ab51a3ad7e66280edf67f92e7df937a3cba9a6b5\nauthor LittleStar-OuO <LittleStar-OuO@users.noreply.github.com> 1797136766 +0800\ncommitter LittleStar-OuO <LittleStar-OuO@users.noreply.github.com> 1797136766 +0800\n\ndiag730: tiler heap 4 MiB -> 1 MiB (4/8 MiB IOConnectMapMemory64 both ENOMEM across all clients; likely wired-memory ceiling on 8 GiB board)\n",
+        "length": 1874
+      },
+      {
+        "oid": "0300594fb5a179ccb606ed89ea6610afa2fe8576",
+        "commit": "tree 2bd7b403df61b7327e2c02db1c13a17ef31f3c1d\nparent 645b63c6fe3f10bc1e81bb36f2ff8ee78bfe54cc\nauthor LittleStar-OuO <LittleStar-OuO@users.noreply.github.com> 1797141423 +0800\ncommitter LittleStar-OuO <LittleStar-OuO@users.noreply.github.com> 1797141423 +0800\n\ndiag734: tiler heap 1 MiB -> 8 MiB (the size failures were the kernel handle-1 collision, fixed in diag733; restore upstream's 8 MiB now that mapping works)\n",
+        "length": 1695
+      },
+      {
+        "oid": "62c32907fe56e5d6179411a95c01f3b4f7644cf5",
+        "commit": "tree 2116038d3172f53593112ce625984af952adcff0\nparent 0300594fb5a179ccb606ed89ea6610afa2fe8576\nauthor LittleStar-OuO <LittleStar-OuO@users.noreply.github.com> 1797156768 +0800\ncommitter LittleStar-OuO <LittleStar-OuO@users.noreply.github.com> 1797156768 +0800\n\ndiag737: advertise VK_EXT_external_memory_host importability so no-copy buffers alias host pages\n\npanvk_GetPhysicalDeviceExternalBufferProperties listed only OPAQUE_FD and\nDMA_BUF as importable, so metal2vulkan's host-memory capability query saw\nexternalMemoryFeatures=0 and refused every no-copy buffer with\nUnsupported{HostMemory, NotRepresentable}. On this board that meant\nCoreAnimation's IOSurfaces and - critically - the GopFramebuffer scanout\nbuffer (0x40000000, 16 MiB) each became a shadow copy refreshed per commit:\nthe GPU blit wrote the shadow, never the panel, and the per-frame memcpy of\n16 MiB dominated commit (diag736: commit 2.6 s, GPU wait 60 ms, raw=2 so the\njob itself completed instantly).\n\nThe extension is already advertised (.EXT_external_memory_host = true), the\nimport path is implemented end to end (panvk_AllocateMemory ->\npan_kmod_bo_import_host -> native_mali_import_host -> kMaliAbiMethodBoImport,\nwhich pins the caller's pages and maps them into the GPU VA window), and\npanvk_GetMemoryHostPointerPropertiesEXT already answers 0xff. Only the\nbuffer-properties query was missing the handle type.\n\nReport HOST_ALLOCATION_EXT as IMPORTABLE (not EXPORTABLE, not DEDICATED_ONLY)\non its own branch so the FD/dma-buf compatibility set stays exact.\n\nCo-Authored-By: LittleStar-OuO <LittleStar-OuO@users.noreply.github.com>\n",
+        "length": 1558
+      },
+      {
+        "oid": "e3faea4f92bb58924f1bac71fb3f9fbcf8acd80f",
+        "commit": "tree 5434e003106c1e57b83466c7434e63865b4d8fdc\nparent 62c32907fe56e5d6179411a95c01f3b4f7644cf5\nauthor LittleStar-OuO <LittleStar-OuO@users.noreply.github.com> 1797156867 +0800\ncommitter LittleStar-OuO <LittleStar-OuO@users.noreply.github.com> 1797156867 +0800\n\ndiag737: also advertise VK_EXT_external_memory_host for linear 2D image import\n\nThe image-format query (panvk_get_external_image_format_properties) rejected\nHOST_ALLOCATION_EXT the same way the buffer query did, so a texture over a\nno-copy buffer's host pages - how CoreAnimation renders into an IOSurface -\ncould not be bound in place and fell back to a shadow image. Accept the handle\ntype for a linear 2D layout (VK_IMAGE_TILING_LINEAR, or DRM_FORMAT_MOD_LINEAR\nwith an explicit plane layout), importable only, matching the pages' own rows.\n\nCo-Authored-By: LittleStar-OuO <LittleStar-OuO@users.noreply.github.com>\n",
+        "length": 2348
+      },
+      {
+        "oid": "0b47c65c01db3dd36819664bc16eec58b747b132",
+        "commit": "tree 16ac442741556058d666ce66f6d42b22a4e735c8\nparent e3faea4f92bb58924f1bac71fb3f9fbcf8acd80f\nauthor LittleStar-OuO <LittleStar-OuO@users.noreply.github.com> 1797165038 +0800\ncommitter LittleStar-OuO <LittleStar-OuO@users.noreply.github.com> 1797165038 +0800\n\ndiag743: accept a caller-pitch linear image whose rows are block-aligned, not 64-byte aligned\n\npan_mod_linear_init_slice_layout rejected an explicit (caller) row pitch\nthat was not 64-byte aligned. CoreAnimation's 600x600 BGRA surfaces report\n2400-byte rows (600 * 4), which fails the 64-byte check (the next multiple\nis 2432), so pan_image_layout_init fails and the image is VK_ERROR_INITIALIZATION_FAILED\n(diag742: panvk_image.c:497 x4). Those surfaces are the wallpaper's\nintermediate layers; black there makes the whole composite black. The\n64-byte requirement is a DRM-modifier/WSI constraint, not the hardware's:\nthe GPU samples a linear texture at any block-aligned pitch. Use the\nformat's block size as the explicit-layout alignment instead.\n\nCo-Authored-By: LittleStar-OuO <LittleStar-OuO@users.noreply.github.com>\n",
+        "length": 1681
+      },
+      {
+        "oid": "52c2973ddf399d1f923dda74d67b490537fec640",
+        "commit": "tree bedce36d19d5192ff2ada8b925aac9eff2c451bc\nparent 0b47c65c01db3dd36819664bc16eec58b747b132\nauthor LittleStar-OuO <LittleStar-OuO@users.noreply.github.com> 1797173772 +0800\ncommitter LittleStar-OuO <LittleStar-OuO@users.noreply.github.com> 1797173772 +0800\n\ndiag745: log every large compute dispatch (groupCountX/Y >= 64)\n\nThe v9 dispatch log capped at the first 8 (all small blur downsamplers), so\nthe YCbCr convert for the 3416x3416 wallpaper (3416/8 ~ 427 groups, past the\ncap) was never seen. Log any dispatch with >=64 groups in a dimension too, so\nthe convert's size is visible - whether it runs full-size or is missing/misshaped.\n\nCo-Authored-By: LittleStar-OuO <LittleStar-OuO@users.noreply.github.com>\n",
+        "length": 814
+      }
+    ]
+  },
+  "metal2vulkan-ref": {
+    "base": "720ef1ce9ae2a2068999a8675717418b9416283e",
+    "sha256": "cf852f67d87e252ecfa5d2e0c8edecea151bcbe3c1357a86d867973290a0d3aa",
+    "steps": [
+      {
+        "oid": "261f34585620efa8c93f52565748fbf2736d4e4e",
+        "commit": "tree 5a44c9f6fe668830ecd71042e68fc092b3101bb3\nparent 720ef1ce9ae2a2068999a8675717418b9416283e\nauthor LittleStar-OuO <LittleStar-OuO@users.noreply.github.com> 1797178923 +0800\ncommitter LittleStar-OuO <LittleStar-OuO@users.noreply.github.com> 1797178923 +0800\n\ndiag748: M2V_DUMP_CONVERTED reads the ycbcr convert's converted image in get_bytes (diagnostic)\n\nCo-Authored-By: LittleStar-OuO <LittleStar-OuO@users.noreply.github.com>\n",
+        "length": 1111
+      },
+      {
+        "oid": "bb2d7a3539a005206387604356b8bdd707f15c2c",
+        "commit": "tree 4b48a649de3186d6e63e9aeaee7ee6a71f091dc4\nparent 261f34585620efa8c93f52565748fbf2736d4e4e\nauthor LittleStar-OuO <LittleStar-OuO@users.noreply.github.com> 1797181351 +0800\ncommitter LittleStar-OuO <LittleStar-OuO@users.noreply.github.com> 1797181351 +0800\n\ndiag750: ycbcr Converted output is Rgba32f, not Rgba16f (v9 writes the 16F storage image as nearly all black)\n\ndiag749 showed the convert (logic proven by 17 CPU tests) turning an 80%-content\nsource into a 2.4%-content image on v9 - the R16G16B16A16_SFLOAT storage image\nwrite is broken there. Use R32G32B32A32_SFLOAT (a core Vulkan storage format\nevery v9 device writes); the same float values fit it exactly. image_formats\nand the convert module's output format both change.\n\nCo-Authored-By: LittleStar-OuO <LittleStar-OuO@users.noreply.github.com>\n",
+        "length": 3527
+      },
+      {
+        "oid": "18418f5b47f0d3536f164a7a21b5cb6829e00d9a",
+        "commit": "tree 5a44c9f6fe668830ecd71042e68fc092b3101bb3\nparent bb2d7a3539a005206387604356b8bdd707f15c2c\nauthor LittleStar-OuO <LittleStar-OuO@users.noreply.github.com> 1797182280 +0800\ncommitter LittleStar-OuO <LittleStar-OuO@users.noreply.github.com> 1797182280 +0800\n\nRevert \"diag750: ycbcr Converted output is Rgba32f, not Rgba16f (v9 writes the 16F storage image as nearly all black)\"\n\nThis reverts commit bb2d7a3539a005206387604356b8bdd707f15c2c.\n",
+        "length": 3527
+      },
+      {
+        "oid": "064cac0da348a58d5771d7b0ef45c429f5cfed7e",
+        "commit": "tree d21ebe8fd9a409db73ca92f4fd501f3ce1de4931\nparent 18418f5b47f0d3536f164a7a21b5cb6829e00d9a\nauthor LittleStar-OuO <LittleStar-OuO@users.noreply.github.com> 1797190087 +0800\ncommitter LittleStar-OuO <LittleStar-OuO@users.noreply.github.com> 1797190087 +0800\n\ndiag751: M2V_LINEAR_STORAGE makes storage images linear-tiled (v9 writes optimal storage black/faults; linear surfaces work)\n\nCo-Authored-By: LittleStar-OuO <LittleStar-OuO@users.noreply.github.com>\n",
+        "length": 1281
+      },
+      {
+        "oid": "44c0a20e1456a41f18cb56d841d3e2f8327506cc",
+        "commit": "tree 5a44c9f6fe668830ecd71042e68fc092b3101bb3\nparent 064cac0da348a58d5771d7b0ef45c429f5cfed7e\nauthor LittleStar-OuO <LittleStar-OuO@users.noreply.github.com> 1797191002 +0800\ncommitter LittleStar-OuO <LittleStar-OuO@users.noreply.github.com> 1797191002 +0800\n\nRevert \"diag751: M2V_LINEAR_STORAGE makes storage images linear-tiled (v9 writes optimal storage black/faults; linear surfaces work)\"\n\nThis reverts commit 064cac0da348a58d5771d7b0ef45c429f5cfed7e.\n",
+        "length": 1281
+      },
+      {
+        "oid": "9a791de9807d3e467c5bb19cb77465df621b07f7",
+        "commit": "tree 8896094bd25eb39e0d90d362ad175f4af2703aca\nparent 44c0a20e1456a41f18cb56d841d3e2f8327506cc\nauthor LittleStar-OuO <LittleStar-OuO@users.noreply.github.com> 1797218438 +0800\ncommitter LittleStar-OuO <LittleStar-OuO@users.noreply.github.com> 1797218438 +0800\n\ndiag752: M2V_CONVERT_CLEAR transfer-clears the ycbcr storage image to red before compute (tests transfer vs compute write path on v9)\n\nCo-Authored-By: LittleStar-OuO <LittleStar-OuO@users.noreply.github.com>\n",
+        "length": 7081
+      },
+      {
+        "oid": "f6728ae5f954665d5a0bac1bcc460af1a93baa3e",
+        "commit": "tree 220017d0466bef87f837113679a7bf0265516db6\nparent 9a791de9807d3e467c5bb19cb77465df621b07f7\nauthor LittleStar-OuO <LittleStar-OuO@users.noreply.github.com> 1797219799 +0800\ncommitter LittleStar-OuO <LittleStar-OuO@users.noreply.github.com> 1797219799 +0800\n\ndiag753: M2V_CONVERT_CLEAR cyan clear, =2 clears and skips compute (decisive: cyan shows iff clear lands and composite samples the image)\n\nCo-Authored-By: LittleStar-OuO <LittleStar-OuO@users.noreply.github.com>\n",
+        "length": 2280
+      }
+    ]
+  }
+}

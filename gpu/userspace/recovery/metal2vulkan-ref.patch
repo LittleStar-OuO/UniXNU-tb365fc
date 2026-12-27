@@ -1,0 +1,360 @@
+diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
+index e0400495640b3fe9f50c0816841f2c551631a814..d3aac70c661c60ba00b5f1c64d61af966104de57 100644
+--- a/crates/metal2vulkan-runtime/src/texture.rs
++++ b/crates/metal2vulkan-runtime/src/texture.rs
+@@ -5507,6 +5507,13 @@ impl Texture {
+         }
+         // A two-plane texture's color words, each texel's first word.
+         if planes {
++            // diag748 diagnostic (M2V_DUMP_CONVERTED=1): read the CONVERTED image (the storage
++            // image the ycbcr convert kernel writes, Storage::Image) instead of the raw plane
++            // words, so the plug-in's `samp tex` nz shows whether the convert produced content
++            // or black on this GPU. Off by default.
++            if std::env::var_os("M2V_DUMP_CONVERTED").is_some() {
++                return self.read_region(CALL, &image_region, &host, bytes);
++            }
+             let mut words = vec![0; host.packed_len() as usize];
+             self.read_color_words(&image_region, &mut words)?;
+             host.unpack(&words, bytes);
+diff --git a/crates/metal2vulkan-runtime/src/texture/ycbcr_image.rs b/crates/metal2vulkan-runtime/src/texture/ycbcr_image.rs
+index 9c67ea3a0377e33ac9232000f6d01f76c57322ea..4648c6ff9ed86d851e4746a16a80e50886b2e041 100644
+--- a/crates/metal2vulkan-runtime/src/texture/ycbcr_image.rs
++++ b/crates/metal2vulkan-runtime/src/texture/ycbcr_image.rs
+@@ -20,6 +20,7 @@ use crate::tracker::UseRange;
+ use crate::values::ResourceOptions;
+ use crate::view_plan::ViewRecord;
+ use crate::ycbcr::{YCbCrConversion, YCbCrWriteBack};
++use crate::ycbcr_memo::Memo;
+ use crate::Device;
+ use ash::vk;
+ use metal2vulkan::bind::{YCbCrCodes, YCbCrOutput, YCbCrPlanes};
+@@ -44,7 +45,11 @@ fn image_formats(codes: YCbCrCodes) -> [Format; 2] {
+         (YCbCrOutput::Codes, 8) => [Format::R8G8B8A8_UNORM, Format::R32_UINT],
+         (YCbCrOutput::Codes, _) => [Format::A2B10G10R10_UNORM_PACK32, Format::R32_UINT],
+         (YCbCrOutput::Srgb, _) => [Format::R32G32B32A32_SFLOAT; 2],
+-        _ => [Format::R16G16B16A16_SFLOAT; 2],
++        // diag750: the Converted output is R32G32B32A32_SFLOAT, not R16G16B16A16_SFLOAT. On v9 the
++        // convert kernel (logic proven correct on the CPU) writes an R16G16B16A16_SFLOAT storage
++        // image as nearly all black (diag749: 2.4% nonzero from an 80% source). Rgba32f is a core
++        // Vulkan storage format every v9 device writes; the same float values fit it exactly.
++        _ => [Format::R32G32B32A32_SFLOAT; 2],
+     }
+ }
+ 
+@@ -171,13 +176,20 @@ impl Device {
+         })?;
+         let (raw, at) = texels.buffer.at(span.start);
+         let conversion = YCbCrConversion::new(self, (planes, span.clone()), at, view)?;
+-        let (bytes, tracked) = texels.buffer.tracked(span);
++        let (bytes, tracked) = texels.buffer.tracked(span.clone());
++        let alias = texels.buffer.alias().map(|alias| alias.key);
++        let memo = Memo::of(
++            &texels.buffer,
++            span,
++            std::iter::once(bytes.key).chain(alias),
++        );
++        let conversion = conversion.with_memo(memo);
+         let copies = ShadowCopies {
+             source: ShadowSource::Converted {
+                 buffer: ShadowBuffer::of(&texels.buffer, raw),
+                 key: bytes.key,
+                 bytes: tracked,
+-                alias: texels.buffer.alias().map(|alias| alias.key),
++                alias,
+                 conversion: Box::new(conversion),
+                 pixel_format: pf,
+             },
+diff --git a/crates/metal2vulkan/src/bind/ycbcr_convert.rs b/crates/metal2vulkan/src/bind/ycbcr_convert.rs
+index c6cbb475e80ea9dab2b57cbc209288d3fa522968..b64ba0831996021fb97ad3523af39bda374a2c28 100644
+--- a/crates/metal2vulkan/src/bind/ycbcr_convert.rs
++++ b/crates/metal2vulkan/src/bind/ycbcr_convert.rs
+@@ -693,7 +693,9 @@ fn typed_module(output: YCbCrOutput) -> BResult<TypedModule> {
+     let uvec2 = b.ty(Type::Vector { elem: u32_, len: 2 })?;
+     let uvec3 = b.ty(Type::Vector { elem: u32_, len: 3 })?;
+     let (sampled_type, format) = match output {
+-        YCbCrOutput::Converted => (f32_, crate::spv::ImageFormat::Rgba16f),
++        // diag750: Rgba32f, not Rgba16f - v9 writes an R16G16B16A16_SFLOAT storage image as nearly
++        // all black (diag749). The image is R32G32B32A32_SFLOAT now (ycbcr_image::image_formats).
++        YCbCrOutput::Converted => (f32_, crate::spv::ImageFormat::Rgba32f),
+         YCbCrOutput::Srgb => (f32_, crate::spv::ImageFormat::Rgba32f),
+         YCbCrOutput::Codes => (u32_, crate::spv::ImageFormat::R32ui),
+     };
+diff --git a/crates/metal2vulkan-runtime/src/texture/ycbcr_image.rs b/crates/metal2vulkan-runtime/src/texture/ycbcr_image.rs
+index 4648c6ff9ed86d851e4746a16a80e50886b2e041..9c67ea3a0377e33ac9232000f6d01f76c57322ea 100644
+--- a/crates/metal2vulkan-runtime/src/texture/ycbcr_image.rs
++++ b/crates/metal2vulkan-runtime/src/texture/ycbcr_image.rs
+@@ -20,7 +20,6 @@ use crate::tracker::UseRange;
+ use crate::values::ResourceOptions;
+ use crate::view_plan::ViewRecord;
+ use crate::ycbcr::{YCbCrConversion, YCbCrWriteBack};
+-use crate::ycbcr_memo::Memo;
+ use crate::Device;
+ use ash::vk;
+ use metal2vulkan::bind::{YCbCrCodes, YCbCrOutput, YCbCrPlanes};
+@@ -45,11 +44,7 @@ fn image_formats(codes: YCbCrCodes) -> [Format; 2] {
+         (YCbCrOutput::Codes, 8) => [Format::R8G8B8A8_UNORM, Format::R32_UINT],
+         (YCbCrOutput::Codes, _) => [Format::A2B10G10R10_UNORM_PACK32, Format::R32_UINT],
+         (YCbCrOutput::Srgb, _) => [Format::R32G32B32A32_SFLOAT; 2],
+-        // diag750: the Converted output is R32G32B32A32_SFLOAT, not R16G16B16A16_SFLOAT. On v9 the
+-        // convert kernel (logic proven correct on the CPU) writes an R16G16B16A16_SFLOAT storage
+-        // image as nearly all black (diag749: 2.4% nonzero from an 80% source). Rgba32f is a core
+-        // Vulkan storage format every v9 device writes; the same float values fit it exactly.
+-        _ => [Format::R32G32B32A32_SFLOAT; 2],
++        _ => [Format::R16G16B16A16_SFLOAT; 2],
+     }
+ }
+ 
+@@ -176,20 +171,13 @@ impl Device {
+         })?;
+         let (raw, at) = texels.buffer.at(span.start);
+         let conversion = YCbCrConversion::new(self, (planes, span.clone()), at, view)?;
+-        let (bytes, tracked) = texels.buffer.tracked(span.clone());
+-        let alias = texels.buffer.alias().map(|alias| alias.key);
+-        let memo = Memo::of(
+-            &texels.buffer,
+-            span,
+-            std::iter::once(bytes.key).chain(alias),
+-        );
+-        let conversion = conversion.with_memo(memo);
++        let (bytes, tracked) = texels.buffer.tracked(span);
+         let copies = ShadowCopies {
+             source: ShadowSource::Converted {
+                 buffer: ShadowBuffer::of(&texels.buffer, raw),
+                 key: bytes.key,
+                 bytes: tracked,
+-                alias,
++                alias: texels.buffer.alias().map(|alias| alias.key),
+                 conversion: Box::new(conversion),
+                 pixel_format: pf,
+             },
+diff --git a/crates/metal2vulkan/src/bind/ycbcr_convert.rs b/crates/metal2vulkan/src/bind/ycbcr_convert.rs
+index b64ba0831996021fb97ad3523af39bda374a2c28..c6cbb475e80ea9dab2b57cbc209288d3fa522968 100644
+--- a/crates/metal2vulkan/src/bind/ycbcr_convert.rs
++++ b/crates/metal2vulkan/src/bind/ycbcr_convert.rs
+@@ -693,9 +693,7 @@ fn typed_module(output: YCbCrOutput) -> BResult<TypedModule> {
+     let uvec2 = b.ty(Type::Vector { elem: u32_, len: 2 })?;
+     let uvec3 = b.ty(Type::Vector { elem: u32_, len: 3 })?;
+     let (sampled_type, format) = match output {
+-        // diag750: Rgba32f, not Rgba16f - v9 writes an R16G16B16A16_SFLOAT storage image as nearly
+-        // all black (diag749). The image is R32G32B32A32_SFLOAT now (ycbcr_image::image_formats).
+-        YCbCrOutput::Converted => (f32_, crate::spv::ImageFormat::Rgba32f),
++        YCbCrOutput::Converted => (f32_, crate::spv::ImageFormat::Rgba16f),
+         YCbCrOutput::Srgb => (f32_, crate::spv::ImageFormat::Rgba32f),
+         YCbCrOutput::Codes => (u32_, crate::spv::ImageFormat::R32ui),
+     };
+diff --git a/crates/metal2vulkan-runtime/src/image_plan.rs b/crates/metal2vulkan-runtime/src/image_plan.rs
+index dc67ef8d89f84caf28a5edb38592ec04fdfcfe0a..6522d83eabd0921258eba3d59b69a8b50c38b49e 100644
+--- a/crates/metal2vulkan-runtime/src/image_plan.rs
++++ b/crates/metal2vulkan-runtime/src/image_plan.rs
+@@ -306,7 +306,13 @@ impl ImagePlan {
+             .mip_levels(self.levels)
+             .array_layers(self.layers)
+             .samples(self.samples.into())
+-            .tiling(vk::ImageTiling::OPTIMAL)
++            // diag751 test (M2V_LINEAR_STORAGE=1): make STORAGE images linear-tiled. On v9 the ycbcr
++            // convert's optimal-tiled storage image is written as nearly all black (diag749) or
++            // faults (Rgba32f, diag750); the linear images (IOSurface surfaces) write and sample
++            // correctly. Linear storage may be the difference. Gated so nothing else changes.
++            .tiling(if self.usage.contains(ImageUsageFlags::STORAGE)
++                       && std::env::var_os("M2V_LINEAR_STORAGE").is_some()
++                    { vk::ImageTiling::LINEAR } else { vk::ImageTiling::OPTIMAL })
+             .usage(self.usage.into())
+             .initial_layout(vk::ImageLayout::UNDEFINED);
+         let mut info = sharing.image(info);
+diff --git a/crates/metal2vulkan-runtime/src/image_plan.rs b/crates/metal2vulkan-runtime/src/image_plan.rs
+index 6522d83eabd0921258eba3d59b69a8b50c38b49e..dc67ef8d89f84caf28a5edb38592ec04fdfcfe0a 100644
+--- a/crates/metal2vulkan-runtime/src/image_plan.rs
++++ b/crates/metal2vulkan-runtime/src/image_plan.rs
+@@ -306,13 +306,7 @@ impl ImagePlan {
+             .mip_levels(self.levels)
+             .array_layers(self.layers)
+             .samples(self.samples.into())
+-            // diag751 test (M2V_LINEAR_STORAGE=1): make STORAGE images linear-tiled. On v9 the ycbcr
+-            // convert's optimal-tiled storage image is written as nearly all black (diag749) or
+-            // faults (Rgba32f, diag750); the linear images (IOSurface surfaces) write and sample
+-            // correctly. Linear storage may be the difference. Gated so nothing else changes.
+-            .tiling(if self.usage.contains(ImageUsageFlags::STORAGE)
+-                       && std::env::var_os("M2V_LINEAR_STORAGE").is_some()
+-                    { vk::ImageTiling::LINEAR } else { vk::ImageTiling::OPTIMAL })
++            .tiling(vk::ImageTiling::OPTIMAL)
+             .usage(self.usage.into())
+             .initial_layout(vk::ImageLayout::UNDEFINED);
+         let mut info = sharing.image(info);
+diff --git a/crates/metal2vulkan-runtime/src/texture/ycbcr_image.rs b/crates/metal2vulkan-runtime/src/texture/ycbcr_image.rs
+index 9c67ea3a0377e33ac9232000f6d01f76c57322ea..aa72c1fd190e81984eba71f2a124f4fd1545aec7 100644
+--- a/crates/metal2vulkan-runtime/src/texture/ycbcr_image.rs
++++ b/crates/metal2vulkan-runtime/src/texture/ycbcr_image.rs
+@@ -170,7 +170,7 @@ impl Device {
+             usage: ImageUsageFlags::STORAGE,
+         })?;
+         let (raw, at) = texels.buffer.at(span.start);
+-        let conversion = YCbCrConversion::new(self, (planes, span.clone()), at, view)?;
++        let conversion = YCbCrConversion::new(self, (planes, span.clone()), at, view, image.raw.get())?;
+         let (bytes, tracked) = texels.buffer.tracked(span);
+         let copies = ShadowCopies {
+             source: ShadowSource::Converted {
+diff --git a/crates/metal2vulkan-runtime/src/ycbcr.rs b/crates/metal2vulkan-runtime/src/ycbcr.rs
+index 368d62e11169c6a27a6f7644dba54f35a00af2fb..982ffbdf91fad4b09050b1ec6da767cf144570c6 100644
+--- a/crates/metal2vulkan-runtime/src/ycbcr.rs
++++ b/crates/metal2vulkan-runtime/src/ycbcr.rs
+@@ -49,7 +49,8 @@
+ //!   bytes like any other, which the tracker orders after the writes of the same and earlier
+ //!   command buffers. The surface's bytes are the CPU's to write unseen, so the runtime cannot
+ //!   tell cheaply that they are unchanged since the last conversion, and converts at every
+-//!   encoder that uses the texture.
++//!   encoder that uses the texture, unless the program asked it to trust a sample of the planes'
++//!   bytes and the count of the writes recorded to them (`ycbcr_memo.rs`, `M2V_YCBCR_MEMO`).
+ //! - **The texels Metal's copies move** are the luma plane's bytes, a code's bytes a texel
+ //!   (EVs TXN2-ycr2-m4, TXN2-ycr4-m4 for 4:2:2 and 4:4:4 and, for the code formats,
+ //!   XRR2-ycr540c-m4 and XRR2-ycr541-m4):
+@@ -134,6 +135,7 @@ use super::shadow::ShadowCopies;
+ use super::texture_descriptor::TextureLayout;
+ use super::tracker::{Access, Barrier, Use, UseRange};
+ use super::values::ResourceOptions;
++use super::ycbcr_memo::Memo;
+ use super::Device;
+ use ash::vk;
+ use metal2vulkan::bind::{
+@@ -151,8 +153,10 @@ use std::ops::Range;
+ /// range, and `xf20`, `xf22` and `xf44` the same, full range; `p420`, `p422` and `p444`, and
+ /// `pf20`, `pf22` and `pf44`, the same packed three to a 32-bit word. A format reads a surface
+ /// whose chroma plane holds its own: a 4:2:0 format a 4:2:2 or 4:4:4 surface's, a 4:2:2 format a
+-/// 4:4:4 one's, each at the surface's rows.
+-const SURFACES: [(&[u8; 4], u32, bool, YCbCrRange, ChromaSubsampling); 18] = {
++/// 4:4:4 one's, each at the surface's rows. `_RB4` is the render server's own two-plane RGB surface (green codes in plane 0, the
++/// red and blue pairs in plane 1, 8-bit 4:4:4), which widget snapshots are drawn into as `RGB8_444_2P` (542); the code formats
++/// read no range, so its range is only nominal.
++const SURFACES: [(&[u8; 4], u32, bool, YCbCrRange, ChromaSubsampling); 19] = {
+     use ChromaSubsampling::{Chroma420 as C420, Chroma422 as C422, Chroma444 as C444};
+     [
+         (b"420v", 8, false, YCbCrRange::Video, C420),
+@@ -173,6 +177,7 @@ const SURFACES: [(&[u8; 4], u32, bool, YCbCrRange, ChromaSubsampling); 18] = {
+         (b"pf22", 10, true, YCbCrRange::Full, C422),
+         (b"p444", 10, true, YCbCrRange::Video, C444),
+         (b"pf44", 10, true, YCbCrRange::Full, C444),
++        (b"_RB4", 8, false, YCbCrRange::Full, C444),
+     ]
+ };
+ /// What the planes' offsets and rows are multiples of: Metal's GPU reads a plane from its offset
+@@ -417,9 +422,21 @@ pub(super) struct YCbCrConversion {
+     kernel: OwnedKernel,
+     sets: OwnedSets,
+     groups: [u32; 2],
++    /// The texture's image (diag752: cleared before the convert under M2V_CONVERT_CLEAR to test
++    /// whether transfer writes to it reach the composite while compute writes do not).
++    image: vk::Image,
++    /// What the image holds the conversion of, where the program asked to skip a conversion of
++    /// planes it holds (`ycbcr_memo.rs`).
++    memo: Option<Memo>,
+ }
+ 
+ impl YCbCrConversion {
++    /// Skip the conversions of planes `memo` finds unchanged (`ycbcr_memo.rs`).
++    pub(super) fn with_memo(mut self, memo: Option<Memo>) -> YCbCrConversion {
++        self.memo = memo;
++        self
++    }
++
+     /// The conversion of `planes`, whose bytes lie in `bytes` of their buffer, at `at` of its
+     /// `VkBuffer`, into `view`, a storage view of the texture's image, on `device`. Refused as
+     /// `new_buffer` refuses the staging buffer and as the kernel's objects are refused.
+@@ -428,6 +445,7 @@ impl YCbCrConversion {
+         (planes, bytes_in): (&YCbCrPlanes, Range<u64>),
+         at: u64,
+         view: vk::ImageView,
++        image: vk::Image,
+     ) -> Result<YCbCrConversion, Error> {
+         let span = bytes_in.end - bytes_in.start;
+         let bytes = span.next_multiple_of(4);
+@@ -479,6 +497,8 @@ impl YCbCrConversion {
+             kernel,
+             sets,
+             groups,
++            image,
++            memo: None,
+         })
+     }
+ 
+@@ -541,6 +561,11 @@ impl YCbCrConversion {
+         command_buffer: vk::CommandBuffer,
+         source: vk::Buffer,
+     ) {
++        // The image holds the conversion of these bytes already (`ycbcr_memo.rs`): the same
++        // uses are declared, and nothing is recorded.
++        if self.memo.as_ref().is_some_and(Memo::unchanged) {
++            return;
++        }
+         let staging = self.staging.at(0).0;
+         // SAFETY: the caller's contract; the shape and the copy lie in the staging buffer and
+         // the copy in `source` (checked when the texture was made), and the set binds them.
+@@ -556,6 +581,29 @@ impl YCbCrConversion {
+                 0,
+             );
+             Barrier::everything().record(device, command_buffer);
++            // diag752 diagnostic (M2V_CONVERT_CLEAR=1): transfer-clear the storage image to red
++            // before the compute writes it. If the composite shows red where compute did not write,
++            // transfer writes reach it and only compute writes are broken (SSBO+copy is viable).
++            if std::env::var_os("M2V_CONVERT_CLEAR").is_some() {
++                let red = vk::ClearColorValue {
++                    float32: [1.0, 0.0, 0.0, 1.0],
++                };
++                let range = vk::ImageSubresourceRange {
++                    aspect_mask: vk::ImageAspectFlags::COLOR,
++                    base_mip_level: 0,
++                    level_count: 1,
++                    base_array_layer: 0,
++                    layer_count: 1,
++                };
++                device.cmd_clear_color_image(
++                    command_buffer,
++                    self.image,
++                    vk::ImageLayout::GENERAL,
++                    &red,
++                    &[range],
++                );
++                Barrier::everything().record(device, command_buffer);
++            }
+             device.cmd_bind_pipeline(
+                 command_buffer,
+                 vk::PipelineBindPoint::COMPUTE,
+diff --git a/crates/metal2vulkan-runtime/src/ycbcr.rs b/crates/metal2vulkan-runtime/src/ycbcr.rs
+index 982ffbdf91fad4b09050b1ec6da767cf144570c6..917d822a87fe44e8fafe0f569cdd32bb734f7d8d 100644
+--- a/crates/metal2vulkan-runtime/src/ycbcr.rs
++++ b/crates/metal2vulkan-runtime/src/ycbcr.rs
+@@ -581,12 +581,15 @@ impl YCbCrConversion {
+                 0,
+             );
+             Barrier::everything().record(device, command_buffer);
+-            // diag752 diagnostic (M2V_CONVERT_CLEAR=1): transfer-clear the storage image to red
+-            // before the compute writes it. If the composite shows red where compute did not write,
+-            // transfer writes reach it and only compute writes are broken (SSBO+copy is viable).
+-            if std::env::var_os("M2V_CONVERT_CLEAR").is_some() {
+-                let red = vk::ClearColorValue {
+-                    float32: [1.0, 0.0, 0.0, 1.0],
++            // diag753 diagnostic (M2V_CONVERT_CLEAR): transfer-clear the storage image to CYAN
++            // before the compute writes it. =1 clears then computes (cyan shows where compute did
++            // not write); =2 clears and SKIPS the compute (the image is pure cyan) - if the composite
++            // then shows cyan, the clear wrote the image and the composite samples it; if still
++            // black, either the clear did not land or the composite samples a different image.
++            let clear_mode = std::env::var("M2V_CONVERT_CLEAR").ok();
++            if clear_mode.is_some() {
++                let cyan = vk::ClearColorValue {
++                    float32: [0.0, 1.0, 1.0, 1.0],
+                 };
+                 let range = vk::ImageSubresourceRange {
+                     aspect_mask: vk::ImageAspectFlags::COLOR,
+@@ -599,10 +602,13 @@ impl YCbCrConversion {
+                     command_buffer,
+                     self.image,
+                     vk::ImageLayout::GENERAL,
+-                    &red,
++                    &cyan,
+                     &[range],
+                 );
+                 Barrier::everything().record(device, command_buffer);
++                if clear_mode.as_deref() == Some("2") {
++                    return;
++                }
+             }
+             device.cmd_bind_pipeline(
+                 command_buffer,

@@ -2,19 +2,91 @@
 
 [设备说明](../README.md) · [Porting record](../porting.toml) · [历史资料](history/README.md) · [官方设备仓库规范](https://unixnu.com/zh/porting/device-repository)
 
+<a id="resume"></a>
+## 暂停点与恢复步骤（1209）
+
+**先恢复源码，不连接设备。** Android A 已回收，最后实测为 1208；1209 只完成离线构建和部署前检查。不要把旧 `flash-ok`、日志、镜像或设备身份用于下一轮。不要通过提高内存限额、关闭复位或软件渲染绕过问题。
+
+在空目录的 Linux/WSL 环境执行。不要用 GitHub 的 ZIP 代替 Git 检出。两个主仓均非默认分支，归档标签为 `tb365fc-pause-1209`。定制驱动在所属仓库的独立标签 `tb365fc-driver-DarwinBoot`、`tb365fc-driver-GopFramebuffer`、`tb365fc-driver-ShengUfs`；模块内容按 gitlink 检出，不是主仓源码递归嵌套。
+
+```sh
+set -eu
+ORG=https://github.com/LittleStar-OuO
+for name in UniXNU UniXNU-tb365fc; do
+  git clone -b tb365fc-port "$ORG/$name.git" "$name"
+  git -C "$name" checkout --detach tb365fc-pause-1209
+  git -C "$name" submodule update --init --recursive
+  git -C "$name" submodule status --recursive
+done
+git clone "$ORG/UniXNU-mt6835-common.git"
+git -C UniXNU-mt6835-common checkout --detach 42f8c71bd02c8fa90da10b03cbb0e7c7f500a77d
+git clone "$ORG/uefi-tb365fc.git"
+git -C uefi-tb365fc checkout --detach c3997334361afc5e26a72abcdd04bb675255a35d
+D=$(realpath UniXNU-tb365fc)
+F=$(realpath UniXNU)
+(cd "$F" && python3 scripts/porting-record.py check --device "$D")
+python3 -I "$D/patches/diag1178/test_guard.py"
+```
+
+确认框架 `0710956caa4e22ee9e5b06f3ed43dd7e5960424f`、DarwinBoot `90acb0c723b368f0eb401127c01d0b5db4654e18`、GopFramebuffer `cefb351b0ca13657b76b373bd2fdc7a82d85950d`、ShengUfs `9e24cf3786906f4818d2d3c834eaa1212c3342e7`。子模块状态前缀 `-`、`+` 或 `U` 均需先解决。UEFI 依其自身说明初始化所需模块，不能把本地缺失的专有二进制当成源码。
+
+### GPU 源码还原
+
+`gpu/userspace/recovery/history.json` 是 **107 个本地提交**的回放清单，不是上游 HEAD。准备 `$BASE` 目录，放入分别名为 `MaliMetal`、`mesa-git`、`metal2vulkan-ref` 的 Git 仓，必须含对应 `base` 提交。来源为 [MaliMetal](https://github.com/Dracen-W/MaliMetal)、[Mesa](https://gitlab.freedesktop.org/mesa/mesa)、[metal2vulkan](https://github.com/steelbrain/metal2vulkan)；也可直接使用离线恢复包的 `gpu/`。脚本仅从本地仓读取基础对象，在不存在的新目录逐次核对树及提交哈希。补丁和头文件按原字节使用，保留上游许可；Mali UAPI 来自 `7167b67ccb20d6c8a29260c0bb1ee30d487617f5`。
+
+```sh
+P=$D/gpu/userspace
+python3 -I "$P/restore-sources.py" "$BASE" "$WORK/restored"
+METAL=$WORK/restored/MaliMetal
+MESA=$WORK/restored/mesa-git
+M2V=$WORK/restored/metal2vulkan-ref
+MALI=$P/recovery/Mali
+DRM_HEADERS=$P/recovery/drm
+```
+
+下文 GPU 构建示例为基础版。恢复 1191 实测用户态时，`build-metal.py` 追加 `--gop-error`，`build-panvk.py` 追加 `--queue-error --icd-sync --diag868-color`，之后运行 `stage-runtime.py`、`build-gpu-runtime.py`。`NativeMali.gpuaddon` 应为 `e69cbc9d796908b21fd80d298397a2ef9520e8314148382d25157ffb493f009c`，信任包为 `d5ff8c0fe0704c12872bb1b0033fa013d0a27484c0a53ca297d233c3790c7069`。不符先查明差异，禁止自动部署。
+
+### 不能由公开 Git 恢复的输入
+
+必须另存私有恢复包，至少将 `inputs/` 与项目分离备份。不要发布 SDK、Apple 文件、设备身份、密钥、镜像和原始日志。保留合法取得的 IPSW、原厂固件、设备配置、签名材料和工具链；私有包不是原设备或整个开发环境的克隆。恢复前在 `inputs/` 运行 `sha256sum -c SHA256SUMS`。将 `$I` 设为该目录绝对路径，`$DIAG` 为新建空目录；`$WORK` 是另一空目录。解压到 Linux 文件系统。
+
+```sh
+ABI_INPUTS=$I/abi
+KERNELCACHE=$I/kernelcache.decompressed
+ORIGINAL_TRUST=$I/original.bundle
+VENDOR_DTB=$I/dtb.img
+B=tb365fc/ipados-17.7.11-21H461/tb365fc
+tar -xzf "$I/feeds.tar.gz" -C "$DIAG"
+mkdir -p "$DIAG/$B/tree/.cache"
+tar -xzf "$I/source-cache.tar.gz" -C "$DIAG/$B/tree/.cache"
+python3 -I "$D/scripts/prepare-icon-seed.py" "$I/op13t-ram-data.dbr" "$WORK/icon.dbr"
+cmp "$WORK/icon.dbr" "$I/icon.dbr"
+cd "$F"
+./unixnu defconfig tb365fc_defconfig -D "$D" --out "$DIAG"
+GIT_ALLOW_PROTOCOL=file python3 -I "$D/scripts/build-diagnostic.py" --process-life --framework "$F" --out "$DIAG" --kernelcache "$KERNELCACHE" --abi "$ABI_INPUTS" -j 4
+```
+
+`inputs/sdk.tar.gz` 提供原 SDK，`runtime.tar.gz` 为已暂存的 1191 运行时备用。`tb365fc.dtb` 仅放在 UEFI 的 `Resources/DTBs/`，与 vendor `dtb.img` 不同。实际封装必须使用 `--data-ramdisk "$WORK/icon.dbr"`、`--owner-trust-cache`、逐行传入 `patches/diag1178/kernel-args.txt` 和合法的本机身份；下文合成身份示例不能上机。原始种子仍含图标禁用项。
+
+1208 源码在板仓 `9113858`，内核 `f4f7c016e078cd9b079f69ae61a6c757648ddf33bb301dc563ac466c9e99bc73`。1209 基于 `16d9491`，内核 `01addad1f465dfcf6cae43d942b1f0062f2edda397d84172c566802722c02e77`；以上为历史构建摘要，重建路径和时间也可能改变哈希。`tools/diagnostics/{life,ledger,measure}.py` 各接收一个含 `decoded/*/msgbuf.txt` 的轮次目录，`compare.py` 接收两目录，`icons.py` 接收正常、占位、待测三个完整日志窗口。1209 使用 64 条容量，旧报告若有溢出须按当轮容量解析。
+
+可用 `bash scripts/package-1209.sh` 在板仓单独封装，需导出 FRAMEWORK、UEFI、VENDOR_DTB、KERNEL、ICON_SEED、BUNDLES、OUTPUT、UNIXNU_UNIQUE_CHIP_ID 和 FEEDS（指向 `$DIAG/feeds`）。OUTPUT 必须不存在；仅做离线封装，不连接设备。该便携封装入口尚未整轮复测。
+
+下次工作：先独立验证恢复输入，确认仍允许真机测试后再验证 1209。第一目标是区分缓冲区分配、描述符交付、实际映射和释放，解释图标进程约 19 MiB IOKit 与 12 MiB 净匿名占用；另线排查 WidgetRenderer 白色内容来源。1208 的两个图标区域不是整屏验收。历史分区操作和备份中的脚本不能直接重放。
+
 ## 项目边界
 
-本项目将 iPadOS 17.7.11（21H461）移植到联想小新 Pad 12.1（2025），不是单独的 GPU 插件。UniXNU 框架、设备仓、SoC、UEFI 和各驱动分别维护版本。板级 `main` 是项目文档入口，不把上游源码、固件和机器配置复制进设备仓。
+本项目将 iPadOS 17.7.11（21H461）移植到联想小新 Pad 12.1（2025），不是单独的 GPU 插件。UniXNU 框架、设备仓、SoC、UEFI 和各驱动分别维护版本。GitHub 板级 `tb365fc-port` 是项目文档入口，不把上游源码、固件和机器配置复制进设备仓。
 
-> Android 固定 A 槽，禁止刷写。iPadOS 固定 B 槽。当前 S0 阻塞，不运行部署脚本。旧单系统记录中的 `userdata` 几何和写入步骤不能用于当前设备。
+> Android 固定 A 槽，禁止刷写。iPadOS 固定 B 槽。项目已暂停，不运行部署脚本。旧单系统记录中的 `userdata` 几何和写入步骤不能用于当前设备。
 
 ## 仓库版本与来源
 
 按 [sheng 358df514](https://github.com/UniXNU/UniXNU-sheng/tree/358df514adf25918951b6391954964776d215315) 的 `os_overrides.ipados-17.7.11-21H461` 组织，保留 MT6835 平台的 ABI 和板级脚本。下列路径相对新工作区，`tmp/` 名称仅描述旧实验来源。
 
-- `UniXNU`：`ea7ae06`，原框架上移植官方 `733ec93c` 的 OS 覆盖语义。DarwinBoot `90acb0c` 和 GopFramebuffer `cefb351` 仍需本地仓库对象，公开 URL 不保证提供这些提交。
+- `UniXNU`：`0710956`，相对 `ea7ae06` 仅调整两个子模块地址。DarwinBoot `90acb0c` 和 GopFramebuffer `cefb351` 的定制提交由框架仓托管。
 - `UniXNU-mt6835-common`：`feeds.toml` 固定 `694324c`，不使用机器私有的 `local.toml`。`unixnu.lock` 由 `fetch` 生成，子模块以 gitlink 为准。
-- `TB365FC-ShengUfs`：保留板仓原文件历史的同级 Git 源，提交 `9e24cf3`。从受信任的本地源克隆板仓时须同时准备该仓并初始化 `drivers/ShengUfs`。不要全局开启任意本地协议。
+- `drivers/ShengUfs`：板仓通过 gitlink 固定 `9e24cf3`，由板仓的独立驱动引用提供，不要求额外创建 UFS 仓。
 - `uefi-tb365fc`：`c399733`。事先核对忽略目录下的 `Resources/DTBs/tb365fc.dtb`，不要用骨架 DTS 冒充。`board.toml` 临时应用 `Resources/MuPatches/TB365FC.patch` 到锁定的 edk2，而非手改 Mu 子模块。
 
 ## 构建及运行关系
@@ -36,7 +108,7 @@
 
 1. 先按 [README](../README.md) 在主仓检查记录。执行 `git submodule status`，分别检查子仓提交与未提交差异。仅核对主仓 HEAD 不能证明组件一致。
 2. 在独立构建树核对 SoC、OS、板级覆盖、补丁顺序和 ABI。组件先验证源与主机测试，再分别记录 kernel、package、firmware、payload 和启动镜像结果。参考[构建指南](https://unixnu.com/building)和[固件集成](https://unixnu.com/porting/uefi-firmware#required-integration)。
-3. 先解决 1176 失联和 1178 早返。区分启动前失败、XNU 卡死和 Android 回收阶段错误。没有新 boot ID、超时、命令失败或提前返回均不得继续循环。确认安全回收后再推进 GPU 故障、画面、应用、性能与长测。
+3. 1176 失联与 1178 早返为历史故障，1180 修复计时器指令后已有多轮自动回收。没有新 boot ID、超时、命令失败或提前返回均不得继续循环。
 4. 发布前固定依赖并生成锁文件，审查固件授权和隐私，再从干净检出复现。实验归档不等于可交付版本；不要迁移其他设备的地址、刷机脚本或未验证寄存器值。
 
 ## 主机复查
