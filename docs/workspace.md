@@ -7,14 +7,16 @@
 
 **先恢复源码，不连接设备。** Android A 已回收，最后实测为 1208；1209 只完成离线构建和部署前检查。不要把旧 `flash-ok`、日志、镜像或设备身份用于下一轮。不要通过提高内存限额、关闭复位或软件渲染绕过问题。
 
-在空目录的 Linux/WSL 环境执行。不要用 GitHub 的 ZIP 代替 Git 检出。两个主仓均非默认分支，归档标签为 `tb365fc-pause-1209`。定制驱动在所属仓库的独立标签 `tb365fc-driver-DarwinBoot`、`tb365fc-driver-GopFramebuffer`、`tb365fc-driver-ShengUfs`；模块内容按 gitlink 检出，不是主仓源码递归嵌套。
+在空目录的 Linux/WSL 环境执行。不要用 GitHub 的 ZIP 代替 Git 检出。两个主仓均非默认分支，初始归档标签为 `tb365fc-pause-1209`，板仓文档勘误为 `tb365fc-pause-1209-r1`，源码相同。定制驱动在所属仓库的独立标签 `tb365fc-driver-DarwinBoot`、`tb365fc-driver-GopFramebuffer`、`tb365fc-driver-ShengUfs`；模块内容按 gitlink 检出，不是主仓源码递归嵌套。
 
 ```sh
 set -eu
 ORG=https://github.com/LittleStar-OuO
 for name in UniXNU UniXNU-tb365fc; do
   git clone -b tb365fc-port "$ORG/$name.git" "$name"
-  git -C "$name" checkout --detach tb365fc-pause-1209
+  tag=tb365fc-pause-1209
+  if [ "$name" = UniXNU-tb365fc ]; then tag=tb365fc-pause-1209-r1; fi
+  git -C "$name" checkout --detach "$tag"
   git -C "$name" submodule update --init --recursive
   git -C "$name" submodule status --recursive
 done
@@ -32,9 +34,14 @@ python3 -I "$D/patches/diag1178/test_guard.py"
 
 ### GPU 源码还原
 
-`gpu/userspace/recovery/history.json` 是 **107 个本地提交**的回放清单，不是上游 HEAD。准备 `$BASE` 目录，放入分别名为 `MaliMetal`、`mesa-git`、`metal2vulkan-ref` 的 Git 仓，必须含对应 `base` 提交。来源为 [MaliMetal](https://github.com/Dracen-W/MaliMetal)、[Mesa](https://gitlab.freedesktop.org/mesa/mesa)、[metal2vulkan](https://github.com/steelbrain/metal2vulkan)；也可直接使用离线恢复包的 `gpu/`。脚本仅从本地仓读取基础对象，在不存在的新目录逐次核对树及提交哈希。补丁和头文件按原字节使用，保留上游许可；Mali UAPI 来自 `7167b67ccb20d6c8a29260c0bb1ee30d487617f5`。
+`gpu/userspace/recovery/history.json` 是 **107 个本地提交**的回放清单，不是上游 HEAD。准备 `$BASE` 目录，放入分别名为 `MaliMetal`、`mesa-git`、`metal2vulkan-ref` 的 Git 仓，必须含对应 `base` 提交。来源为 [MaliMetal](https://github.com/Ken-u/MaliMetal)、[Mesa](https://gitlab.freedesktop.org/mesa/mesa)、[metal2vulkan](https://github.com/steelbrain/metal2vulkan)；也可直接使用离线恢复包的 `gpu/`。脚本仅从本地仓读取基础对象，在不存在的新目录逐次核对树及提交哈希。补丁和头文件按原字节使用，保留上游许可；Mali UAPI 来自 `7167b67ccb20d6c8a29260c0bb1ee30d487617f5`。
 
 ```sh
+# 有私有备份时使用 BASE=/path/to/recovery/gpu，跳过下列三个 clone。
+# 若从上游获取，需完整历史或显式取回 history.json 的 base，不能只克隆最新 HEAD。
+# git clone https://github.com/Ken-u/MaliMetal.git "$BASE/MaliMetal"
+# git clone https://gitlab.freedesktop.org/mesa/mesa.git "$BASE/mesa-git"
+# git clone https://github.com/steelbrain/metal2vulkan.git "$BASE/metal2vulkan-ref"
 P=$D/gpu/userspace
 python3 -I "$P/restore-sources.py" "$BASE" "$WORK/restored"
 METAL=$WORK/restored/MaliMetal
@@ -70,7 +77,9 @@ GIT_ALLOW_PROTOCOL=file python3 -I "$D/scripts/build-diagnostic.py" --process-li
 
 1208 源码在板仓 `9113858`，内核 `f4f7c016e078cd9b079f69ae61a6c757648ddf33bb301dc563ac466c9e99bc73`。1209 基于 `16d9491`，内核 `01addad1f465dfcf6cae43d942b1f0062f2edda397d84172c566802722c02e77`；以上为历史构建摘要，重建路径和时间也可能改变哈希。`tools/diagnostics/{life,ledger,measure}.py` 各接收一个含 `decoded/*/msgbuf.txt` 的轮次目录，`compare.py` 接收两目录，`icons.py` 接收正常、占位、待测三个完整日志窗口。1209 使用 64 条容量，旧报告若有溢出须按当轮容量解析。
 
-可用 `bash scripts/package-1209.sh` 在板仓单独封装，需导出 FRAMEWORK、UEFI、VENDOR_DTB、KERNEL、ICON_SEED、BUNDLES、OUTPUT、UNIXNU_UNIQUE_CHIP_ID 和 FEEDS（指向 `$DIAG/feeds`）。OUTPUT 必须不存在；仅做离线封装，不连接设备。该便携封装入口尚未整轮复测。
+可用 `bash scripts/package-1209.sh` 在板仓单独封装，需导出 FRAMEWORK、UEFI、VENDOR_DTB、KERNEL、ICON_SEED、BUNDLES、OUTPUT、UNIXNU_UNIQUE_CHIP_ID 和 FEEDS（指向 `$DIAG/feeds`）。OUTPUT 必须不存在；仅做离线封装，不连接设备。该入口已用合成身份离线封装通过，不可直接上机。
+
+**恢复演练**：从 GitHub 全新检出四仓和三个定制驱动。用远端源码、已备份模块、私有输入及现有 WSL 工具链，在新目录禁网重建 1209 内核，11 项函数检查通过。与原树对比，5206 个 XNU 文件、板级、ArmCpu、GopFramebuffer 源码相同。新内核 SHA-256 `9454fe15d43620e02322ef4401f9bfce24e57f0275e4e8ebb6b4b649cc79d196`，比原件大 8192 字节，编译时间不同，其他二进制差异未完全解释，不视为可直接部署的等价镜像。图标种子、已暂存运行时重新封装的插件和信任包均逐字节复现；未在全新 OS 上重新编译全部 GPU 与 UEFI。
 
 下次工作：先独立验证恢复输入，确认仍允许真机测试后再验证 1209。第一目标是区分缓冲区分配、描述符交付、实际映射和释放，解释图标进程约 19 MiB IOKit 与 12 MiB 净匿名占用；另线排查 WidgetRenderer 白色内容来源。1208 的两个图标区域不是整屏验收。历史分区操作和备份中的脚本不能直接重放。
 
